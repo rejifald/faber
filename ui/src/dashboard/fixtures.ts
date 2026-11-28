@@ -249,7 +249,11 @@ export const full: DaemonState = {
     { profile: 'linux', image: 'registry.example/acme/runner:2.330.0', since_ms: ago(1800), cause: 'pull access denied' },
     { profile: 'macos', image: 'registry.example/acme/runner-mac:1', since_ms: ago(900), cause: 'manifest unknown' },
   ],
-  unqualified_images: [{ profile: 'linux', image: 'runner:latest', message: 'Profile linux pulls runner:latest from a Docker Hub user namespace because pull_unqualified_images is unstated' }],
+  unqualified_images: [
+    { profile: 'linux', field: 'image', image: 'owner/runner:latest', message: 'Profile linux pulls owner/runner:latest from a Docker Hub user namespace because pull_unqualified_images is unstated' },
+    { profile: 'linux', field: 'dind_image', image: 'owner/dind:27', message: 'profile linux: dind_image owner/dind:27 names no registry host, so Docker pulls it from Docker Hub' },
+    { profile: '', field: 'probe_image', image: 'owner/busybox', message: 'the autolimit probes and cache scans: [autolimit] probe_image owner/busybox names no registry host, so Docker pulls it from Docker Hub' },
+  ],
   runner_retirements: [
     { profile: 'linux', days_remaining: 2, urgent: true, runner_version: '2.330.0', cutoff: '2026-10-30', image: 'registry.example/acme/runner:2.330.0', job_id: 9001, seen_ms: ago(3600), message: 'actions/runner 2.330.0 stops on 2026-10-30 (2 days) for linux' },
     { profile: 'macos', days_remaining: 20, urgent: false, runner_version: '2.331.0', cutoff: '2026-11-17', image: null, job_id: 9002, seen_ms: ago(3600), message: 'actions/runner 2.331.0 stops on 2026-11-17 (20 days) for macos' },
