@@ -4000,7 +4000,9 @@ impl Orchestrator {
         };
         let job = job.unwrap_or_default();
         // What admission would debit for the class the sample went to, now that
-        // the run's own sample is learned (ADR-0066 §1).
+        // the run's own sample is learned (ADR-0066 §1). Only a line with a class
+        // has these figures; a run stopped at job start (job unknown or not) never
+        // has one, because `learns_from` keeps it out of the learner.
         let taken = run
             .class
             .zip(run.own)
@@ -6292,7 +6294,7 @@ fn spawn_adopted(
         // As for a run this process started, a runner faber stopped at job start
         // feeds nothing (ADR-0059 §6).
         let stopped = orch.was_stopped_at_start(&a.registration());
-        if !report.timed_out && !report.reclaimed && !report.infra_error && !stopped {
+        if learns_from(&report, stopped) {
             // Peaks stripped, OOM kept: `sample_for` then yields a censored sample
             // for an OOM and nothing at all otherwise, which is exactly "may widen,
             // never narrow" without the learner needing to know about adoption.
@@ -6943,14 +6945,16 @@ fn spawn_provision(
             // representative job either, so it teaches the learner nothing. Its
             // outcome names the job it took, or no job (#103): never the one it
             // was minted for on that account alone.
-            if orch.was_stopped_at_start(&name) {
+            let stopped = orch.was_stopped_at_start(&name);
+            if stopped {
                 let ran = orch
                     .stopped_run_job(&repo, &name, job_id, start + wait_ms)
                     .await;
                 executed = ran.executed;
                 label = ran.label;
                 job_unknown = ran.unknown;
-            } else if !report.timed_out && !report.reclaimed && !report.infra_error {
+            }
+            if learns_from(&report, stopped) {
                 // Attribute to the job GitHub actually dispatched to this runner, not
                 // the one it was minted for — they differ routinely (see `ExecutedJob`).
                 // Unknown ⇒ don't guess: an unattributable sample would poison a class.
@@ -7444,6 +7448,15 @@ fn merge_cohorts(acc: &mut CohortSightings, fresh: HashMap<usize, Vec<String>>, 
 /// and CPU is seeded from exactly those records, through the same censoring rule a
 /// live run gets — a throttled sample comes back as "at least this much", not as
 /// the quota it was held to.
+/// Whether a finished run may teach the class learner anything. A lifetime-cap
+/// kill, an idle reclaim or an infra failure ran no representative job, and a
+/// runner faber stopped at job start (ADR-0059 §6) took a job that is not the
+/// one it was minted for, so its outcome is recorded (job unknown or not) but
+/// never learned. The one gate for runs this process started and for adopted ones.
+fn learns_from(report: &RunReport, stopped_at_start: bool) -> bool {
+    !stopped_at_start && !report.timed_out && !report.reclaimed && !report.infra_error
+}
+
 fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
     for o in replayed {
         let label = o
@@ -16002,6 +16015,78 @@ pub(crate) mod tests {
             window,
             "the learner learns nothing"
         );
+    }
+
+    /// #103, the merge condition: a `job_unknown` outcome teaches the class
+    /// learner nothing. The gate refuses a stopped-at-start report, and a
+    /// replay of the log onto a fresh learner leaves every class as it was
+    /// (the line has no `class`, so the replay drops it).
+    #[tokio::test]
+    async fn a_job_unknown_run_teaches_the_learner_nothing() {
+        let (orch, _tmp, _window) = stopped_at_start_orch().await;
+        let heavy = RunReport {
+            job_ok: true,
+            runner_peak_mib: Some(9000),
+            dind_peak_mib: Some(4000),
+            oom_runner: true,
+            ..Default::default()
+        };
+        assert!(learns_from(&heavy, false));
+        assert!(
+            !learns_from(&heavy, true),
+            "stopped at start is never learned"
+        );
+        assert!(!learns_from(
+            &RunReport {
+                timed_out: true,
+                ..Default::default()
+            },
+            false
+        ));
+
+        // One learned run in the log first, so the replay has something to compare.
+        let class = "owner/demo::900::build";
+        orch.record_outcome(
+            finished(5, Some(class)),
+            &RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(512),
+                ..Default::default()
+            },
+        )
+        .await;
+        let figures = |orch: &Orchestrator| {
+            let fresh = Limiter::new(orch.cfg.autolimit.clone(), &HashMap::new());
+            seed_limiter(&fresh, &orch.audit.replay_outcomes());
+            serde_json::to_string(&fresh.snapshot().classes).unwrap()
+        };
+        let live_before = serde_json::to_string(&orch.limiter.snapshot().classes).unwrap();
+        let replay_before = figures(&orch);
+
+        let ran = orch
+            .stopped_run_job("owner/demo", "faber-7-1000", 7, 0)
+            .await;
+        assert!(ran.unknown);
+        orch.record_outcome(
+            Finished {
+                executed_job_id: ran.executed,
+                label: ran.label.as_deref(),
+                job_unknown: ran.unknown,
+                ..footprint_run(7, None)
+            },
+            &heavy,
+        )
+        .await;
+        let lines = audit_lines(&_tmp);
+        let rec = lines.last().unwrap();
+        assert_eq!(rec["job_unknown"], true);
+        assert!(rec.get("class").is_none(), "{rec}");
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            live_before,
+            "the live learner is unchanged"
+        );
+        assert_eq!(figures(&orch), replay_before, "so is a restart's replay");
     }
 
     /// #103: the same runner, once a read by `runner_name` has found the job it

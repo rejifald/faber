@@ -67,6 +67,18 @@ pub struct RunLine {
 }
 
 impl RunLine {
+    /// The title for a run no label names: `Job unknown`, or `Job {id}`. `None`
+    /// when the run has a label, which names it itself.
+    fn unlabelled_title(&self) -> Option<String> {
+        if self.label.is_some() || self.class.is_some() {
+            return None;
+        }
+        Some(match self.ran_job() {
+            Some(job) => format!("Job {job}"),
+            None => "Job unknown".to_string(),
+        })
+    }
+
     fn phases(&self) -> [PhaseSpan; 7] {
         self.footprint.marks(self.ts_ms).phases()
     }
@@ -288,7 +300,14 @@ fn class_view(key: String, runs: &[&RunLine]) -> ClassView {
         .and_then(|r| r.label.clone())
         .unwrap_or_else(|| key.clone());
     let repo = latest.map(|r| r.repo.clone()).unwrap_or_default();
-    let (workflow, job) = split_label(&label);
+    // No run in the group names a job: a single sentence-case title, with the
+    // repo left to its own line (no separator between facts).
+    let untitled = latest.and_then(RunLine::unlabelled_title);
+    let label = untitled.clone().unwrap_or(label);
+    let (workflow, job) = match untitled {
+        Some(shown) => (None, shown),
+        None => split_label(&label),
+    };
 
     let spans: Vec<[PhaseSpan; 7]> = runs.iter().map(|r| r.phases()).collect();
     let phases = Phase::ALL
@@ -627,7 +646,21 @@ mod tests {
             0
         );
         let view = jobs_view(&[line], 7, NOW);
-        assert_eq!(view.classes[0].label, "owner/demo · job unknown");
+        assert_eq!(view.classes[0].job, "Job unknown");
+        assert_eq!(view.classes[0].label, "Job unknown");
+        assert_eq!(view.classes[0].workflow, None);
+        assert_eq!(view.classes[0].repo, "owner/demo");
+
+        // The id fallback has the same shape: one phrase, no separator.
+        let known: RunLine = serde_json::from_value(serde_json::json!({
+            "ts_ms": NOW, "kind": "outcome", "repo": "owner/demo", "job_id": 7,
+            "runner": "faber-7-1000", "result": "success",
+        }))
+        .unwrap();
+        let view = jobs_view(&[known], 7, NOW);
+        assert_eq!(view.classes[0].job, "Job 7");
+        assert!(!view.classes[0].job.contains('·'));
+        assert_eq!(view.classes[0].label, "Job 7");
     }
 
     #[test]
