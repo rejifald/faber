@@ -916,6 +916,7 @@ mod tests {
             disk_admission_floor_gib: None,
             keep_memory_gib: None,
             keep_cpus: None,
+            machine_hold_light_extras: None,
             recreatable_projects: Vec::new(),
             recreatable_volumes: Vec::new(),
             network_pool: String::new(),

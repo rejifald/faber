@@ -2192,6 +2192,7 @@ impl Orchestrator {
         // Read before the VM is probed, so the first budget is already planned
         // within the machine's share (ADR-0021 §2b).
         limiter.set_machine_share(cfg.host.machine_share());
+        limiter.set_light_extras(cfg.host.light_extras_under_hold());
         limiter.set_runs_macos_vms(
             cfg.profiles
                 .iter()

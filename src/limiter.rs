@@ -450,6 +450,11 @@ struct Inner {
     reserved_mcpu: u64,
     /// Count of admitted-and-running Docker jobs (for the hard ceiling + readout).
     docker_inflight: usize,
+    /// How many of `docker_inflight` were admitted as light extras beside a
+    /// machine hold's one job (ADR-0021, amendment of 2026-11-28). Under this
+    /// lock, beside the floor's count, so two claims arriving at once cannot
+    /// both take the last place.
+    light_extras: usize,
     /// Gate 2 freeze hysteresis: once available < headroom, stay frozen until it
     /// climbs back above headroom + band.
     frozen: bool,
@@ -832,6 +837,37 @@ pub fn learnable_under(mode: ReserveMode, report: &RunReport) -> Option<RunRepor
     (learned.oom_runner || learned.oom_dind).then_some(learned)
 }
 
+/// The most memory, MiB, a light extra's cap may set its container to: the
+/// claims a machine hold may admit beside its one job (ADR-0021, amendment of
+/// 2026-11-28). A constant, not a key, as that ADR's figures are.
+pub const LIGHT_EXTRA_MAX_MIB: u64 = 1024;
+
+/// How many light extras may run at once beside a machine hold's one job
+/// (ADR-0021, amendment of 2026-11-28).
+pub const LIGHT_EXTRAS_MAX: usize = 2;
+
+/// Whether a claim capped at `mib` may run as a light extra while a machine
+/// hold has `running` jobs in (Docker and macOS VM), `extras` of them extras
+/// already. It must be light, there must be a place left, and a job that is
+/// not an extra must still run: once only extras are left, the next claim
+/// waits for them and then takes the floor, so a heavy claim waits at most as
+/// long as the extras already running, never behind a stream of new ones.
+fn light_extra_fits(mib: u64, running: usize, extras: usize) -> bool {
+    mib <= LIGHT_EXTRA_MAX_MIB && extras < LIGHT_EXTRAS_MAX && running > extras
+}
+
+/// What [`Limiter::try_admit_charged`] hands back on a pass.
+struct Admitted {
+    /// The admission's entry in the disk ledger, which its guard gives back
+    /// when its job ends (#89, #161).
+    ramp: u64,
+    /// The reservation as debited: its `mib` is the p75 reservation while
+    /// `"p75"` is in force (ADR-0033 §1), the cap otherwise.
+    reservation: Reservation,
+    /// Admitted as a light extra beside a machine hold's one job.
+    extra: bool,
+}
+
 /// What the ledger debits for `res` (ADR-0033 §1): its cap, or its p75 shadow
 /// while `"p75"` is in force. A reservation with no p75 figure (`shadow_mib` 0)
 /// debits its cap.
@@ -893,6 +929,9 @@ pub struct Limiter {
     /// growing swap. A channel rather than a flag so that a wait can hear the
     /// hold lift ([`Limiter::machine_signal`]).
     machine_hold: watch::Sender<Option<MachineHold>>,
+    /// `[host] machine_hold_light_extras`: whether a machine hold admits light
+    /// extras beside its one job ([`light_extra_fits`]). Off unless stated.
+    light_extras_on: AtomicBool,
     /// Where the co-tenant window is kept across restarts (ADR-0021 §3). `None`
     /// until [`Limiter::restore_cotenant`] names it, which only `main`'s path
     /// does: a test never writes the operator's file.
@@ -969,6 +1008,10 @@ pub struct AdmissionGuard {
     /// The ticket this admission queued on. `None` for an adoption, which never
     /// queued.
     ticket: Option<u64>,
+    /// Admitted as a light extra beside a machine hold's one job, so it leaves
+    /// [`Inner::light_extras`] as well as the inflight count. Never for an
+    /// adoption, which counts as a job of its own.
+    extra: bool,
 }
 
 impl AdmissionGuard {
@@ -995,6 +1038,9 @@ impl Drop for AdmissionGuard {
                 .saturating_sub(self.reservation.shadow_mib);
             inner.reserved_mcpu = inner.reserved_mcpu.saturating_sub(self.reservation.mcpu);
             inner.docker_inflight = inner.docker_inflight.saturating_sub(1);
+            if self.extra {
+                inner.light_extras = inner.light_extras.saturating_sub(1);
+            }
             if let Some(id) = self.ramp {
                 inner.disk.release(id);
             }
@@ -1066,6 +1112,7 @@ impl Limiter {
             pause: watch::Sender::new(None),
             machine: Mutex::new(MachineState::default()),
             machine_hold: watch::Sender::new(None),
+            light_extras_on: AtomicBool::new(false),
             cotenant_path: Mutex::new(None),
             reserve_logged: AtomicU64::new(0),
             gates: Arc::default(),
@@ -1374,12 +1421,13 @@ impl Limiter {
         let ticket = self.take_ticket_ranked(reservation, rank);
         loop {
             match self.try_admit_charged(ticket.id, reservation) {
-                Ok((ramp, debited)) => {
+                Ok(admitted) => {
                     return AdmissionGuard {
                         limiter: self.clone(),
-                        reservation: debited,
-                        ramp: Some(ramp),
+                        reservation: admitted.reservation,
+                        ramp: Some(admitted.ramp),
                         ticket: Some(ticket.id),
+                        extra: admitted.extra,
                     }
                 }
                 Err(wait) => on_wait(&wait),
@@ -1541,6 +1589,7 @@ impl Limiter {
             reservation,
             ramp: None,
             ticket: None,
+            extra: false,
         }
     }
 
@@ -1701,6 +1750,14 @@ impl Limiter {
     pub fn set_machine_share(&self, share: MachineShare) {
         self.machine.lock().unwrap().set_share(share);
         self.recompute_budget();
+        self.wake.notify_waiters();
+    }
+
+    /// Whether a machine hold admits light extras beside its one job, from
+    /// `[host] machine_hold_light_extras` (ADR-0021, amendment of 2026-11-28).
+    /// Called once at startup, beside [`Self::set_machine_share`].
+    pub fn set_light_extras(&self, on: bool) {
+        self.light_extras_on.store(on, Ordering::SeqCst);
         self.wake.notify_waiters();
     }
 
@@ -2631,6 +2688,23 @@ impl Limiter {
         self.try_admit_charged(ticket, reservation).map(|_| ())
     }
 
+    /// [`Self::try_admit_charged`] with the guard [`Self::admit`] would hand
+    /// out, for a test that must end the job it admitted.
+    #[cfg(test)]
+    fn try_admit_guard(
+        self: &Arc<Self>,
+        reservation: impl Into<Reservation>,
+    ) -> Result<AdmissionGuard, Wait> {
+        self.try_admit_charged(NO_TICKET, reservation)
+            .map(|admitted| AdmissionGuard {
+                limiter: self.clone(),
+                reservation: admitted.reservation,
+                ramp: Some(admitted.ramp),
+                ticket: None,
+                extra: admitted.extra,
+            })
+    }
+
     /// The serialized admission critical section: check every gate and, on pass,
     /// debit the ledger. Sync (no await while the lock is held) so it can't race.
     ///
@@ -2642,15 +2716,13 @@ impl Limiter {
     /// then the host itself — a live daemon, then room on its disk — before any of
     /// the ledgers.
     ///
-    /// On a pass, returns the admission's entry in the disk ledger, which its
-    /// guard gives back when its job ends (#89, #161), and the reservation as
-    /// debited: its `mib` is the p75 reservation while `"p75"` is in force
-    /// (ADR-0033 §1), the cap otherwise.
+    /// On a pass, returns what [`Admitted`] holds: the disk-ledger entry, the
+    /// reservation as debited, and whether it came in as a light extra.
     fn try_admit_charged(
         &self,
         ticket: u64,
         reservation: impl Into<Reservation>,
-    ) -> Result<(u64, Reservation), Wait> {
+    ) -> Result<Admitted, Wait> {
         let res = reservation.into();
         // Decided once, before any other lock: what the ledger debits. Gate 1 and
         // the head set-aside read it; Gate 2 still asks for room for the cap.
@@ -2691,10 +2763,20 @@ impl Limiter {
         // keeps the same floor (ADR-0021, amendment of 2026-11-27): on a machine
         // with other tenants it kept growing with no CI job running, so stopping
         // CI did not clear it.
+        //
+        // With `[host] machine_hold_light_extras` on, a light claim may also run
+        // beside that job (ADR-0021, amendment of 2026-11-28): judged on its cap,
+        // `res.mib`, never the p75 debit, so what the machine pays is known
+        // whatever `reserve` is in force. Every gate below still binds it.
+        let mut extra = false;
         if let Some(hold) = self.current_machine_hold() {
-            let floor = inner.docker_inflight + inner.vm.macos_running == 0;
-            if !floor {
-                return Err(self.machine_wait(hold));
+            let running = inner.docker_inflight + inner.vm.macos_running;
+            if running > 0 {
+                extra = self.light_extras_on.load(Ordering::SeqCst)
+                    && light_extra_fits(res.mib, running, inner.light_extras);
+                if !extra {
+                    return Err(self.machine_wait(hold));
+                }
             }
         }
         let budget = self.budget_mib.load(Ordering::SeqCst);
@@ -2853,13 +2935,15 @@ impl Limiter {
         inner.shadow_reserved_mib += res.shadow_mib;
         inner.reserved_mcpu += res.mcpu;
         inner.docker_inflight += 1;
-        Ok((
-            {
-                let baseline = inner.disk.docker_reading(now);
-                inner.disk.admitted(now, res.disk_mib, baseline)
-            },
-            Reservation { mib: need, ..res },
-        ))
+        if extra {
+            inner.light_extras += 1;
+        }
+        let baseline = inner.disk.docker_reading(now);
+        Ok(Admitted {
+            ramp: inner.disk.admitted(now, res.disk_mib, baseline),
+            reservation: Reservation { mib: need, ..res },
+            extra,
+        })
     }
 
     /// The runner `--cpus` quota (cores) for a CPU share of `mcpu`.
@@ -7475,6 +7559,158 @@ mod tests {
         ));
     }
 
+    // --- light extras beside the floor (ADR-0021, amendment of 2026-11-28) ------
+
+    /// A limiter under a machine hold, `swap` growing or memory pressure
+    /// critical, with `[host] machine_hold_light_extras` on.
+    fn held_with_extras(c: AutoLimitConfig, swap: bool) -> Arc<Limiter> {
+        let lim = Limiter::new(c, &HashMap::new());
+        lim.set_vm_total_for_test(1 << 20);
+        lim.set_machine_share(example_share());
+        lim.set_light_extras(true);
+        let t0 = now_ms();
+        if swap {
+            let grow = |mib| MachineReading {
+                swap_used_mib: Some(mib),
+                ..machine(Some(PressureLevel::Normal))
+            };
+            lim.set_machine_for_test(Some(grow(3_000)), t0);
+            lim.set_machine_for_test(Some(grow(5_000)), t0 + 1);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Swap { .. })
+            ));
+        } else {
+            lim.set_machine_for_test(Some(machine(Some(PressureLevel::Critical))), t0);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Pressure(_))
+            ));
+        }
+        lim
+    }
+
+    /// Parked behind the machine hold, in either of its wordings.
+    fn machine_parked(w: Result<(), Wait>) -> bool {
+        matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }))
+    }
+
+    #[test]
+    fn a_hold_admits_two_light_extras_beside_a_heavy_job_under_pressure_and_swap() {
+        for swap in [false, true] {
+            let lim = held_with_extras(cfg(), swap);
+            // Nothing running: the floor takes a claim of any size, as before.
+            let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+            // A claim over 1 GiB is not light: it parks behind the hold.
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB + 1)),
+                "swap={swap}"
+            );
+            // Two at exactly 1 GiB run beside it; a third parks.
+            let _a = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("first extra");
+            let _b = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("second extra");
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB)),
+                "swap={swap}"
+            );
+            assert_eq!(lim.snapshot().docker_inflight, 3, "swap={swap}");
+        }
+    }
+
+    #[test]
+    fn light_extras_stay_off_while_the_key_is_unset() {
+        let lim = held_with_extras(cfg(), false);
+        lim.set_light_extras(false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 100)));
+    }
+
+    #[test]
+    fn a_light_extra_is_judged_on_its_cap_not_its_p75_debit() {
+        let mut c = cfg();
+        c.reserve = crate::config::ReserveSetting::P75;
+        let lim = held_with_extras(c, false);
+        assert!(lim.reserving_p75(now_ms()), "p75 is in force");
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let capped = |mib, shadow_mib| Reservation {
+            mib,
+            mcpu: 0,
+            disk_mib: DISK_CHARGE_MIB,
+            shadow_mib,
+        };
+        // Its p75 figure is under 1 GiB, but its container may take 2 GiB.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, capped(2048, 512))));
+        // Capped at 1 GiB it is an extra, and the ledger debits its p75 figure.
+        let extra = lim
+            .try_admit_guard(capped(LIGHT_EXTRA_MAX_MIB, 512))
+            .expect("capped at 1 GiB");
+        assert_eq!(extra.reservation().mib, 512);
+    }
+
+    #[test]
+    fn once_only_extras_run_the_next_claim_waits_for_them_and_takes_the_floor() {
+        let lim = held_with_extras(cfg(), false);
+        let heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let a = lim.try_admit_guard(512).expect("an extra");
+        let b = lim.try_admit_guard(512).expect("an extra");
+        drop(heavy);
+        // Only extras are left: a light claim does not join them, and a heavy
+        // one does not take the floor yet.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 8 * 1024)));
+        drop(a);
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        drop(b);
+        // The extras have finished: the next claim takes the floor, whatever its
+        // size, and light ones may run beside it again.
+        let _next = lim.try_admit_guard(8 * 1024).expect("the floor again");
+        let _c = lim.try_admit_guard(512).expect("an extra beside it");
+        assert_eq!(lim.snapshot().docker_inflight, 2);
+    }
+
+    #[test]
+    fn an_adopted_job_is_a_floor_job_that_extras_may_run_beside() {
+        let lim = held_with_extras(cfg(), false);
+        let _adopted = lim.adopt(8192.into());
+        let _a = lim.try_admit_guard(512).expect("beside the adopted job");
+        let _b = lim.try_admit_guard(512).expect("beside the adopted job");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
+    #[test]
+    fn a_light_extra_still_meets_the_disk_gate_and_the_hard_ceiling() {
+        // The hard ceiling: one slot, taken by the floor's job.
+        let mut c = cfg();
+        c.hard_ceiling = HardCeiling::Fixed(1);
+        let lim = held_with_extras(c, false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert_eq!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Ceiling {
+                inflight: 1,
+                max: 1
+            })
+        );
+        // The disk gate: room for the floor's job and nothing after it.
+        let lim = held_with_extras(cfg(), false);
+        lim.set_disk_admission(DiskAdmission::Floor(10));
+        lim.set_disk_free_for_test(Some(13 * 1024), now_ms());
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(matches!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Disk { .. })
+        ));
+        // A refused extra takes no place: with room again it is admitted.
+        lim.set_disk_free_for_test(Some(64 * 1024), now_ms());
+        let _a = lim.try_admit_guard(512).expect("room again");
+        let _b = lim.try_admit_guard(512).expect("the second place");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
     #[test]
     fn under_pressure_growing_swap_is_reported_as_pressure_and_keeps_the_floor() {
         let lim = Limiter::new(cfg(), &HashMap::new());
@@ -9890,6 +10126,32 @@ mod vm_admission_tests {
         // The floor of one job in total: the first runs, the second parks.
         let _a = l.vm_begin(None).expect("floor of one");
         assert!(matches!(l.vm_begin(None), Err(Wait::Machine(_))));
+    }
+
+    #[test]
+    fn a_macos_vm_job_still_parks_while_a_light_extra_runs() {
+        // ADR-0021, amendment of 2026-11-28: extras are Docker-only, and a VM
+        // still needs nothing running, extras included.
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_vm_total_for_test(1 << 20);
+        l.set_light_extras(true);
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 32 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Critical),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        let heavy = l.try_admit_guard(8 * 1024).expect("the floor");
+        let _extra = l.try_admit_guard(512).expect("an extra");
+        let parked = |w| matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }));
+        assert!(parked(l.vm_begin(None)));
+        drop(heavy);
+        assert!(parked(l.vm_begin(None)));
     }
 
     #[test]
