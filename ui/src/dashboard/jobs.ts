@@ -56,12 +56,40 @@ export interface JobClass {
   io_bytes: Spread;
 }
 
+/** The gate that held most of a repo's wait, and its share of all that wait. */
+export interface RepoGate {
+  gate: string;
+  ms: number;
+  share: number;
+}
+
+/** One repository in the window: its admission wait beside its run time. */
+export interface JobsRepo {
+  repo: string;
+  /** Job runs in the window. */
+  runs: number;
+  /** Under the profiling threshold: shown, never flagged. */
+  profiling: boolean;
+  /** The parked phase; `runs` is how many runs measured it. */
+  wait: Spread;
+  /** The job phase; `runs` is how many runs measured it. */
+  run_time: Spread;
+  /** Jobs per workflow run; `runs` is how many workflow runs were named. */
+  jobs_per_run: Spread;
+  /** Job runs whose workflow run cannot be named, left out of `jobs_per_run`. */
+  unnamed_runs: number;
+  binding_gate: RepoGate | null;
+  /** The median wait is more than the median run time, over enough runs. */
+  flagged: boolean;
+}
+
 export interface JobsView {
   window_days: number;
   from_ms: number;
   to_ms: number;
   profiling_runs: number;
   classes: JobClass[];
+  repos: JobsRepo[];
 }
 
 export interface PhaseSpan {
@@ -152,6 +180,28 @@ export function fmtShare(share: number | null | undefined): string {
 export function fmtSpread(s: Spread, fmt: (v: number | null) => string): string {
   if (s.median === null) return NOT_MEASURED;
   return s.p90 !== null && s.p90 !== s.median ? `${fmt(s.median)}, p90 ${fmt(s.p90)}` : fmt(s.median);
+}
+
+/**
+ * How many of a repo's runs a figure leaves out, as a line under it: "measured in 18 of 20 runs",
+ * or null when every run measured it. A figure no run measured has no line: it says "not measured".
+ */
+export function coverage(s: Spread, runs: number): string | null {
+  if (s.runs === 0 || s.runs >= runs) return null;
+  return `measured in ${s.runs} of ${runs} runs`;
+}
+
+/**
+ * The binding-gate cell when no gate is named: "no wait" when the repo's runs did not wait (p90 of
+ * zero), "not measured" when they waited but their lines name no gate.
+ */
+export function noGateText(wait: Spread): string {
+  return wait.p90 === 0 ? 'no wait' : NOT_MEASURED;
+}
+
+/** A median count of jobs per workflow run, or "not measured" when no run could be named. */
+export function fmtCount(s: Spread): string {
+  return s.median === null ? NOT_MEASURED : String(s.median);
 }
 
 // --- the phase bar -------------------------------------------------------------------------------

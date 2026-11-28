@@ -30,6 +30,20 @@ check found:
 - that "elastic" and "resize" already mean other things here;
 - three documents that contradict this one.
 
+Revised again on 2026-11-28, still before any code
+([rejifald/faber#125](https://github.com/rejifald/faber/issues/125)). A read-only check of
+the kernel's counters found that §2 took the machine's own use from a figure that does not
+measure it. The owner settled the replacement the same day:
+
+- §2 measures own use as the machine's demand, its anonymous and compressed pages
+  (swapped-out ones included), less faber's VMs. `kern.memorystatus_level` stays only as
+  a signal close to the pressure level;
+- §2 counts the room against a per-host line, the lowest total footprint seen at a change
+  to `warn` within a rolling 7 days, and against the machine's RAM until a host has been
+  seen to reach `warn`;
+- §3 says that a step back at the VM's floor starts no drain, and what is written instead;
+- *Consequences* says what the ADR is worth on a host whose own use sits above its share.
+
 It amends [ADR-0021](0021-the-machine-share-is-declared-not-left-over.md) for hosts that
 turn it on. The declared share stays, as the least the machine always keeps. That ADR's
 §4 ("faber never resizes, restarts or reprioritises the VM to enforce a share") no longer
@@ -128,7 +142,9 @@ cpus = 10                 # vCPUs; when following, not a reservation (§4)
   - `"observe"` keeps the declared share and computes every decision below, showing it
     without acting, for example "would restart the Linux VM at 32 GiB: the machine has
     had room for 30 minutes". That is how a host is first turned on, and how the starting
-    values in §2 to §4 (the headroom, the steps and the waits) are tuned.
+    values in §2 to §4 (the headroom, the steps and the waits) are tuned. It also learns
+    each host's line (§2): the total footprint at every change of the pressure level to
+    `warn`, recorded from the first day, before any host acts on it.
 - **`[linux_vm] memory_max_mib`** is the ceiling, named like ADR-0061's `disk_max_gib`.
   `memory_mib` keeps its meaning as the size the VM starts at and never goes below.
 - **Validation.** `faber check-config` and the settings save reject `"observe"` or
@@ -152,15 +168,42 @@ Each reading of the machine (ADR-0021 §1) yields the memory the machine uses be
 its **own use**, and from it the room CI may have:
 
 ```text
-own    = (machine RAM − available) − faber's VMs
+demand = (anonymous pages + compressed pages) × page size
+own    = demand − faber's VMs
 needs  = max(keep_memory_gib, peak(own, last hour) + headroom)
-room   = machine RAM − needs
+line   = lowest total footprint seen at a change to `warn` in the last 7 days;
+         the machine's RAM until one is seen
+room   = line − needs
 target = clamp(room − macOS VMs, memory_mib, memory_max_mib)
 ```
 
-- **available** is the kernel's own estimate, `kern.memorystatus_level`: an unprivileged
-  sysctl giving the percentage of memory memorystatus counts as available. Observe mode
-  checks it against the pressure level before any host acts on it.
+- **demand** is the machine's total footprint, from two unprivileged reads:
+  - the anonymous page count, `internal_page_count` from `host_statistics64` (`vm_stat`'s
+    *Anonymous pages*);
+  - the compressor's count of compressed pages, swapped-out ones included,
+    `vm.compressor_segment_pages_compressed`. `vm_stat`'s *Pages stored in compressor* is
+    not this figure: it leaves the swapped-out pages out, and on a host that pages it
+    falls short by a large part of the machine's memory.
+
+  Both sides of `own` are then footprints, which was the point of choosing them. The sum was
+  checked read-only on one host against the summed footprint of every process, and the two
+  agreed closely. The readings themselves are not published.
+- **`kern.memorystatus_level`** stays as a signal close to the pressure level, and no
+  figure in this section uses it. It is the share of physical memory that is neither
+  wired nor held by the compressor. It counts memory in active use as free and says
+  nothing about what has been compressed or swapped, so it is no measure of own use.
+  Observe mode may show it beside the pressure level.
+- **The line** is what the machine was seen to carry when it began to need memory back. A
+  machine carries more footprint than it has RAM, because cold memory compresses, so the
+  RAM is the wrong reference for the room. How far above the RAM depends on how well a
+  host's memory compresses.
+  - **Learned per host.** Observe mode records the total footprint at each change of the
+    pressure level to `warn`. The line is the lowest of those in the last 7 days, so
+    a host that is seen to reach `warn` at a lower footprint lowers it at once.
+  - **The RAM until seen.** A host that has not been seen to reach `warn` in those
+    7 days has no evidence, and its line is the RAM.
+  - **It rises only on evidence.** Never by a guess, and never by one host's multiple of
+    its RAM applied to another host.
 - **faber's VMs** is what the supervisors report their VMs hold (§5).
 - **The peak over the last hour**, not the current reading, decides growth. A machine
   whose own load spiked twenty minutes ago is not planned at its quiet size.
@@ -203,6 +246,15 @@ a drain):
 
   If the cause clears for 5 minutes before the VM goes idle, the step back is called off
   and claiming resumes at the current size.
+- **At the floor there is nothing to step back to.** With the Linux VM already at
+  `memory_mib`, a pressure signal starts no drain and parks no claim. faber writes one
+  line per pressure episode, from the level leaving `normal` to its return, saying the VM
+  was already at its floor, with the numbers behind it. That line is the evidence for an
+  operator to revisit the declared share (`keep_memory_gib`, `memory_mib`).
+- **Returning idle memory is a separate rule.** A restart that gives back what an idle VM
+  holds runs with no job running, and is not a reaction to pressure. This ADR names it and
+  does not specify it; the idle stop is tracked in
+  [rejifald/faber#39](https://github.com/rejifald/faber/issues/39).
 - **Step up** when `target` has been at least 4 GiB above the current size for 15
   minutes, with pressure `normal` and swap flat throughout, and the last memory restart
   was at least 30 minutes ago. A pending step up is applied:
@@ -303,10 +355,19 @@ floor of one job), and the machine keeps paging until the restart. Jobs that run
 make this slow, bounded by the runners' lifetime cap as ADR-0061's drain is. Observe mode
 shows how slow before a host acts.
 
-**The room is an estimate.** `available` is the kernel's own figure, but own use lags by
-up to the hour's peak, and the headroom is a guess until observe mode has tuned it. The
+**The room is an estimate.** Own use is a measured footprint, but it lags by up to the
+hour's peak. The line holds only what the host has shown: until a host has been seen to
+reach `warn` it is the RAM, the cautious side, and it falls back there after 7 days
+without a change to `warn`. The headroom is a guess until observe mode has tuned it. The
 pressure and swap signals of ADR-0021 stay as the backstop, and they now also start a step
 back.
+
+**On a host whose own use sits above its share, the value is the measurement and the idle
+restart.** There the room is below `memory_mib` for most of the day, so `"follow"` holds
+the Linux VM at its floor and no step up comes. What the host gains is what observe mode
+shows (its own use, its line, and the episodes it spent at the floor, which tell the
+operator the declared share may be too large) and a restart at idle that returns a VM's idle
+memory. It does not gain a VM that grows.
 
 **A protocol bump**, so faber and both supervisors update in lockstep.
 

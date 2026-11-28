@@ -89,6 +89,12 @@ export const Loaded1024 = wide(Loaded);
 export const AdmissionTuning: Story = { args: { initial: { view: settingsView, section: 'admission-tuning' } } };
 export const AdmissionTuning1024 = wide(AdmissionTuning);
 
+/** Linux VM: the on/off tri-state ahead of the vCPU and memory fields, all tagged restart. */
+export const LinuxVm: Story = { args: { initial: { view: settingsView, section: 'linux-vm' } } };
+
+/** macOS VMs: the count (0 turns them off) and the per-VM memory, tagged restart (#47). */
+export const MacosVms: Story = { args: { initial: { view: settingsView, section: 'macos-vms' } } };
+
 /** Trust with one event removed, unsaved (Trust.png). */
 export const TrustRemovalPending: Story = {
   args: {

@@ -485,7 +485,18 @@ pub struct MacosInput<'a> {
     /// The long-lived Linux VM's memory, reserved inside the share. Zero while
     /// Docker Desktop's VM serves Docker: it is outside the share.
     pub linux_vm_mib: u64,
+    /// What the running macOS VMs are charged against the share, in total: the
+    /// sum of their own charges, which differ when profiles do (#21).
+    pub macos_charged_mib: u64,
+    /// What the VM asking is charged ([`vm_charge_mib`]).
     pub vm_mib: u64,
+}
+
+/// What one macOS VM is charged against the machine share (#21): its profile's
+/// `memory_mib` or the layout's per-VM figure, whichever is larger. A VM with no
+/// profile (a verification run) or a smaller one is charged the layout's figure.
+pub fn vm_charge_mib(layout_mib: u64, profile_mib: Option<u64>) -> u64 {
+    profile_mib.map_or(layout_mib, |p| p.max(layout_mib))
 }
 
 /// May one more macOS VM job start?
@@ -536,7 +547,7 @@ pub fn decide_macos(i: &MacosInput) -> Result<(), VmRefusal> {
     let Some(left_mib) = i.share_left_mib else {
         return Err(VmRefusal::ShareUndeclared);
     };
-    let held_mib = (i.macos_running as u64).saturating_mul(i.vm_mib);
+    let held_mib = i.macos_charged_mib;
     let used = held_mib.saturating_add(i.linux_vm_mib);
     if used.saturating_add(i.vm_mib) > left_mib {
         return Err(VmRefusal::Memory {
@@ -575,6 +586,7 @@ mod tests {
             macos_cap: MACOS_VM_CAP,
             share_left_mib: Some(32 * GIB),
             linux_vm_mib: 16 * GIB,
+            macos_charged_mib: 0,
             vm_mib: MACOS_VM_MIB,
         }
     }
@@ -934,6 +946,7 @@ mod tests {
         let w = WallGate::Open;
         let mut i = input(&w);
         i.macos_running = 1;
+        i.macos_charged_mib = 8 * GIB;
         assert_eq!(decide_macos(&i), Ok(()));
         i.share_left_mib = Some(32 * GIB - 1);
         assert!(matches!(
@@ -942,6 +955,35 @@ mod tests {
                 held_mib, linux_mib, ..
             }) if held_mib == 8 * GIB && linux_mib == 16 * GIB
         ));
+    }
+
+    /// #21: the charges of the VMs running add up, whatever size each is.
+    #[test]
+    fn running_vms_of_different_sizes_sum_their_own_charges() {
+        // A share of 64 GiB beside a 16 GiB Linux VM leaves 48 for macOS.
+        let w = WallGate::Open;
+        let mut i = input(&w);
+        i.share_left_mib = Some(64 * GIB);
+        i.macos_running = 2;
+        i.macos_cap = 3;
+        // A 32 GiB and an 8 GiB VM: 40 held, so another 8 fits exactly.
+        i.macos_charged_mib = 32 * GIB + 8 * GIB;
+        assert_eq!(decide_macos(&i), Ok(()));
+        // Two times the layout figure would read 16 and admit a 16 GiB one.
+        i.vm_mib = 16 * GIB;
+        assert!(matches!(
+            decide_macos(&i),
+            Err(VmRefusal::Memory { held_mib, need_mib, .. })
+                if held_mib == 40 * GIB && need_mib == 16 * GIB
+        ));
+    }
+
+    #[test]
+    fn a_vm_is_charged_the_larger_of_its_profile_and_the_layout() {
+        assert_eq!(vm_charge_mib(8 * GIB, None), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(4 * GIB)), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(8 * GIB)), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(32 * GIB)), 32 * GIB);
     }
 
     #[test]

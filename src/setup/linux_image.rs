@@ -2350,6 +2350,42 @@ mod tests {
         assert!(!script.contains(r#"printf '%s\n' "$1" >/dev/hvc0"#));
     }
 
+    /// The image boots with no getty on hvc0 (#28): the launcher gives that
+    /// console no reader, so a login prompt there serves nobody. Provisioning
+    /// masks it, with every getty@ the image enables, and fails its step when
+    /// a mask did not hold, all before the step-9 result line.
+    #[test]
+    fn provisioning_masks_the_console_getty_and_checks_it_held() {
+        let script = include_str!("../../launcher/linux/provision.sh");
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("provision.sh lacks {needle:?}"))
+        };
+        let step5 = at("\nstep=5\n");
+        let units = at(r#"gettys="serial-getty@hvc0.service""#);
+        let enabled = at("/etc/systemd/system/getty.target.wants/getty@*.service");
+        let mask = at("\nsystemctl mask $gettys\n");
+        let check = at(
+            r#"if [ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" != masked ]; then
+        exit 1
+    fi"#,
+        );
+        let step9 = at("\nstep=9\n");
+        assert!(
+            step5 < units && units < enabled && enabled < mask,
+            "mask order"
+        );
+        assert!(
+            mask < check && check < step9,
+            "check after the mask, before step 9"
+        );
+        // The check reads every unit the mask was given, not only hvc0.
+        assert!(script[mask..check].contains("for unit in $gettys; do"));
+        // A runtime mask would not survive into the image.
+        assert!(!script.contains("mask --runtime"));
+    }
+
     #[test]
     fn the_console_is_judged_by_exact_lines() {
         let ok =
