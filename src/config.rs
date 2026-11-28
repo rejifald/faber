@@ -4927,13 +4927,16 @@ pub fn vm_tuning_tmp_name(name: &str) -> String {
     format!("{name}.rewrite")
 }
 
+/// The [`VM_SIZED_TUNING`] knobs a rewrite dropped, each with the value it had.
+pub type DroppedKnobs = Vec<(&'static str, serde_json::Value)>;
+
 /// What [`drop_vm_sized_tuning_at`] did to an overrides file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VmTuning {
     /// Neither knob is in the file, which is left as it is.
     Absent,
     /// The knobs dropped, each with the value it had.
-    Dropped(Vec<(&'static str, serde_json::Value)>),
+    Dropped(DroppedKnobs),
     /// The file does not parse as overrides. The daemon ignores such a file
     /// whole ([`Overrides::load`]), these knobs with it, so it is left as it
     /// is.
@@ -4969,15 +4972,13 @@ impl std::fmt::Display for VmTuning {
 /// when neither is there. Every other key, known to this binary or not, is
 /// kept with its value. `Err` when the text is not overrides the daemon would
 /// read.
-pub fn drop_vm_sized_tuning(
-    text: &str,
-) -> Result<Option<(String, Vec<(&'static str, serde_json::Value)>)>, String> {
+pub fn drop_vm_sized_tuning(text: &str) -> Result<Option<(String, DroppedKnobs)>, String> {
     serde_json::from_str::<Overrides>(text).map_err(|e| e.to_string())?;
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let object = value
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_string())?;
-    let dropped: Vec<(&'static str, serde_json::Value)> = VM_SIZED_TUNING
+    let dropped: DroppedKnobs = VM_SIZED_TUNING
         .iter()
         .filter_map(|&k| object.remove(k).map(|v| (k, v)))
         .collect();
