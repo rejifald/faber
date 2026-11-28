@@ -95,6 +95,8 @@ export interface VmView {
   /** Whether a red wall also stops Docker jobs (`[host] wall_required`). */
   wall_required?: boolean;
   macos_vm_mib?: number;
+  /** Total charged to the running macOS VMs against the share (MiB): each VM's own charge, the larger of its profile's memory and `macos_vm_mib`. */
+  macos_charged_mib?: number;
   linux_vm_mib?: number;
   images?: { linux?: string; macos?: string };
   runner_image?: string;
@@ -207,10 +209,16 @@ export interface MachineView {
   swap_total_mib?: number | null;
   swap_rise_mib?: number;
   compressor_mib?: number | null;
+  /** MiB swapped out per minute over the last minute: observed, not gated on. */
+  swapout_rate_mib_per_min?: number | null;
+  /** Anonymous plus compressed pages, in MiB (macOS only). */
+  demand_mib?: number | null;
   /** `machine-pressure` or `swap` while the machine holds admission. */
   hold?: string | null;
   /** Docker VM larger than the machine's share (ADR-0021 § 2a): each line is the fix, as the daemon words it. */
   encroaches?: string[];
+  /** `[host] machine_hold_light_extras` is on: a hold also admits up to 2 light jobs beside its one. */
+  light_extras?: boolean;
 }
 
 /** One trip of the p75 reserve's fallback (`TripView`, src/reserve.rs). */
@@ -601,8 +609,8 @@ export interface DaemonState {
   budget?: Budget;
   update?: UpdateView;
   missing_images?: Array<{ profile: string; image: string; since_ms?: number; cause?: string }>;
-  /** Profile images that would be pulled from a Docker Hub user namespace only because `pull_unqualified_images` is unstated (#156). */
-  unqualified_images?: Array<{ profile: string; image: string; message: string }>;
+  /** Images that would be pulled from a Docker Hub user namespace: a profile's own image while `pull_unqualified_images` is unstated (#156), or its dind or the probe image, which Docker pulls itself unless the key is `true` (#9). `profile` is empty for the probe image. */
+  unqualified_images?: Array<{ profile: string; field?: 'image' | 'dind_image' | 'probe_image'; image: string; message: string }>;
   /** The pull-through mirror (docs/mirrors.md); `null` with `[mirror]` absent. The daemon words its rows. */
   mirror?: MirrorView | null;
   runner_retirements?: Array<{

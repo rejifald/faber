@@ -51,7 +51,7 @@ use std::time::Duration;
 use tokio::time::{sleep, Instant};
 use tracing::{debug, warn};
 
-use super::job::{WallProof, WallVerdict};
+use super::job::{ArmToken, WallProof, WallVerdict};
 use super::proto::{ClaimId, Slot};
 use crate::wall::counters::{prove_bound, ProbeTarget, Proof, Snapshot};
 use crate::wall::reader::Reading;
@@ -91,7 +91,7 @@ struct Baseline {
     digest: String,
 }
 
-/// One claim's proof in progress.
+/// One arm's proof in progress, kept under its [`ArmToken`].
 #[derive(Debug, Clone)]
 struct Armed {
     before: Result<Baseline, String>,
@@ -111,7 +111,9 @@ pub const BIND_POLL: Duration = Duration::from_secs(1);
 /// The wall proof from the root checker's published counters.
 pub struct CounterWall<V = VerdictFileSource> {
     source: V,
-    armed: Mutex<HashMap<ClaimId, Armed>>,
+    /// Keyed by [`ArmToken::id`], not by claim: two proofs for one claim
+    /// each keep their own baseline, and one's end never drops the other's.
+    armed: Mutex<HashMap<u64, Armed>>,
     bind_wait: Duration,
     bind_poll: Duration,
 }
@@ -238,7 +240,7 @@ fn judge(
 impl<V: VerdictSource> WallProof for CounterWall<V> {
     /// Waits, up to the bind wait, for a baseline: the probe is sent only once
     /// the anchor counts the slot's traffic, or it would prove nothing.
-    async fn arm(&self, slot: Slot, claim: &ClaimId) {
+    async fn arm(&self, slot: Slot, claim: &ClaimId) -> ArmToken {
         let deadline = Instant::now() + self.bind_wait;
         let before = loop {
             let armed_at = self.source.now_monotonic_nanos();
@@ -261,20 +263,25 @@ impl<V: VerdictSource> WallProof for CounterWall<V> {
                 );
             }
         }
+        // Kept only now, with no await left before the token is handed back,
+        // so a future dropped while it waited keeps nothing.
+        let token = ArmToken::fresh(claim);
         self.armed.lock().unwrap().insert(
-            claim.clone(),
+            token.id(),
             Armed {
                 before,
                 probed_by: None,
             },
         );
+        token
     }
 
-    async fn verdict(&self, slot: Slot, claim: &ClaimId) -> WallVerdict {
+    async fn verdict(&self, slot: Slot, token: &ArmToken) -> WallVerdict {
+        let claim = token.claim();
         let now = self.source.now_monotonic_nanos();
         let armed = {
             let mut armed = self.armed.lock().unwrap();
-            let Some(a) = armed.get_mut(claim) else {
+            let Some(a) = armed.get_mut(&token.id()) else {
                 debug!(claim = claim.as_str(), "wall proof: never armed");
                 return WallVerdict::Unreadable;
             };
@@ -285,7 +292,7 @@ impl<V: VerdictSource> WallProof for CounterWall<V> {
         let probed_by = armed.probed_by.unwrap_or(u64::MAX);
         match judge(&armed.before, probed_by, &reading, slot) {
             Ok(()) => {
-                self.armed.lock().unwrap().remove(claim);
+                self.armed.lock().unwrap().remove(&token.id());
                 WallVerdict::Held
             }
             Err(why) => {
@@ -295,14 +302,14 @@ impl<V: VerdictSource> WallProof for CounterWall<V> {
         }
     }
 
-    fn disarm(&self, claim: &ClaimId) {
-        self.armed.lock().unwrap().remove(claim);
+    fn disarm(&self, token: &ArmToken) {
+        self.armed.lock().unwrap().remove(&token.id());
     }
 }
 
 #[cfg(test)]
 impl<V> CounterWall<V> {
-    /// How many claims are armed.
+    /// How many proofs are armed.
     pub(crate) fn armed_len(&self) -> usize {
         self.armed.lock().unwrap().len()
     }
@@ -487,15 +494,12 @@ pub(crate) mod tests {
         checker.tick(3, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
         // The probe: no newer counters yet.
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
         checker.advance(1);
         checker.tick(3, 10 + counted);
-        wall.verdict(slot(3), &claim()).await
+        wall.verdict(slot(3), &t).await
     }
 
     #[tokio::test]
@@ -515,10 +519,8 @@ pub(crate) mod tests {
         let checker = FakeChecker::new();
         checker.tick(3, 1000);
         let wall = CounterWall::new(checker);
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        let t = ArmToken::fresh(&claim());
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
     }
 
     /// A change the test makes to the checker's file.
@@ -633,15 +635,12 @@ pub(crate) mod tests {
             checker.tick(3, 10);
             let wall = CounterWall::new(checker.clone());
             checker.advance(1);
-            wall.arm(slot(3), &claim()).await;
-            assert_eq!(
-                wall.verdict(slot(3), &claim()).await,
-                WallVerdict::Unreadable
-            );
+            let t = wall.arm(slot(3), &claim()).await;
+            assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
             checker.advance(1);
             after(&checker);
             assert_eq!(
-                wall.verdict(slot(3), &claim()).await,
+                wall.verdict(slot(3), &t).await,
                 WallVerdict::Unreadable,
                 "{what}"
             );
@@ -656,12 +655,12 @@ pub(crate) mod tests {
                 checker.set(f);
             }
             let wall = CounterWall::new(checker.clone());
-            wall.arm(slot(3), &claim()).await;
-            let _ = wall.verdict(slot(3), &claim()).await;
+            let t = wall.arm(slot(3), &claim()).await;
+            let _ = wall.verdict(slot(3), &t).await;
             checker.advance(1);
             checker.tick(3, 1000);
             assert_eq!(
-                wall.verdict(slot(3), &claim()).await,
+                wall.verdict(slot(3), &t).await,
                 WallVerdict::Unreadable,
                 "{what}"
             );
@@ -674,14 +673,11 @@ pub(crate) mod tests {
         checker.tick(3, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(4), &claim()).await;
-        let _ = wall.verdict(slot(4), &claim()).await;
+        let t = wall.arm(slot(4), &claim()).await;
+        let _ = wall.verdict(slot(4), &t).await;
         checker.advance(1);
         checker.tick(3, 1000);
-        assert_eq!(
-            wall.verdict(slot(4), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        assert_eq!(wall.verdict(slot(4), &t).await, WallVerdict::Unreadable);
     }
 
     /// The wall clock steps back between a reading taken before the probe
@@ -693,7 +689,7 @@ pub(crate) mod tests {
         checker.tick(3, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
         // Before the probe, the guest's own traffic to a host address is
         // counted: as many packets as a probe sends.
         checker.advance(1);
@@ -709,14 +705,14 @@ pub(crate) mod tests {
             "the test must put the early reading after the probe on the wall clock"
         );
         assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
+            wall.verdict(slot(3), &t).await,
             WallVerdict::Unreadable,
             "a reading from before the probe passed"
         );
         // A reading taken after the probe still proves it.
         checker.advance(1);
         checker.tick(3, 10 + 2 * PROBE_PACKETS);
-        assert_eq!(wall.verdict(slot(3), &claim()).await, WallVerdict::Held);
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Held);
     }
 
     /// A monotonic clock that cannot be read (0) proves nothing, at either end.
@@ -731,14 +727,14 @@ pub(crate) mod tests {
             if at_arm {
                 checker.0.lock().unwrap().mono_nanos = 0;
             }
-            wall.arm(slot(3), &claim()).await;
+            let t = wall.arm(slot(3), &claim()).await;
             checker.0.lock().unwrap().mono_nanos = if at_arm { saved } else { 0 };
-            let _ = wall.verdict(slot(3), &claim()).await;
+            let _ = wall.verdict(slot(3), &t).await;
             checker.0.lock().unwrap().mono_nanos = saved;
             checker.advance(1);
             checker.tick(3, 1000);
             assert_eq!(
-                wall.verdict(slot(3), &claim()).await,
+                wall.verdict(slot(3), &t).await,
                 WallVerdict::Unreadable,
                 "unreadable at {}",
                 if at_arm { "arm" } else { "the probe" }
@@ -754,34 +750,104 @@ pub(crate) mod tests {
         checker.tick(3, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(3), &claim()).await;
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        let t = wall.arm(slot(3), &claim()).await;
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
         assert_eq!(wall.armed_len(), 1);
-        wall.disarm(&claim());
+        wall.disarm(&t);
         assert_eq!(wall.armed_len(), 0);
         // Asked again after it: nothing to prove it against.
         checker.advance(1);
         checker.tick(3, 1000);
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
 
         // The guard disarms on any way out of its scope, and leaves other
         // claims armed.
         let other = ClaimId::try_from("c1").unwrap();
-        wall.arm(slot(4), &other).await;
+        let other = wall.arm(slot(4), &other).await;
         {
-            let _disarm = Disarm::new(&wall, &claim());
-            wall.arm(slot(3), &claim()).await;
+            let _proof = Disarm::arm(&wall, slot(3), &claim()).await;
             assert_eq!(wall.armed_len(), 2);
         }
         assert_eq!(wall.armed_len(), 1);
         wall.disarm(&other);
         assert_eq!(wall.armed_len(), 0);
+    }
+
+    /// Two proofs for one claim overlap, as two engine proofs under its one
+    /// fixed claim can. Each acts only on what its own arm armed: the first
+    /// ending leaves the second armed, and the second is judged against its
+    /// own baseline, not the first's.
+    #[tokio::test]
+    async fn overlapping_proofs_for_one_claim_never_touch_each_other() {
+        use crate::vm::job::Disarm;
+        let checker = FakeChecker::new();
+        checker.tick(3, 10);
+        let wall = CounterWall::new(checker.clone());
+        checker.advance(1);
+        let first = Disarm::arm(&wall, slot(3), &claim()).await;
+        // The guest's own traffic to a host address is counted between the
+        // two arms: as many packets as a probe sends.
+        checker.advance(1);
+        checker.tick(3, 10 + PROBE_PACKETS);
+        checker.advance(1);
+        let second = Disarm::arm(&wall, slot(3), &claim()).await;
+        assert_ne!(first.token(), second.token());
+        assert_eq!(wall.armed_len(), 2);
+
+        drop(first);
+        assert_eq!(wall.armed_len(), 1, "the first's end dropped the second");
+
+        // The second's probe: no newer counters yet.
+        assert_eq!(
+            wall.verdict(slot(3), second.token()).await,
+            WallVerdict::Unreadable
+        );
+        // Counters read after it, with nothing more counted. Against the
+        // first's baseline (10) this would be a probe's worth; against the
+        // second's own (10 + PROBE_PACKETS) it is nothing.
+        checker.advance(1);
+        checker.tick(3, 10 + PROBE_PACKETS);
+        assert_eq!(
+            wall.verdict(slot(3), second.token()).await,
+            WallVerdict::Unreadable,
+            "the second was judged against the first's baseline"
+        );
+        // Its own probe counted: held.
+        checker.advance(1);
+        checker.tick(3, 10 + 2 * PROBE_PACKETS);
+        assert_eq!(
+            wall.verdict(slot(3), second.token()).await,
+            WallVerdict::Held
+        );
+        drop(second);
+        assert_eq!(wall.armed_len(), 0);
+    }
+
+    /// The other order: the second's end leaves the first armed, judged
+    /// against its own, earlier baseline.
+    #[tokio::test]
+    async fn the_later_proofs_end_leaves_the_earlier_one_armed() {
+        use crate::vm::job::Disarm;
+        let checker = FakeChecker::new();
+        checker.tick(3, 10);
+        let wall = CounterWall::new(checker.clone());
+        checker.advance(1);
+        let first = Disarm::arm(&wall, slot(3), &claim()).await;
+        assert_eq!(
+            wall.verdict(slot(3), first.token()).await,
+            WallVerdict::Unreadable
+        );
+        checker.advance(1);
+        checker.tick(3, 100);
+        checker.advance(1);
+        drop(Disarm::arm(&wall, slot(3), &claim()).await);
+        assert_eq!(wall.armed_len(), 1);
+        checker.advance(1);
+        checker.tick(3, 100);
+        assert_eq!(
+            wall.verdict(slot(3), first.token()).await,
+            WallVerdict::Held
+        );
     }
 
     #[tokio::test]
@@ -790,16 +856,13 @@ pub(crate) mod tests {
         checker.tick(3, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(3), &claim()).await;
-        let _ = wall.verdict(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
+        let _ = wall.verdict(slot(3), &t).await;
         checker.advance(1);
         checker.tick(3, 20);
-        assert_eq!(wall.verdict(slot(3), &claim()).await, WallVerdict::Held);
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Held);
         // Asked again without a new arm: nothing to prove it against.
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
     }
 
     /// A checker whose network for slot 3 is pending until its `bound_at`th
@@ -843,10 +906,10 @@ pub(crate) mod tests {
 
     /// The probe after arm: the anchor counts its packets, and the verdict is
     /// asked until a tick after it.
-    async fn probe_counted(wall: &CounterWall<BindsLater>) -> WallVerdict {
-        let _ = wall.verdict(slot(3), &claim()).await;
+    async fn probe_counted(wall: &CounterWall<BindsLater>, t: &ArmToken) -> WallVerdict {
+        let _ = wall.verdict(slot(3), t).await;
         *wall.source.host.lock().unwrap() += PROBE_PACKETS;
-        wall.verdict(slot(3), &claim()).await
+        wall.verdict(slot(3), t).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -855,19 +918,19 @@ pub(crate) mod tests {
         // arm holds the probe back until the anchor counts the slot.
         let wall = binds_later(4);
         let started = Instant::now();
-        wall.arm(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
         assert_eq!(*wall.source.reads.lock().unwrap(), 4);
         assert!(Instant::now() - started < BIND_WAIT);
-        assert_eq!(probe_counted(&wall).await, WallVerdict::Held);
+        assert_eq!(probe_counted(&wall, &t).await, WallVerdict::Held);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_network_never_bound_within_the_wait_is_never_held() {
         let wall = binds_later(u32::MAX);
         let started = Instant::now();
-        wall.arm(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
         assert!(Instant::now() - started >= BIND_WAIT, "arm gave up early");
-        assert_eq!(probe_counted(&wall).await, WallVerdict::Unreadable);
+        assert_eq!(probe_counted(&wall, &t).await, WallVerdict::Unreadable);
     }
 
     #[tokio::test]
@@ -878,13 +941,10 @@ pub(crate) mod tests {
         checker.tick(9, 10);
         let wall = CounterWall::new(checker.clone());
         checker.advance(1);
-        wall.arm(slot(3), &claim()).await;
-        let _ = wall.verdict(slot(3), &claim()).await;
+        let t = wall.arm(slot(3), &claim()).await;
+        let _ = wall.verdict(slot(3), &t).await;
         checker.advance(1);
         checker.tick(3, 10 + PROBE_PACKETS);
-        assert_eq!(
-            wall.verdict(slot(3), &claim()).await,
-            WallVerdict::Unreadable
-        );
+        assert_eq!(wall.verdict(slot(3), &t).await, WallVerdict::Unreadable);
     }
 }

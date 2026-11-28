@@ -682,6 +682,12 @@ fn owner_name(os: Os, owner: Owner) -> String {
     }
 }
 
+/// What the plan says happens to a migrated `overrides.json` after the copy
+/// (#33, [`crate::config::VM_SIZED_TUNING`]).
+pub const VM_TUNING_DROPPED: &str = "reserve_mib and headroom_mib are dropped if present, \
+     and their old values printed: they were sized for the VM the per-user install ran on, \
+     not the engine VM, so config.toml's values apply. Pins, holds and the other knobs stay";
+
 /// A state file an old per-user instance kept, which setup copies.
 ///
 /// Deliberately not copied: `runner-variant/` (faber rebuilds it), the host
@@ -1265,13 +1271,18 @@ impl Step {
                 }
             }
             Some(Action::Migrate(item)) => format!(
-                "{}copied from {}'s per-user install; the original stays",
+                "{}copied from {}'s per-user install; the original stays{}",
                 if item.replace {
                     "the existing copy moved aside, then "
                 } else {
                     ""
                 },
-                item.account
+                item.account,
+                if item.kind == FileKind::Overrides {
+                    format!(". Rewritten as {FABER_ACCOUNT}: {VM_TUNING_DROPPED}")
+                } else {
+                    String::new()
+                }
             ),
             Some(Action::InstallDaemon) if self.status == Status::WillCreate => {
                 "the daemon's own copy of this binary".to_string()
@@ -2239,8 +2250,18 @@ fn migration_steps(
                                 subject,
                                 format!(
                                     "{what}copied from {} ({len} bytes; the original stays, its \
-                                     sha256 goes in the record)",
-                                    src.display()
+                                     sha256 goes in the record){}",
+                                    src.display(),
+                                    if *kind == FileKind::Overrides {
+                                        format!(
+                                            "; then {} {} runs on it as {FABER_ACCOUNT}: {}",
+                                            s.layout.cli_bin.display(),
+                                            crate::config::DROP_VM_TUNING_COMMAND,
+                                            VM_TUNING_DROPPED
+                                        )
+                                    } else {
+                                        String::new()
+                                    }
                                 ),
                             )
                             .doing(Action::Migrate(item(exists))),
@@ -4627,6 +4648,59 @@ pub(crate) mod tests {
             .any(|st| matches!(st.action, Some(Action::InstallService { .. }))));
     }
 
+    /// #33: the overrides migration step says the VM-sized tuning is dropped,
+    /// and why, in the default view and `--verbose`, with `--remigrate` too.
+    /// No other file's step says so.
+    #[test]
+    fn the_overrides_migration_says_its_vm_sized_tuning_is_dropped() {
+        let with_overrides = |mut s: HostState| {
+            for (kind, _, probe) in &mut s.legacy[0].files {
+                if *kind == FileKind::Overrides {
+                    *probe = SrcProbe::Regular { len: 64 };
+                }
+            }
+            s
+        };
+        let migrate = |s: &HostState, kind: FileKind| {
+            plan(s)
+                .into_iter()
+                .find(|st| matches!(&st.action, Some(Action::Migrate(i)) if i.kind == kind))
+                .unwrap_or_else(|| panic!("no {kind:?} step:\n{}", render(s, &plan(s))))
+        };
+        let s = with_overrides(fresh_mac());
+        let st = migrate(&s, FileKind::Overrides);
+        assert!(st.detail.contains(VM_TUNING_DROPPED), "{}", st.detail);
+        assert!(
+            st.detail.contains(&format!(
+                "{} {} runs on it as {FABER_ACCOUNT}",
+                s.layout.cli_bin.display(),
+                crate::config::DROP_VM_TUNING_COMMAND
+            )),
+            "{}",
+            st.detail
+        );
+        assert!(
+            st.brief_text().contains(VM_TUNING_DROPPED),
+            "{}",
+            st.brief_text()
+        );
+        let config = migrate(&s, FileKind::Config);
+        assert!(!config.detail.contains("reserve_mib"), "{}", config.detail);
+        assert!(!config.brief_text().contains("reserve_mib"));
+
+        let mut again = with_overrides(fresh_mac());
+        again.dest_exists = vec![FileKind::Overrides];
+        again.opts.remigrate = true;
+        let st = migrate(&again, FileKind::Overrides);
+        assert_eq!(st.status, Status::WillChange);
+        assert!(st.detail.contains(VM_TUNING_DROPPED), "{}", st.detail);
+        assert!(
+            st.brief_text().contains(VM_TUNING_DROPPED),
+            "{}",
+            st.brief_text()
+        );
+    }
+
     /// Fix for a review finding: the config to migrate is checked with this
     /// binary's check-config at plan time, so a config the new daemon would
     /// refuse is a refusal before anything is drained, not a rollback after.
@@ -4702,15 +4776,30 @@ pub(crate) mod tests {
             .count();
         assert_eq!(moves, 1);
 
-        // On Linux, the XDG directories.
-        let lin = legacy_dirs(&legacy(&Env::with_home("/home/owner")));
-        #[cfg(target_os = "linux")]
+        // The XDG directories, written out by the fixture: checked on every host.
+        let lin = legacy_dirs(&legacy_paths(Os::Linux, home));
         assert_eq!(
             lin,
-            [".config/faber", ".local/state/faber", ".cache/faber"]
-                .map(|d| Path::new("/home/owner").join(d))
+            [".config/faber", ".local/state/faber", ".cache/faber"].map(|d| home.join(d))
         );
-        assert!(!lin.is_empty());
+    }
+
+    /// The fixture `legacy_paths` writes out for the host's own OS agrees with
+    /// `platform::legacy`, which is host-dispatched. Without this, the fixture
+    /// assertions above would only test the fixture against itself.
+    #[test]
+    fn legacy_paths_match_platform_legacy_on_this_host() {
+        let home = Path::new("/home/owner");
+        let real = legacy(&Env::with_home(home));
+        let fixture = legacy_paths(Os::HOST, home);
+        assert_eq!(
+            real.config_path.as_deref().and_then(Path::parent),
+            fixture.config_path.as_deref().and_then(Path::parent),
+            "config_path's parent"
+        );
+        assert_eq!(real.state_dir, fixture.state_dir, "state_dir");
+        assert_eq!(real.log_dir, fixture.log_dir, "log_dir");
+        assert_eq!(real.cache_dir, fixture.cache_dir, "cache_dir");
     }
 
     /// Fix for a review finding: the root copy `sudo faber` runs must sit

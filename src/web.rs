@@ -2908,6 +2908,43 @@ mod tests {
         (status, result)
     }
 
+    /// Issue #47: the VM layout keys through `faber config set`'s route are
+    /// judged by the rules the config loader applies, and a refusal writes nothing.
+    #[tokio::test]
+    async fn the_vm_layout_keys_are_validated_and_a_refusal_changes_nothing() {
+        let (w, tmp) = test_web();
+        let path = tmp.path.join("config.toml");
+        valid().save_to(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        for (key, value, says) in [
+            ("macos_vm.count", "3", "macos_vm.count must be 0 to 2"),
+            (
+                "macos_vm.memory_mib",
+                "512",
+                "macos_vm.memory_mib must be 1024 to 262144",
+            ),
+        ] {
+            let (status, r) = set_key(&w, root(), key, Some(value)).await;
+            assert_ne!(status, StatusCode::OK, "{key}");
+            assert!(!r.saved, "{key}");
+            assert!(r.errors.iter().any(|e| e.contains(says)), "{:?}", r.errors);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{key}");
+        }
+
+        // Off needs no session account, so it saves.
+        let (status, r) = set_key(&w, root(), "macos_vm.count", Some("0")).await;
+        assert_eq!(status, StatusCode::OK, "{:?}", r.errors);
+        assert_eq!(
+            FileConfig::load(Some(&path))
+                .unwrap()
+                .unwrap()
+                .macos_vm
+                .count,
+            Some(0)
+        );
+    }
+
     /// `faber config set`'s route: one key on the file as it is, through the
     /// same pipeline, every attempt on record under its own route.
     #[tokio::test]

@@ -104,6 +104,10 @@
 //! # "unstated": as before, warned at boot.
 //! keep_memory_gib = 16                # RAM the Docker VM and CI must leave the machine (example)
 //! keep_cpus = 2                       # cores CI must leave idle for the machine (example)
+//! # While that pressure or swap hold is on, faber still runs one job. true also
+//! # admits, beside it, up to 2 Docker jobs whose memory cap is at most 1 GiB
+//! # (ADR-0021, amendment of 2026-11-28). Absent or false: one job, as before.
+//! machine_hold_light_extras = false
 //! # recreatable_projects and recreatable_volumes (ADR-0016) are still read, so an
 //! # old config boots, but they do nothing since ADR-0026: faber no longer reclaims
 //! # from Docker Desktop. Boot and `faber check-config` warn while either is set.
@@ -213,6 +217,9 @@
 //!                                     # account `sudo faber setup` creates
 //! memory_mib = 8192                   # what each takes of the share; no
 //!                                     # profile's VM may be larger
+//! tools_disk_idle_ttl_hours = 168     # evict a tools disk (~200 MiB, one per
+//!                                     # runner version and agent build) no job
+//!                                     # has used for this long; 0 = never
 //!
 //! # The trust boundary this host enforces (issue #42). Every key here NARROWS:
 //! # there is nothing in this section that lets faber run something it would
@@ -1148,13 +1155,35 @@ pub struct MacosVmFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u8>,
     /// What each takes of the machine share (ADR-0021), in MiB, 1024 to 262144.
-    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`]. Once set, no `macos-vm`
-    /// profile may give its VM more.
+    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`], and each VM is charged the
+    /// larger of its profile's `memory_mib` and that figure (#21). Once set, no
+    /// `macos-vm` profile may give its VM more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
+    /// Hours a tools disk may sit unused before the janitor evicts it (it is
+    /// rebuilt on the next job that needs it). Absent =
+    /// [`DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS`]; `0` = never evict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_disk_idle_ttl_hours: Option<u64>,
 }
 
+/// The tools-disk idle window when `[macos_vm] tools_disk_idle_ttl_hours` is absent.
+pub const DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 168;
+
+/// The most `tools_disk_idle_ttl_hours` may be: ten years, well inside a `Duration`.
+const MAX_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 24 * 365 * 10;
+
 impl MacosVmFile {
+    /// How long a tools disk may sit unused before eviction: `None` when
+    /// eviction is off (`0`).
+    pub fn tools_disk_idle(&self) -> Option<std::time::Duration> {
+        let hours = self
+            .tools_disk_idle_ttl_hours
+            .unwrap_or(DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS)
+            .min(MAX_TOOLS_DISK_IDLE_TTL_HOURS);
+        (hours > 0).then(|| std::time::Duration::from_secs(hours * 3600))
+    }
+
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -1176,6 +1205,15 @@ impl MacosVmFile {
         {
             errs.push("macos_vm.memory_mib must be 1024 to 262144".to_string());
         }
+        if self
+            .tools_disk_idle_ttl_hours
+            .is_some_and(|h| h > MAX_TOOLS_DISK_IDLE_TTL_HOURS)
+        {
+            errs.push(format!(
+                "macos_vm.tools_disk_idle_ttl_hours must be 0 (never evict) to \
+                 {MAX_TOOLS_DISK_IDLE_TTL_HOURS}"
+            ));
+        }
         errs
     }
 
@@ -1195,7 +1233,9 @@ pub struct VmLayout {
     pub linux_vm: bool,
     /// How many macOS VMs may run at once.
     pub macos_vms: usize,
-    /// What each macOS VM takes of the machine share, MiB.
+    /// What each macOS VM takes of the machine share, MiB, at the least. An
+    /// absent key leaves this at 8 GiB, and each VM is charged the larger of its
+    /// profile's `memory_mib` and this (#21); a written key also caps profiles.
     pub macos_vm_mib: u64,
 }
 
@@ -2772,6 +2812,18 @@ pub struct HostPolicy {
     /// [`HostPolicy::keep_memory_gib`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_cpus: Option<u64>,
+    /// Whether a machine hold (ADR-0021 §2c: memory pressure or growing swap)
+    /// also admits *light extras* beside its floor of one job — ADR-0021,
+    /// amendment of 2026-11-28. With `true`, while a job that is not an extra
+    /// runs, up to [`crate::limiter::LIGHT_EXTRAS_MAX`] Docker claims whose
+    /// memory cap is at most [`crate::limiter::LIGHT_EXTRA_MAX_MIB`] are
+    /// admitted beside it; every gate after the machine hold still binds them.
+    ///
+    /// Widens admission under pressure, so it ships off: absent (and `false`)
+    /// keeps the floor at one job, exactly as before this key (AGENTS.md).
+    /// Read at boot, like the rest of `[host]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_hold_light_extras: Option<bool>,
     /// Ignored since ADR-0026 (formerly ADR-0016: compose project prefixes whose
     /// images were declared recreatable). Faber no longer reclaims from Docker
     /// Desktop. Kept so an existing config still parses; a non-empty value warns
@@ -2957,6 +3009,7 @@ impl Default for HostPolicy {
             disk_admission_floor_gib: None,
             keep_memory_gib: None,
             keep_cpus: None,
+            machine_hold_light_extras: None,
             recreatable_projects: Vec::new(),
             recreatable_volumes: Vec::new(),
             network_pool: String::new(),
@@ -3027,6 +3080,12 @@ impl HostPolicy {
     /// [`HostPolicy::dind_requires_label`] resolved into its three states.
     pub fn dind_label_rule(&self) -> DindLabelRule {
         DindLabelRule::from_key(self.dind_requires_label)
+    }
+
+    /// Whether a machine hold admits light extras beside its one job
+    /// ([`HostPolicy::machine_hold_light_extras`]): only when stated `true`.
+    pub fn light_extras_under_hold(&self) -> bool {
+        self.machine_hold_light_extras == Some(true)
     }
 
     /// `keep_memory_gib` and `keep_cpus`, as the machine's share (ADR-0021 §2).
@@ -4897,6 +4956,151 @@ impl Overrides {
     }
 }
 
+/// The overrides that are amounts of the VM's memory (#33): [`Overrides::reserve_mib`]
+/// and [`Overrides::headroom_mib`]. A per-user install sized them for the VM it
+/// ran on, Docker Desktop's, which is not the engine VM faber runs now
+/// (ADR-0026): a reserve larger than the whole engine VM floors the budget at
+/// 1 MiB and parks every claim. So `sudo faber setup` drops them from the
+/// `overrides.json` it migrates, and `config.toml`'s values, or the defaults,
+/// apply, as after a settings save (`drop_tuning_overrides`). The rest of the
+/// file, pins, holds and the other knobs, is the operator's and is kept.
+pub const VM_SIZED_TUNING: [&str; 2] = ["reserve_mib", "headroom_mib"];
+
+/// The hidden subcommand `sudo faber setup` runs, as `_faber`, on the
+/// `overrides.json` it migrated: root never parses what it copies.
+pub const DROP_VM_TUNING_COMMAND: &str = "drop-vm-tuning";
+
+/// The argv (after the program) of [`DROP_VM_TUNING_COMMAND`] on `overrides`.
+pub fn drop_vm_tuning_args(overrides: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        DROP_VM_TUNING_COMMAND.into(),
+        "--overrides".into(),
+        overrides.as_os_str().to_owned(),
+    ]
+}
+
+/// The temporary file [`drop_vm_sized_tuning_at`] writes beside `name` before
+/// renaming it over `name`. A fixed name, so setup can remove what a killed
+/// rewrite left behind.
+pub fn vm_tuning_tmp_name(name: &str) -> String {
+    format!("{name}.rewrite")
+}
+
+/// The [`VM_SIZED_TUNING`] knobs a rewrite dropped, each with the value it had.
+pub type DroppedKnobs = Vec<(&'static str, serde_json::Value)>;
+
+/// What [`drop_vm_sized_tuning_at`] did to an overrides file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmTuning {
+    /// Neither knob is in the file, which is left as it is.
+    Absent,
+    /// The knobs dropped, each with the value it had.
+    Dropped(DroppedKnobs),
+    /// The file does not parse as overrides. The daemon ignores such a file
+    /// whole ([`Overrides::load`]), these knobs with it, so it is left as it
+    /// is.
+    Unparsed(String),
+}
+
+impl std::fmt::Display for VmTuning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VmTuning::Absent => write!(
+                f,
+                "no {} or {} to drop; left as it is",
+                VM_SIZED_TUNING[0], VM_SIZED_TUNING[1]
+            ),
+            VmTuning::Dropped(knobs) => {
+                let list: Vec<String> = knobs.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                write!(
+                    f,
+                    "dropped {}: sized for the VM the per-user install ran on, not the engine \
+                     VM; config.toml's value applies",
+                    list.join(", ")
+                )
+            }
+            VmTuning::Unparsed(why) => write!(
+                f,
+                "does not parse as overrides ({why}); left as it is, and the daemon ignores it"
+            ),
+        }
+    }
+}
+
+/// `text` without [`VM_SIZED_TUNING`], and the values the knobs had: `Ok(None)`
+/// when neither is there. Every other key, known to this binary or not, is
+/// kept with its value. `Err` when the text is not overrides the daemon would
+/// read.
+pub fn drop_vm_sized_tuning(text: &str) -> Result<Option<(String, DroppedKnobs)>, String> {
+    serde_json::from_str::<Overrides>(text).map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "not a JSON object".to_string())?;
+    let dropped: DroppedKnobs = VM_SIZED_TUNING
+        .iter()
+        .filter_map(|&k| object.remove(k).map(|v| (k, v)))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(None);
+    }
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    Ok(Some((text, dropped)))
+}
+
+/// Drop [`VM_SIZED_TUNING`] from the overrides file at `path`, in place: the
+/// new text goes to [`vm_tuning_tmp_name`] beside it, with the file's own
+/// permissions, and is renamed over it. A failure leaves the file as it was
+/// and removes the temporary one. Run as `_faber` by setup
+/// ([`DROP_VM_TUNING_COMMAND`]).
+pub fn drop_vm_sized_tuning_at(path: &Path) -> anyhow::Result<VmTuning> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(VmTuning::Unparsed("not UTF-8".to_string()))
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let (text, dropped) = match drop_vm_sized_tuning(&text) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(VmTuning::Absent),
+        Err(why) => return Ok(VmTuning::Unparsed(why)),
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("{} has no UTF-8 file name", path.display()))?;
+    let tmp = path.with_file_name(vm_tuning_tmp_name(name));
+    let written = (|| -> anyhow::Result<()> {
+        let permissions = std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions();
+        // What a rewrite killed half-way left behind.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {}", tmp.display()))
+            }
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        file.set_permissions(permissions)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming onto {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(VmTuning::Dropped(dropped))
+}
+
 /// The permission bits `FileConfig::save_to` copies from the file it replaces
 /// (`& 0o777`: setuid, setgid and sticky never carry over); `None` off Unix.
 #[cfg(unix)]
@@ -5883,6 +6087,35 @@ mod tests {
         assert_eq!(partial.host.machine_share().as_str(), "partial");
         assert!(partial.host.machine_share().yields_to_pressure());
         assert!(partial.validate().is_empty(), "{:?}", partial.validate());
+    }
+
+    #[test]
+    fn light_extras_under_a_hold_ship_off_and_survive_the_round_trip() {
+        // ADR-0021, amendment of 2026-11-28: absent keeps one job, and a config
+        // without the key serializes byte-identical to one written before it.
+        let unstated = with_host("keep_memory_gib = 16");
+        assert_eq!(unstated.host.machine_hold_light_extras, None);
+        assert!(!unstated.host.light_extras_under_hold());
+        let text = unstated.to_toml().unwrap();
+        assert!(!text.contains("light_extras"), "{text}");
+        let reread: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(reread.to_toml().unwrap(), text);
+
+        for (line, want, on) in [
+            ("machine_hold_light_extras = true", Some(true), true),
+            ("machine_hold_light_extras = false", Some(false), false),
+        ] {
+            let c = with_host(&format!("keep_memory_gib = 16\n{line}"));
+            assert_eq!(c.host.machine_hold_light_extras, want, "{line}");
+            assert_eq!(c.host.light_extras_under_hold(), on, "{line}");
+            // `faber check-config` judges a file by these.
+            assert!(c.validate().is_empty(), "{:?}", c.validate());
+            assert!(crate::update::config_errors(&c, false).is_empty(), "{line}");
+            let text = c.to_toml().unwrap();
+            assert!(text.contains(line), "{text}");
+            let reread: FileConfig = toml::from_str(&text).unwrap();
+            assert_eq!(reread.host.machine_hold_light_extras, want, "{line}");
+        }
     }
 
     fn with_update(update: &str) -> FileConfig {
@@ -7384,6 +7617,7 @@ image = "ghcr.io/owner/my-runner:latest"
         let bad = MacosVmFile {
             count: Some(3),
             memory_mib: Some(512),
+            ..Default::default()
         };
         assert_eq!(
             bad.errors(),
@@ -7484,6 +7718,34 @@ image = "ghcr.io/owner/my-runner:latest"
         );
         assert!(!linux[0].contains("sudo faber setup"), "{linux:?}");
         assert!(vm_layout_warnings(&cfg, false, true).is_empty());
+    }
+
+    #[test]
+    fn a_macos_vm_count_set_from_the_cli_needs_the_session_account() {
+        // Issue #47: `faber config set macos_vm.count 1` goes through `edit`,
+        // then the save's validation, which refuses it without the account.
+        fn absent() -> bool {
+            false
+        }
+        fn present() -> bool {
+            true
+        }
+        let facts = |probe: fn() -> bool| WallFacts {
+            is_linux: false,
+            vm_session_account: probe,
+            ..WallFacts::current()
+        };
+        let cfg = vm_profile("");
+        let on = crate::config_cli::edit(&cfg, "macos_vm.count", Some("1")).unwrap();
+        let errs = on.validate_with_facts(facts(absent));
+        assert!(
+            errs.iter().any(|e| e.contains("sudo faber setup")),
+            "{errs:?}"
+        );
+        assert!(on.validate_with_facts(facts(present)).is_empty());
+        // 0 is not a choice to turn them on: saved without the account.
+        let off = crate::config_cli::edit(&cfg, "macos_vm.count", Some("0")).unwrap();
+        assert!(off.validate_with_facts(facts(absent)).is_empty());
     }
 
     #[test]
@@ -7783,6 +8045,122 @@ image = "ghcr.io/owner/my-runner:latest"
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// An overrides file as a per-user install left it: both VM-sized knobs
+    /// (round example values), a pin, a hold, a repo hold and every other knob.
+    const MIGRATED_OVERRIDES: &str = r#"{
+        "native_concurrency": 2,
+        "reserve_mib": 40960,
+        "headroom_mib": 2048,
+        "margin": 1.25,
+        "hard_ceiling": 0,
+        "ceiling": 4,
+        "pinned_caps": {"owner/demo:build": {"runner": {"cpus": 2.0, "memory_mib": 4096}}},
+        "hold": {"reason": "maintenance", "since_ms": 1700000000000},
+        "repo_holds": [{"repo": "owner/demo", "reason": "r", "by": "gate", "since_ms": 1}]
+    }"#;
+
+    /// #33: setup's rewrite of a migrated `overrides.json` drops the two knobs
+    /// that are amounts of the old VM's memory, says what they were, and keeps
+    /// the pins, the holds and every other knob.
+    #[test]
+    fn a_migrated_overrides_file_loses_only_its_vm_sized_tuning() {
+        let (text, dropped) = drop_vm_sized_tuning(MIGRATED_OVERRIDES).unwrap().unwrap();
+        assert_eq!(
+            dropped,
+            vec![
+                ("reserve_mib", serde_json::json!(40960)),
+                ("headroom_mib", serde_json::json!(2048)),
+            ]
+        );
+        let back: Overrides = serde_json::from_str(&text).unwrap();
+        let before: Overrides = serde_json::from_str(MIGRATED_OVERRIDES).unwrap();
+        assert_eq!((back.reserve_mib, back.headroom_mib), (None, None));
+        assert_eq!(back.pinned_caps.len(), 1);
+        assert_eq!(
+            back.pinned_caps["owner/demo:build"].runner.memory_mib,
+            before.pinned_caps["owner/demo:build"].runner.memory_mib
+        );
+        assert_eq!(back.hold, before.hold);
+        assert_eq!(back.repo_holds, before.repo_holds);
+        assert_eq!(back.native_concurrency, Some(2));
+        assert_eq!(back.margin, Some(1.25));
+        assert_eq!(back.hard_ceiling, Some(0));
+        assert_eq!(back.ceiling, Some(HardCeiling::Fixed(4)));
+        // A key this binary does not know is kept too.
+        let (text, _) = drop_vm_sized_tuning(r#"{"reserve_mib": 1, "later_key": [1]}"#)
+            .unwrap()
+            .unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, serde_json::json!({"later_key": [1]}));
+    }
+
+    /// #33: a file with neither knob is not rewritten, and one the daemon
+    /// would not read is not touched either: it ignores such a file whole.
+    #[test]
+    fn overrides_without_vm_sized_tuning_are_left_as_they_are() {
+        let plain = r#"{"pinned_caps": {"k": {"runner": {"memory_mib": 4096}}}, "margin": 1.5}"#;
+        assert_eq!(drop_vm_sized_tuning(plain), Ok(None));
+        assert_eq!(drop_vm_sized_tuning("{}"), Ok(None));
+        assert!(drop_vm_sized_tuning("{ not json").is_err());
+        assert!(drop_vm_sized_tuning(r#"{"reserve_mib": "big"}"#).is_err());
+
+        let path = overrides_tmp("vm-tuning-plain");
+        std::fs::write(&path, plain).unwrap();
+        assert_eq!(drop_vm_sized_tuning_at(&path).unwrap(), VmTuning::Absent);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+        std::fs::write(&path, r#"{"reserve_mib": "big"}"#).unwrap();
+        assert!(matches!(
+            drop_vm_sized_tuning_at(&path).unwrap(),
+            VmTuning::Unparsed(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"reserve_mib": "big"}"#
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #33: the rewrite replaces the file whole, keeps its permissions and
+    /// clears what a killed rewrite left beside it; a failed one leaves the
+    /// file as it was and no temporary file.
+    #[test]
+    fn the_vm_tuning_rewrite_is_atomic() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = overrides_tmp("vm-tuning-file");
+        let dir = path.parent().unwrap().to_path_buf();
+        let tmp = dir.join(vm_tuning_tmp_name("overrides.json"));
+        std::fs::write(&path, MIGRATED_OVERRIDES).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(&tmp, "half a fi").unwrap();
+        let done = drop_vm_sized_tuning_at(&path).unwrap();
+        assert!(
+            done.to_string()
+                .starts_with("dropped reserve_mib = 40960, headroom_mib = 2048"),
+            "{done}"
+        );
+        let back: Overrides =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.reserve_mib, None);
+        assert_eq!(back.pinned_caps.len(), 1);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!tmp.exists());
+
+        // A directory that cannot take the temporary file: nothing changes.
+        std::fs::write(&path, MIGRATED_OVERRIDES).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes there anyway; the check needs an account that cannot.
+        let as_root = std::fs::write(dir.join("probe"), b"").is_ok();
+        let failed = drop_vm_sized_tuning_at(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !as_root {
+            assert!(failed.is_err(), "{failed:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), MIGRATED_OVERRIDES);
+            assert!(!tmp.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn repo_config_cannot_widen_trust() {
         // The whole safety argument: a PR-reachable `.faber/config.toml` is
@@ -7887,6 +8265,31 @@ allowed_events = ["pull_request_target"]"#,
         assert_eq!(cfg.runner_image.idle_ttl_hours, 168);
         assert_eq!(cfg.runner_image.build_timeout_secs, 1200);
         assert!(cfg.runner_image.dockerfile.is_none());
+    }
+
+    #[test]
+    fn tools_disk_idle_ttl_defaults_on_and_zero_turns_it_off() {
+        let h = |t: &str| {
+            FileConfig::load_from_str(t, "test")
+                .unwrap()
+                .macos_vm
+                .tools_disk_idle()
+        };
+        let hours = |n: u64| Some(std::time::Duration::from_secs(n * 3600));
+        assert_eq!(h(""), hours(168), "absent = 168 h");
+        assert_eq!(h("[macos_vm]\ncount = 1"), hours(168));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 24"), hours(24));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 0"), None);
+        let bad =
+            FileConfig::load_from_str("[macos_vm]\ntools_disk_idle_ttl_hours = 999999999", "test")
+                .unwrap();
+        assert!(
+            bad.macos_vm
+                .errors()
+                .iter()
+                .any(|e| e.contains("tools_disk_idle_ttl_hours")),
+            "check-config refuses an absurd window"
+        );
     }
 
     #[test]

@@ -636,6 +636,25 @@ fn keeps_newer_daemon(s: &HostState) -> bool {
     }
 }
 
+/// Whether the daemon step leaves the installed daemon in place: it is this
+/// build, or a newer copy setup keeps. Only then may a launcher or agent setup
+/// was not given be kept beside it (#50). Any other plan installs a daemon of
+/// another release, and a kept companion may be of the old one: setup cannot
+/// tell, since it never runs a file `_faber` can write to ask its version, and
+/// the Swift binaries carry no version marker to read.
+///
+/// It agrees with the daemon step in `plan::binary_steps`: a missing daemon,
+/// an older or unmarked one, one `--replace-daemon` replaces, and one that is
+/// not a regular file or is unreadable are all "replaced"; the last two
+/// refuse or stop the plan there anyway without `--replace-daemon`.
+fn daemon_stays(s: &HostState) -> bool {
+    let this_build = matches!(
+        &s.daemon_bin,
+        BinProbe::File { sha256, .. } if s.exe_sha256.as_deref() == Some(sha256.as_str())
+    );
+    this_build || keeps_newer_daemon(s)
+}
+
 /// The launcher's directory: `_faber`'s 0755, under directories only root can
 /// change.
 fn launcher_dir_step(s: &HostState, faber: Account) -> Step {
@@ -835,12 +854,29 @@ fn companion_step(s: &HostState, ids: plan::Ids, c: Companion<'_>) -> Step {
             }
         }
         (LauncherSource::None, BinProbe::File { uid, gid, mode, .. }) => {
-            if owned(uid, gid, mode) {
+            if owned(uid, gid, mode) && daemon_stays(s) {
                 step(
                     sec(),
                     Status::Ok,
                     subject,
                     format!("kept: {FABER_ACCOUNT}'s, 0755 (none new given)"),
+                )
+            } else if owned(uid, gid, mode) {
+                // The installed one may be of the release before this
+                // daemon, and its version is not asked: running it as root is
+                // what AGENTS.md forbids. So keeping it is refused, at the plan.
+                step(
+                    sec(),
+                    Status::Refused,
+                    subject,
+                    format!(
+                        "not kept: this plan installs a daemon of another release, and \
+                         {what} installed beside it may not speak to it. Setup never runs \
+                         the installed copy to ask its version. Build faber, faber-vm and \
+                         faber-agent into one directory and run setup from there \
+                         (docs/manual-update.md, step 5), or pass --launcher PATH with \
+                         faber-agent beside it"
+                    ),
                 )
             } else {
                 step(
@@ -2804,6 +2840,124 @@ pub(crate) mod tests {
             version: None,
         };
         assert!(actions(&s).contains(&VmAction::InstallLauncher));
+    }
+
+    /// Every daemon the plan installs in place of the one there, as the
+    /// daemon step in `plan::binary_steps` decides it (#50).
+    fn replaced_daemons() -> Vec<(&'static str, BinProbe, bool)> {
+        let file = |version: Option<&str>| BinProbe::File {
+            sha256: "7".repeat(64),
+            uid: 451,
+            gid: 451,
+            mode: 0o100_755,
+            version: version.map(Into::into),
+        };
+        vec![
+            ("missing", BinProbe::Missing, false),
+            ("an older marker", file(Some("0.3.12+g1234567")), false),
+            ("no marker", file(None), false),
+            (
+                "newer, --replace-daemon",
+                file(Some("9.9.9+gfffffff")),
+                true,
+            ),
+            (
+                "not a regular file, --replace-daemon",
+                BinProbe::NotRegular,
+                true,
+            ),
+        ]
+    }
+
+    /// A launcher setup was not given is not kept beside a daemon the plan
+    /// replaces: the plan is refused, so it swaps nothing, the daemon
+    /// included. Setup never runs the installed launcher to ask its version:
+    /// `plan` takes no runner at all, only the probed facts.
+    #[test]
+    fn a_kept_launcher_beside_a_new_daemon_is_refused() {
+        let subject = launcher_path(&set_up_mac().layout).display().to_string();
+        for (case, daemon, replace) in replaced_daemons() {
+            let mut s = set_up_mac();
+            s.vm_runtime.launcher_source = LauncherSource::None;
+            s.daemon_bin = daemon;
+            s.opts.replace_daemon = replace;
+            let st = find(&vm_steps(&s), &subject).clone();
+            assert_eq!(st.status, Status::Refused, "{case}: {}", st.detail);
+            assert!(st.detail.contains("step 5"), "{case}: {}", st.detail);
+            assert!(st.detail.contains("--launcher"), "{case}: {}", st.detail);
+            let steps = plan(&s);
+            // The daemon swap is in the plan, and the refusal stops it: a
+            // refused plan applies nothing (`setup::run`).
+            assert!(
+                steps
+                    .iter()
+                    .any(|st| st.action == Some(Action::InstallDaemon)),
+                "{case}"
+            );
+            assert!(counts(&steps).2 > 0, "{case}");
+        }
+    }
+
+    /// The same for the guest agent, when the launcher is given but no agent
+    /// sits beside it.
+    #[test]
+    fn a_kept_agent_beside_a_new_daemon_is_refused() {
+        let subject = agent_path(&set_up_mac().layout).display().to_string();
+        for (case, daemon, replace) in replaced_daemons() {
+            let mut s = set_up_mac();
+            s.vm_runtime.agent_source = LauncherSource::None;
+            s.daemon_bin = daemon;
+            s.opts.replace_daemon = replace;
+            let v = vm_steps(&s);
+            let launcher = find(&v, &launcher_path(&s.layout).display().to_string());
+            assert_eq!(launcher.status, Status::Ok, "{case}: {}", launcher.detail);
+            let st = find(&v, &subject).clone();
+            assert_eq!(st.status, Status::Refused, "{case}: {}", st.detail);
+            assert!(st.detail.contains("step 5"), "{case}: {}", st.detail);
+            assert!(st.detail.contains("--launcher"), "{case}: {}", st.detail);
+            assert!(counts(&plan(&s)).2 > 0, "{case}");
+        }
+    }
+
+    /// A launcher and agent setup was not given stay kept where the daemon
+    /// stays: this build's is installed (even misowned, which is rewritten
+    /// with the same bytes, not replaced), or a newer copy is kept.
+    #[test]
+    fn a_kept_companion_beside_a_daemon_that_stays_is_ok() {
+        let newer = BinProbe::File {
+            sha256: "9".repeat(64),
+            uid: 451,
+            gid: 451,
+            mode: 0o100_755,
+            version: Some("9.9.9+gfffffff".into()),
+        };
+        let this_build_misowned = BinProbe::File {
+            sha256: crate::setup::plan::tests::SHA.into(),
+            uid: 0,
+            gid: 0,
+            mode: 0o100_755,
+            version: None,
+        };
+        let this_build = set_up_mac().daemon_bin;
+        for (case, daemon) in [
+            ("this build", this_build),
+            ("this build, misowned", this_build_misowned),
+            ("a newer copy kept", newer),
+        ] {
+            let mut s = set_up_mac();
+            s.vm_runtime.launcher_source = LauncherSource::None;
+            s.vm_runtime.agent_source = LauncherSource::None;
+            s.daemon_bin = daemon;
+            let v = vm_steps(&s);
+            for p in [launcher_path(&s.layout), agent_path(&s.layout)] {
+                let st = find(&v, &p.display().to_string());
+                assert_eq!(st.status, Status::Ok, "{case}: {}", st.detail);
+                assert!(st.detail.starts_with("kept:"), "{case}: {}", st.detail);
+            }
+            let got = actions(&s);
+            assert!(!got.contains(&VmAction::InstallLauncher), "{case}");
+            assert!(!got.contains(&VmAction::InstallAgent), "{case}");
+        }
     }
 
     /// The launcher lives outside `D`, which `_faber_vm` cannot traverse, in a

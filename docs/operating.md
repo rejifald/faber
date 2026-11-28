@@ -582,6 +582,22 @@ keys, faber warns at every boot
 ([ADR-0021](adrs/0021-the-machine-share-is-declared-not-left-over.md));
 [docs/autolimiter.md](autolimiter.md#the-machines-share-adr-0021) has the arithmetic.
 
+While that pressure or swap hold is on, faber still runs one job. To let short, light
+jobs through beside it, turn on light extras:
+
+```toml
+[host]
+machine_hold_light_extras = true
+```
+
+Beside the one job, up to 2 Docker jobs whose memory cap is at most 1 GiB then run too,
+so the hold costs the Mac at most 2 GiB more, for about as long as such a job takes.
+Every other gate still applies to them, and a macOS VM job still waits for nothing to be
+running. Once the job they ran beside ends, no new one joins them, so a heavy job waits
+no longer than the light ones already running. The key is off unless you set it, and
+it is read when faber starts
+([ADR-0021's amendment of 2026-11-28](adrs/0021-the-machine-share-is-declared-not-left-over.md#amendment-2026-11-28-light-extras-beside-the-floor)).
+
 Every VM faber runs comes out of the rest: the Linux VM (`[linux_vm] memory_mib`, 16384
 unless set) and each macOS VM. On macOS a VM never gives memory back, so a bigger VM is
 not spare capacity. It is memory the Mac loses for as long as the VM runs.

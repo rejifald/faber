@@ -1463,35 +1463,76 @@ pub struct MissingImageView {
     pub cause: String,
 }
 
-/// A Docker profile whose image faber would pull from a Docker Hub user namespace
-/// only because `[host] pull_unqualified_images` is unstated (#156). A warning
-/// only: nothing about admission or health changes while it stands.
+/// A Docker image that would be pulled from a Docker Hub user namespace: a
+/// profile's own image only because `[host] pull_unqualified_images` is unstated
+/// (#156), or a dind sidecar or probe image that Docker pulls itself unless the
+/// key says `true`. A warning only: nothing about admission or health changes
+/// while it stands.
 #[derive(Debug, Clone, Serialize)]
 pub struct UnqualifiedImageView {
+    /// The profile, or empty for the autolimit probe image.
     pub profile: String,
+    /// Which setting holds it: `image`, `dind_image` or `probe_image`.
+    pub field: &'static str,
     pub image: String,
     /// What the risk is and how to settle it, as boot logs it.
     pub message: String,
 }
 
-/// The profiles [`UnqualifiedImageView`] lists. Boot warns about each, on the
+/// The images [`UnqualifiedImageView`] lists. Boot warns about each, on the
 /// terms of [`cpu_unstated_warning`]: the old behaviour stands, and says so.
-fn unqualified_images(profiles: &[Profile], host: &HostPolicy) -> Vec<UnqualifiedImageView> {
-    profiles
+fn unqualified_images(
+    profiles: &[Profile],
+    host: &HostPolicy,
+    probe_image: &str,
+) -> Vec<UnqualifiedImageView> {
+    use crate::profile_image::{docker_pull_risk, docker_pull_warning};
+    let setting = host.pull_unqualified_images;
+    let mut out = Vec::new();
+    for p in profiles {
+        let Backend::Docker(d) = &p.backend else {
+            continue;
+        };
+        if crate::profile_image::unstated_risk(&d.image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "image",
+                image: d.image.clone(),
+                message: crate::profile_image::unstated_warning(&p.name, &d.image),
+            });
+        }
+        // A denied profile never runs its dind image.
+        if d.dind.granted() && docker_pull_risk(&d.dind_image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "dind_image",
+                image: d.dind_image.clone(),
+                message: docker_pull_warning(
+                    &format!("profile {}", p.name),
+                    "dind_image",
+                    &d.dind_image,
+                    setting,
+                ),
+            });
+        }
+    }
+    let any_docker = profiles
         .iter()
-        .filter_map(|p| match &p.backend {
-            Backend::Docker(d)
-                if crate::profile_image::unstated_risk(&d.image, host.pull_unqualified_images) =>
-            {
-                Some(UnqualifiedImageView {
-                    profile: p.name.clone(),
-                    image: d.image.clone(),
-                    message: crate::profile_image::unstated_warning(&p.name, &d.image),
-                })
-            }
-            _ => None,
-        })
-        .collect()
+        .any(|p| matches!(p.backend, Backend::Docker(_)));
+    if any_docker && docker_pull_risk(probe_image, setting) {
+        out.push(UnqualifiedImageView {
+            profile: String::new(),
+            field: "probe_image",
+            image: probe_image.to_string(),
+            message: docker_pull_warning(
+                "the autolimit probes and cache scans",
+                "[autolimit] probe_image",
+                probe_image,
+                setting,
+            ),
+        });
+    }
+    out
 }
 
 /// A profile whose runner GitHub has announced it will retire (#64). A warning
@@ -2165,6 +2206,19 @@ const REJECTED_RETRY_MS: u64 = 10 * 60 * 1000;
 /// the hourly probe into a burst.
 const PROBE_REPOS: usize = 50;
 
+/// Write the limiter's queued `machine` events (a pressure change, a swap hold
+/// starting or ending) to the audit log, once per machine tick.
+async fn machine_audit_loop(limiter: Arc<crate::limiter::Limiter>, audit: Audit) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        for event in limiter.take_machine_events() {
+            if let Err(e) = audit.append(&Record::machine(&event)).await {
+                warn!("audit append failed: {e}");
+            }
+        }
+    }
+}
+
 impl Orchestrator {
     /// Build the orchestrator for the account `owner` and open the audit log.
     ///
@@ -2192,10 +2246,21 @@ impl Orchestrator {
         // Read before the VM is probed, so the first budget is already planned
         // within the machine's share (ADR-0021 §2b).
         limiter.set_machine_share(cfg.host.machine_share());
+        limiter.set_light_extras(cfg.host.light_extras_under_hold());
         limiter.set_runs_macos_vms(
             cfg.profiles
                 .iter()
                 .any(|p| matches!(p.backend, Backend::MacosVm(_))),
+        );
+        limiter.set_largest_macos_profile_mib(
+            cfg.profiles
+                .iter()
+                .filter_map(|p| match &p.backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    Backend::Docker(_) => None,
+                })
+                .max()
+                .unwrap_or(0),
         );
         limiter.set_vm_layout(cfg.vm_layout);
         limiter.prime_machine().await;
@@ -2236,7 +2301,7 @@ impl Orchestrator {
             if let Some(msg) = dind_label_rule_warning(&cfg.profiles, &cfg.host) {
                 warn!("{msg}");
             }
-            for u in unqualified_images(&cfg.profiles, &cfg.host) {
+            for u in unqualified_images(&cfg.profiles, &cfg.host, &cfg.autolimit.probe_image) {
                 warn!("{}", u.message);
             }
             // ADR-0021 §3: the co-tenants' peak from before the restart, so a
@@ -2259,6 +2324,7 @@ impl Orchestrator {
             warn!("{msg}");
         }
         tokio::spawn(limiter.clone().machine_loop());
+        tokio::spawn(machine_audit_loop(limiter.clone(), audit.clone()));
 
         // ADR-0035: the git mirrors, when a docker profile asks for them. The
         // refresh runs on the first such profile's runner image, which has git
@@ -2647,17 +2713,20 @@ impl Orchestrator {
     /// still parked and published through `waiting`. `None` means the claim was
     /// reclaimed while it waited, and nothing was counted.
     ///
-    /// `image` is the job's golden image, which must be verified (ADR-0049 §7).
+    /// `vm` is the job's profile: its golden image must be verified (ADR-0049 §7),
+    /// and its `memory_mib` sets the VM's charge against the share (#21).
     async fn vm_slot(
         &self,
-        image: Option<&str>,
+        vm: Option<&crate::backend::MacosVmConfig>,
         cancel: &mut watch::Receiver<bool>,
         waiting: &std::sync::Mutex<Parking>,
     ) -> Option<VmRun> {
+        let image = vm.map(|v| v.image.as_str());
+        let profile_mib = vm.map(|v| u64::from(v.memory_mib.get()));
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => None,
-            run = self.limiter.vm_admit(image, |w| publish_wait(waiting, w.view())) => Some(run),
+            run = self.limiter.vm_admit(image, profile_mib, |w| publish_wait(waiting, w.view())) => Some(run),
         }
     }
 
@@ -3064,7 +3133,13 @@ impl Orchestrator {
             .unwrap_or_default();
         // Charged past every gate: the VM holds its memory and a macOS slot
         // whatever the ledger says, so a new VM job's admission waits behind it.
-        let charge = self.limiter.vm_adopt();
+        let charge =
+            self.limiter.vm_adopt_sized(profile_idx.and_then(
+                |i| match &self.cfg.profiles[i].backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    _ => None,
+                },
+            ));
         let started_ms = r.started_unix.saturating_mul(1000);
 
         let rebuilt = match (mint, profile_idx) {
@@ -3168,6 +3243,7 @@ impl Orchestrator {
                     repo: &repo,
                     job_id: r.job_id,
                     executed_job_id: None,
+                    run_id: None,
                     // No class: nothing about a VM job feeds the learner.
                     class: None,
                     label: None,
@@ -3734,7 +3810,8 @@ impl Orchestrator {
             .collect();
         let runner_retirements = self.runner_retirements(now_ms());
         // A credential that claims nothing makes the host unhealthy, so the
-        // menu-bar app, which reads only `healthy` and `last_error`, shows it.
+        // menu-bar app shows it through `healthy` and `last_error`. An expiring
+        // token claims still, so the app reads `credential` for that (ADR-0027).
         let last_error = self
             .health
             .lock()
@@ -3852,7 +3929,11 @@ impl Orchestrator {
             last_error,
             missing_images,
             runner_retirements,
-            unqualified_images: unqualified_images(&self.cfg.profiles, &self.cfg.host),
+            unqualified_images: unqualified_images(
+                &self.cfg.profiles,
+                &self.cfg.host,
+                &self.cfg.autolimit.probe_image,
+            ),
             instance: self.instance.clone(),
             peers: self.peers.lock().unwrap().view(),
             budget,
@@ -4152,10 +4233,13 @@ impl Orchestrator {
             result: Some(result.to_string()),
             duration_ms: Some(run.duration_ms),
             executed_job_id: run.executed_job_id,
+            run_id: run.run_id,
             class: run.class.map(str::to_string),
             label: run.label.map(str::to_string),
             mem_peak_runner_mib: report.runner_peak_mib,
             mem_peak_dind_mib: report.dind_peak_mib,
+            mem_cgroup_peak_runner_mib: report.runner_cgroup_peak_mib,
+            mem_cgroup_peak_dind_mib: report.dind_cgroup_peak_mib,
             // `oom` stays the collapsed either-container boolean that replay and
             // every historical line depend on; the two below say *which*, which is
             // what makes a peak/OOM pair readable after the fact.
@@ -6327,6 +6411,7 @@ fn spawn_adopted(
                 repo: &a.repo,
                 job_id: a.job_id,
                 executed_job_id: named.executed,
+                run_id: None,
                 class: class.as_deref(),
                 label: named.label.as_deref(),
                 profile: &orch.cfg.profiles[profile_idx].name,
@@ -7040,11 +7125,11 @@ fn spawn_provision(
                 {
                     break None;
                 }
-                let image = match &orch.cfg.profiles[profile_idx].backend {
-                    Backend::MacosVm(vm) => Some(vm.image.as_str()),
+                let vm = match &orch.cfg.profiles[profile_idx].backend {
+                    Backend::MacosVm(vm) => Some(vm),
                     Backend::Docker(_) => None,
                 };
-                let slot = orch.vm_slot(image, &mut cancel, &waiting).await;
+                let slot = orch.vm_slot(vm, &mut cancel, &waiting).await;
                 match slot {
                     Some(p) if orch.repo_block(&repo, &labels).await.is_some() => drop(p),
                     Some(p) if orch.gh.mint_turn(now_ms()).is_err() => drop(p),
@@ -7119,6 +7204,8 @@ fn spawn_provision(
                 repo: &repo,
                 job_id,
                 executed_job_id: executed,
+                // The claim's run names the job the runner was minted for only.
+                run_id: executed.is_none().then_some(run_id),
                 class: class.as_deref(),
                 label: label.as_deref(),
                 profile: &orch.cfg.profiles[profile_idx].name,
@@ -9274,6 +9361,11 @@ struct Finished<'a> {
     job_id: u64,
     /// The job GitHub actually dispatched to it, when that differs from `job_id`.
     executed_job_id: Option<u64>,
+    /// The workflow run of the job that ran: the claim's run when the runner ran
+    /// the job it was minted for, `None` when it ran another (ADR-0044) or the
+    /// claim had no run to name. A reader then takes the run from that job's
+    /// `decision` line.
+    run_id: Option<u64>,
     /// The learner class this sample was fed into — `None` when it was refused
     /// (see the `class` field of [`Record`]).
     class: Option<&'a str>,
@@ -15690,6 +15782,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: Some(9),
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · visual"),
                 profile: "linux-docker",
@@ -15731,6 +15824,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "linux-docker",
@@ -15769,6 +15863,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "macos",
@@ -15826,6 +15921,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: executed,
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",
@@ -15837,6 +15933,20 @@ pub(crate) mod tests {
             own: None,
             job_unknown: false,
         }
+    }
+
+    #[tokio::test]
+    async fn an_outcome_names_the_workflow_run_of_the_job_that_ran() {
+        let (orch, tmp) = test_orch();
+        let report = RunReport::default();
+        for (job_id, run_id) in [(7, Some(55)), (8, None)] {
+            let mut run = footprint_run(job_id, None);
+            run.run_id = run_id;
+            orch.record_outcome(run, &report).await;
+        }
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["run_id"], 55);
+        assert!(lines[1].get("run_id").is_none(), "{}", lines[1]);
     }
 
     #[tokio::test]
@@ -16417,6 +16527,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16478,6 +16589,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16569,6 +16681,7 @@ pub(crate) mod tests {
                 repo: "owner/demo",
                 job_id: MINTED_FOR,
                 executed_job_id: Some(RAN),
+                run_id: None,
                 class: Some("owner/demo::900::test"),
                 label: Some("owner/demo · CI · test"),
                 profile: "faber-docker",
@@ -16629,6 +16742,7 @@ pub(crate) mod tests {
                 // Unset because the runner ran exactly the job it was minted for —
                 // `class` being present is what says the attribution succeeded.
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16670,6 +16784,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::e2e"),
                 label: Some("o/r · ci · e2e"),
                 profile: "linux-docker",
@@ -16707,6 +16822,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16785,6 +16901,7 @@ pub(crate) mod tests {
                     repo: "o/r",
                     job_id: i as u64,
                     executed_job_id: None,
+                    run_id: None,
                     class: None,
                     label: None,
                     profile: "linux-docker",
@@ -16842,6 +16959,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16867,6 +16985,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 43,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -17323,6 +17442,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: None,
+            run_id: None,
             class,
             label: Some("owner/demo · ci · e2e"),
             profile: "linux-docker",
@@ -20899,7 +21019,7 @@ pub(crate) mod tests {
             docker_profile("ghcr", "ghcr.io/owner/my-runner:1"),
             profile_named("macos", &["self-hosted", "macOS"]),
         ];
-        let unstated = unqualified_images(&profiles, &HostPolicy::default());
+        let unstated = unqualified_images(&profiles, &HostPolicy::default(), "busybox");
         assert_eq!(
             unstated
                 .iter()
@@ -20914,7 +21034,7 @@ pub(crate) mod tests {
                 ..HostPolicy::default()
             };
             assert!(
-                unqualified_images(&profiles, &host).is_empty(),
+                unqualified_images(&profiles, &host, "busybox").is_empty(),
                 "{stated:?}"
             );
         }
@@ -20922,6 +21042,71 @@ pub(crate) mod tests {
         let view = orch.view().await;
         assert_eq!(view.unqualified_images.len(), 1);
         assert!(view.healthy, "a warning, not a fault");
+    }
+
+    /// #9: a dind sidecar or probe image in a Docker Hub user namespace is
+    /// pulled by Docker itself, so it warns under an unstated or `false` key and
+    /// stays quiet under `true`; official, qualified, digest-pinned and
+    /// dind-denied images never warn.
+    #[tokio::test]
+    async fn a_docker_pulled_hub_image_is_warned_about_unless_the_key_is_true() {
+        use crate::docker::DindGrant::{Denied, Granted};
+        let with_dind = |name: &str, dind: &str, grant: crate::docker::DindGrant| {
+            let mut p = docker_profile(name, "ghcr.io/owner/my-runner:1");
+            if let Backend::Docker(d) = &mut p.backend {
+                d.dind_image = dind.to_string();
+                d.dind = grant;
+            }
+            p
+        };
+        let profiles = vec![
+            with_dind("hub", "owner/dind:27", Granted),
+            with_dind("denied", "owner/dind:27", Denied),
+            with_dind("official", "docker:dind", Granted),
+            with_dind("docker-io", "docker.io/owner/dind:27", Granted),
+            with_dind("pinned", "owner/dind@sha256:abc", Granted),
+        ];
+        let kinds = |host: &HostPolicy, probe: &str| {
+            unqualified_images(&profiles, host, probe)
+                .iter()
+                .map(|u| (u.profile.clone(), u.field))
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            ("hub".to_string(), "dind_image"),
+            (String::new(), "probe_image"),
+        ];
+        for stated in [None, Some(false)] {
+            let host = HostPolicy {
+                pull_unqualified_images: stated,
+                ..HostPolicy::default()
+            };
+            assert_eq!(kinds(&host, "owner/busybox"), both, "{stated:?}");
+            assert_eq!(
+                kinds(&host, "busybox"),
+                [("hub".to_string(), "dind_image")],
+                "{stated:?}"
+            );
+        }
+        let accepted = HostPolicy {
+            pull_unqualified_images: Some(true),
+            ..HostPolicy::default()
+        };
+        assert!(kinds(&accepted, "owner/busybox").is_empty());
+        assert!(kinds(&HostPolicy::default(), "ghcr.io/owner/busybox")
+            .iter()
+            .all(|(_, f)| *f != "probe_image"));
+        // The profile's own image and its dind image are two entries.
+        let mut p = docker_profile("both", "owner/my-runner:1");
+        if let Backend::Docker(d) = &mut p.backend {
+            d.dind_image = "owner/dind:27".to_string();
+            d.dind = Granted;
+        }
+        let two = unqualified_images(&[p], &HostPolicy::default(), "busybox");
+        assert_eq!(
+            two.iter().map(|u| u.field).collect::<Vec<_>>(),
+            ["image", "dind_image"]
+        );
     }
 
     // --- GitHub retiring a profile's runner warns, and only warns (#64) -----
@@ -20973,6 +21158,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: Some(job_id + 100),
+            run_id: None,
             class: None,
             label: None,
             profile: "linux-docker",
@@ -21070,6 +21256,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: executed,
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",

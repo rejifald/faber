@@ -31,7 +31,8 @@ pub fn now_ms() -> u64 {
 /// (a job got past its job-started hook — see [`Record::job_start`]), `"control"`
 /// (a trust-widening settings change through the control API, allowed or refused —
 /// see [`Record::control`]), `"grant"` (a change to the VM wall's grants, made
-/// as root — see [`Record::grant`]), or `"waste"` (a claim found likely wasted —
+/// as root — see [`Record::grant`]), `"machine"` (the machine's pressure level
+/// changing, or a swap hold starting or ending — see [`Record::machine`]), or `"waste"` (a claim found likely wasted —
 /// see [`Record::waste`]). Fields not relevant to a kind are omitted.
 ///
 /// Every field is optional but `ts_ms` / `kind` / `repo` / `job_id`, so build one
@@ -90,6 +91,15 @@ pub struct Record {
     /// Observed dind-container memory peak (MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_peak_dind_mib: Option<u64>,
+    /// The runner cgroup's own `memory.peak` (MiB), page cache included
+    /// (`outcome` records only; rejifald/faber#57). Measurement beside
+    /// `mem_peak_runner_mib`, which stays the sampled `docker stats` peak the
+    /// learner reads. Omitted when the file was never readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_runner_mib: Option<u64>,
+    /// The dind cgroup's `memory.peak` (MiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_dind_mib: Option<u64>,
     /// Whether *either* container was OOM-killed (a censored peak → force-bump).
     ///
     /// Kept as-is now that `oom_runner`/`oom_dind` record the two separately: it is
@@ -271,6 +281,17 @@ pub struct Record {
     /// checkpoint how much has accrued since).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub armed_ms: Option<u64>,
+    /// The machine's memory demand in MiB (`machine` lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demand_mib: Option<u64>,
+    /// The swap-out rate now, MiB per minute over the last minute (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_rate_mib_per_min: Option<u64>,
+    /// The highest swap-out rate since the previous `machine` line (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_peak_mib_per_min: Option<u64>,
     /// How the caller reached the control API: `socket` or `session` (`control`
     /// lines only; ADR-0028).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +364,8 @@ impl Record {
             label: None,
             mem_peak_runner_mib: None,
             mem_peak_dind_mib: None,
+            mem_cgroup_peak_runner_mib: None,
+            mem_cgroup_peak_dind_mib: None,
             oom: None,
             oom_runner: None,
             oom_dind: None,
@@ -372,6 +395,9 @@ impl Record {
             cooloff_ms: None,
             until_ms: None,
             armed_ms: None,
+            demand_mib: None,
+            swapout_rate_mib_per_min: None,
+            swapout_peak_mib_per_min: None,
             caller: None,
             caller_class: None,
             uid: None,
@@ -516,6 +542,23 @@ impl Record {
             armed_ms,
             cause: Some(cause),
             ..Self::new(crate::reserve::AUDIT_KIND, "", 0)
+        }
+    }
+
+    /// Build a `machine` record (ADR-0021, observe phase): the pressure level
+    /// changed (`action` is `pressure`, `reason` the level entered), or a swap hold
+    /// started or ended (`action` is `swap`, `reason` `started` or `ended`). It
+    /// carries the machine's demand and the swap-out rate now and at its highest
+    /// since the previous `machine` line, so a host's own log can choose
+    /// thresholds. Written only on a change, never every tick.
+    pub fn machine(event: &crate::machine::MachineEvent) -> Self {
+        Self {
+            action: Some(event.action.to_string()),
+            reason: Some(event.reason.to_string()),
+            demand_mib: event.demand_mib,
+            swapout_rate_mib_per_min: event.swapout_rate_mib_per_min,
+            swapout_peak_mib_per_min: event.swapout_peak_mib_per_min,
+            ..Self::new("machine", "", 0)
         }
     }
 
@@ -1471,6 +1514,43 @@ mod tests {
         assert_eq!(replayed.len(), 1, "only the learned outcome is replayed");
         assert_eq!(replayed[0].class, "o/r::1::build");
         assert_eq!(replayed[0].mem_peak_runner_mib, Some(900));
+    }
+
+    #[tokio::test]
+    async fn the_cgroup_peak_rides_the_outcome_line_and_old_lines_replay() {
+        let dir = TempDir::new();
+        let audit = Audit::at(dir.path.join("audit.jsonl"));
+        let read = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            mem_cgroup_peak_runner_mib: Some(1_400),
+            mem_cgroup_peak_dind_mib: Some(60),
+            ..rec(1)
+        };
+        // Neither file readable: the keys are absent, not null or zero.
+        let unread = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            ..rec(2)
+        };
+        for r in [&read, &unread] {
+            audit.append(r).await.expect("append");
+        }
+        let text = std::fs::read_to_string(&audit.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("\"mem_cgroup_peak_runner_mib\":1400"));
+        assert!(lines[0].contains("\"mem_cgroup_peak_dind_mib\":60"));
+        assert!(!lines[1].contains("mem_cgroup_peak"));
+
+        // A line written before the fields existed still replays, learner fields intact.
+        let old = r#"{"ts_ms":1,"kind":"outcome","job_id":3,"class":"o/r::1::build","mem_peak_runner_mib":700}"#;
+        std::fs::write(&audit.path, format!("{old}\n{}\n", lines[0])).unwrap();
+        let replayed = audit.replay_outcomes();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].mem_peak_runner_mib, Some(700));
+        assert_eq!(replayed[1].mem_peak_runner_mib, Some(900));
     }
 
     #[tokio::test]

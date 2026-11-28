@@ -138,7 +138,14 @@ plutil -extract FaberBuild raw desktop/src-tauri/target/release/bundle/macos/fab
 ```
 
 The three versions and the app's `FaberBuild` stamp must match (`<version>+g<sha>`):
-setup refuses an agent, a launcher or an app that disagrees with the binary. The `ui/` build comes first because
+setup refuses an agent, a launcher or an app that disagrees with the binary.
+Setup also refuses to keep an installed launcher or agent it was not given
+when it is about to install a daemon other than the one in place: it never runs
+the installed copy to ask its version, and a kept one from an older release
+leaves a host that runs no jobs. Build all three here, or pass
+`--launcher PATH` with `faber-agent` beside it. A kept launcher and agent stay
+only beside a daemon setup leaves in place: this build's, or a newer copy it
+keeps. The `ui/` build comes first because
 `build.rs` embeds `ui/dist/dashboard`. Without it, `/settings` serves the
 "dashboard was not built" page, and `FABER_REQUIRE_UI=1` makes that build fail
 rather than install, as in `release.yml`. The `touch build.rs` is there because
