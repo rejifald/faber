@@ -799,6 +799,52 @@ mod tests {
         only_changed(&c, &e, &["profile", "0", "labels"]);
     }
 
+    /// `[macos_vm]` is skipped while empty, so `only_changed` has no table to
+    /// point into: compare everything else instead.
+    fn only_macos_vm_changed(before: &FileConfig, after: &FileConfig) {
+        let strip = |c: &FileConfig| {
+            let mut v = serde_json::to_value(c).unwrap();
+            v.as_object_mut().unwrap().remove("macos_vm");
+            v
+        };
+        assert_eq!(strip(before), strip(after));
+    }
+
+    #[test]
+    fn the_vm_layout_keys_are_set_unset_and_read_back() {
+        // Issue #47: the three keys reach `config set` through the form schema.
+        let c = cfg();
+        let e = edit(&c, "macos_vm.count", Some("0")).unwrap();
+        assert_eq!(e.macos_vm.count, Some(0));
+        only_macos_vm_changed(&c, &e);
+        let e = edit(&c, "macos_vm.memory_mib", Some("12288")).unwrap();
+        assert_eq!(e.macos_vm.memory_mib, Some(12288));
+        only_macos_vm_changed(&c, &e);
+        let e = edit(&c, "linux_vm.enabled", Some("false")).unwrap();
+        assert_eq!(e.linux_vm.enabled, Some(false));
+        only_changed(&c, &e, &["linux_vm", "enabled"]);
+
+        let mut set = c.clone();
+        set.macos_vm.count = Some(1);
+        set.macos_vm.memory_mib = Some(8192);
+        set.linux_vm.enabled = Some(true);
+        let e = edit(&set, "macos_vm.count", None).unwrap();
+        assert_eq!(e.macos_vm.count, None);
+        let e = edit(&set, "macos_vm.memory_mib", Some("")).unwrap();
+        assert_eq!(e.macos_vm.memory_mib, None);
+        let e = edit(&set, "linux_vm.enabled", None).unwrap();
+        assert_eq!(e.linux_vm.enabled, None);
+        // The read back is what `config get` prints: the saved value.
+        let text = edit(&c, "macos_vm.count", Some("0"))
+            .unwrap()
+            .to_toml()
+            .unwrap();
+        assert!(
+            text.contains("[macos_vm]") && text.contains("count = 0"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn unset_clears_optional_fields_and_empties_lists() {
         let mut c = cfg();

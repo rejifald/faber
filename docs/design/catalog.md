@@ -104,7 +104,7 @@ How many stories show each entry. Counted per story file.
 | Overview | Screens | 12 |
 | Popover | Screens | 46 |
 | PopoverFallback | Screens | 46 |
-| Settings | Screens | 56 |
+| Settings | Screens | 58 |
 
 ## Kit
 
@@ -1660,7 +1660,7 @@ The Settings page (anatomy.md § 5, Settings): the nav, the selected section ren
 - **Use when:** the dashboard's /settings page. Its state is seeded by `initial` for stories and tests.
 - **States:** loading, loaded, saving, saved with restart pending, invalid, refused, stale, can't load, started with flags, no profiles, raw clean, raw changed, raw TOML error, raw refused, raw blocked by form changes, raw stale, session ended
 - **Source:** `src/screens/Settings.tsx`
-- **Stories:** 56
+- **Stories:** 58
 
 | Prop | Type | Description |
 | --- | --- | --- |

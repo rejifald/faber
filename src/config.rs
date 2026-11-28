@@ -7487,6 +7487,34 @@ image = "ghcr.io/owner/my-runner:latest"
     }
 
     #[test]
+    fn a_macos_vm_count_set_from_the_cli_needs_the_session_account() {
+        // Issue #47: `faber config set macos_vm.count 1` goes through `edit`,
+        // then the save's validation, which refuses it without the account.
+        fn absent() -> bool {
+            false
+        }
+        fn present() -> bool {
+            true
+        }
+        let facts = |probe: fn() -> bool| WallFacts {
+            is_linux: false,
+            vm_session_account: probe,
+            ..WallFacts::current()
+        };
+        let cfg = vm_profile("");
+        let on = crate::config_cli::edit(&cfg, "macos_vm.count", Some("1")).unwrap();
+        let errs = on.validate_with_facts(facts(absent));
+        assert!(
+            errs.iter().any(|e| e.contains("sudo faber setup")),
+            "{errs:?}"
+        );
+        assert!(on.validate_with_facts(facts(present)).is_empty());
+        // 0 is not a choice to turn them on: saved without the account.
+        let off = crate::config_cli::edit(&cfg, "macos_vm.count", Some("0")).unwrap();
+        assert!(off.validate_with_facts(facts(absent)).is_empty());
+    }
+
+    #[test]
     fn switching_off_a_linux_vm_this_host_does_not_run_is_a_warning() {
         let mut cfg = vm_profile("");
         // Absent or on: nothing to say anywhere.
