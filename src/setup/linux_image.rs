@@ -1305,16 +1305,26 @@ fn keep_console(path: &Path, console: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// Put back what an interrupted [`swap_in`] left aside. The disk goes aside
-/// before the marker, so an aside disk says an old disk existed, and a marker
-/// aside with none says there was none.
+/// Put back what an interrupted [`swap_in`] left aside, through `rename` (a
+/// seam, so the tests can cut the recovery short after any step). The disk
+/// goes aside before the marker, so an aside disk says an old disk existed,
+/// and a marker aside with none says there was none.
 ///
-/// - Marker missing, its `.prev` there, and a disk `.prev` there: the old disk
-///   goes back over whatever disk is in place (no marker describes it), then
-///   the old marker beside it.
-/// - Marker missing, its `.prev` there, no disk `.prev`: the old marker described
-///   no disk (it was hand-deleted), so beside any disk now in place it would
-///   describe the wrong one. It is discarded.
+/// Putting a pair back takes three renames, and a run can be killed between
+/// any two, so the recovery marks itself before it touches the disk: the old
+/// marker moves from its `.prev` to `marker_back` (`.recovering`), a name only
+/// this function writes, then the old disk goes back, then the marker. A
+/// `marker_back` on disk is how a cut-short recovery is recognised: it is
+/// finished, never mistaken for a marker whose disk was hand-deleted.
+///
+/// - Marker missing, its `.prev` there, and a disk `.prev` there: the marker
+///   moves to `marker_back`, and the recovery goes on as below.
+/// - Marker missing and `marker_back` there (this run's recovery, or one cut
+///   short): the old disk, if still aside, goes back over whatever disk is in
+///   place (no marker describes it), then the old marker beside it.
+/// - Marker missing, its `.prev` there, no disk `.prev` and no `marker_back`:
+///   the old marker described no disk (it was hand-deleted), so beside any
+///   disk now in place it would describe the wrong one. It is discarded.
 /// - Otherwise, a disk gone with its `.prev` there (killed between the two
 ///   asides) comes back.
 fn recover_asides(
@@ -1322,18 +1332,24 @@ fn recover_asides(
     marker: &Path,
     disk_prev: &Path,
     marker_prev: &Path,
+    marker_back: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
-    let had_old_disk = there(disk_prev);
-    if !there(marker) && there(marker_prev) {
-        if had_old_disk {
-            std::fs::rename(disk_prev, disk)?;
-            std::fs::rename(marker_prev, marker)?;
+    if !there(marker) && !there(marker_back) && there(marker_prev) {
+        if there(disk_prev) {
+            rename(marker_prev, marker_back)?;
         } else {
             std::fs::remove_file(marker_prev)?;
         }
-    } else if had_old_disk && !there(disk) {
-        std::fs::rename(disk_prev, disk)?;
+    }
+    if !there(marker) && there(marker_back) {
+        if there(disk_prev) {
+            rename(disk_prev, disk)?;
+        }
+        rename(marker_back, marker)?;
+    } else if there(disk_prev) && !there(disk) {
+        rename(disk_prev, disk)?;
     }
     Ok(())
 }
@@ -1379,7 +1395,9 @@ async fn run_watched<H: ImageBuildHost>(
 /// asides are `.prev` names in `linux`, root's own directory. A run killed
 /// midway leaves its asides behind, possibly the only copy of the old image:
 /// so before anything else they are put back where the marker is missing
-/// ([`recover_asides`]), and only what is left over is removed.
+/// ([`recover_asides`]), and only what is left over is removed. A recovery
+/// itself cut short is recognised by the `.recovering` marker it leaves, and
+/// the next run finishes it (with plain renames, outside `rename`).
 fn swap_in(
     linux: &Path,
     landed: &Path,
@@ -1390,8 +1408,18 @@ fn swap_in(
     let marker = linux.join(MARKER_FILE);
     let disk_prev = linux.join(format!("{DISK_FILE}.prev"));
     let marker_prev = linux.join(format!("{MARKER_FILE}.prev"));
-    recover_asides(&disk, &marker, &disk_prev, &marker_prev)?;
-    for stale in [&disk_prev, &marker_prev] {
+    let marker_back = linux.join(format!("{MARKER_FILE}.recovering"));
+    recover_asides(
+        &disk,
+        &marker,
+        &disk_prev,
+        &marker_prev,
+        &marker_back,
+        &mut |from, to| std::fs::rename(from, to),
+    )?;
+    // A `.recovering` still here stood beside a marker, so no recovery of
+    // ours left it: it goes with the other leftovers.
+    for stale in [&disk_prev, &marker_prev, &marker_back] {
         match std::fs::remove_file(stale) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -3095,6 +3123,56 @@ mod tests {
             std::fs::read(linux.join(MARKER_FILE)).unwrap(),
             b"old marker"
         );
+    }
+
+    /// #18: a recovery killed after any one of its renames is finished by the
+    /// next landing, with or without a new, unmarked disk in place: the old
+    /// disk and the old marker come back side by side, and nothing else is
+    /// left. A cut-short recovery is never read as a hand-deleted disk.
+    #[test]
+    fn a_recovery_killed_after_any_step_is_finished_by_the_next_run() {
+        for new_disk_in in [false, true] {
+            // The recovery's renames are three; `fail = 4` lets it finish.
+            for fail in 1..=4 {
+                let tmp = TempDir::new();
+                let linux = tmp.0.join("linux");
+                std::fs::create_dir(&linux).unwrap();
+                std::fs::write(linux.join("disk.raw.prev"), b"old disk").unwrap();
+                std::fs::write(linux.join("image.json.prev"), b"old marker").unwrap();
+                if new_disk_in {
+                    std::fs::write(linux.join(DISK_FILE), b"unmarked disk").unwrap();
+                }
+                // The killed run: its recovery stops before rename `fail`.
+                let _ = recover_asides(
+                    &linux.join(DISK_FILE),
+                    &linux.join(MARKER_FILE),
+                    &linux.join("disk.raw.prev"),
+                    &linux.join("image.json.prev"),
+                    &linux.join("image.json.recovering"),
+                    &mut failing_at(fail),
+                );
+                // The next run's landing recovers first, then fails at once.
+                let (d, m) = staged_pair(&tmp.0);
+                assert!(swap_in(&linux, &d, &m, &mut failing_at(1)).is_err());
+                let at = format!("new disk in: {new_disk_in}, killed before rename {fail}");
+                assert_eq!(
+                    std::fs::read(linux.join(DISK_FILE)).unwrap(),
+                    b"old disk",
+                    "{at}"
+                );
+                assert_eq!(
+                    std::fs::read(linux.join(MARKER_FILE)).unwrap(),
+                    b"old marker",
+                    "{at}"
+                );
+                let mut names: Vec<_> = std::fs::read_dir(&linux)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                assert_eq!(names, [DISK_FILE, MARKER_FILE], "{at}");
+            }
+        }
     }
 
     /// The happy path, and a stale aside pair from an interrupted run.
