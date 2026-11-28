@@ -102,8 +102,8 @@ How many stories show each entry. Counted per story file.
 | Maintenance | Screens | 11 |
 | Memory | Screens | 9 |
 | Overview | Screens | 12 |
-| Popover | Screens | 47 |
-| PopoverFallback | Screens | 47 |
+| Popover | Screens | 49 |
+| PopoverFallback | Screens | 49 |
 | Settings | Screens | 58 |
 
 ## Kit
@@ -1620,7 +1620,7 @@ The tray popover (popover.md, popover/anatomy.md): does faber need me? The heade
 - **Use when:** the Tauri popover window, through `ui/popover/main.tsx`, which feeds it snapshots.
 - **States:** loading, idle, idle with a VM up, idle with a stale peer, an issue and no jobs, running, waiting, finished, busy, busy overflow, folded into compact lines, folded past the compact lines, a folded group open, folded list open, attention list open, a gate open, a gate open while jobs wait, a gate open while idle, a VM open, paused and frozen, attention rows, dismissed rows, dismissed rows open, all dismissed, trust changes acknowledged, mirror down, mirror passing through, mirror image missing, macOS jobs held, macOS VM supervisor not running, action failed, two actions in flight, VMs stale, menu open, limits view, offline
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 47
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1647,7 +1647,7 @@ What the popover shows when a snapshot it cannot draw arrives: the header, one l
 - **Use when:** only as the popover entry's error fallback (`PopoverApp`).
 - **States:** default
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 47
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |

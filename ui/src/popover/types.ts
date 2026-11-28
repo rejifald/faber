@@ -95,6 +95,8 @@ export interface VmView {
   /** Whether a red wall also stops Docker jobs (`[host] wall_required`). */
   wall_required?: boolean;
   macos_vm_mib?: number;
+  /** Total charged to the running macOS VMs against the share (MiB): each VM's own charge, the larger of its profile's memory and `macos_vm_mib`. */
+  macos_charged_mib?: number;
   linux_vm_mib?: number;
   images?: { linux?: string; macos?: string };
   runner_image?: string;
@@ -209,6 +211,8 @@ export interface MachineView {
   hold?: string | null;
   /** Docker VM larger than the machine's share (ADR-0021 § 2a): each line is the fix, as the daemon words it. */
   encroaches?: string[];
+  /** `[host] machine_hold_light_extras` is on: a hold also admits up to 2 light jobs beside its one. */
+  light_extras?: boolean;
 }
 
 /** One trip of the p75 reserve's fallback (`TripView`, src/reserve.rs). */

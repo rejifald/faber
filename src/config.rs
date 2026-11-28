@@ -104,6 +104,10 @@
 //! # "unstated": as before, warned at boot.
 //! keep_memory_gib = 16                # RAM the Docker VM and CI must leave the machine (example)
 //! keep_cpus = 2                       # cores CI must leave idle for the machine (example)
+//! # While that pressure or swap hold is on, faber still runs one job. true also
+//! # admits, beside it, up to 2 Docker jobs whose memory cap is at most 1 GiB
+//! # (ADR-0021, amendment of 2026-11-28). Absent or false: one job, as before.
+//! machine_hold_light_extras = false
 //! # recreatable_projects and recreatable_volumes (ADR-0016) are still read, so an
 //! # old config boots, but they do nothing since ADR-0026: faber no longer reclaims
 //! # from Docker Desktop. Boot and `faber check-config` warn while either is set.
@@ -1151,8 +1155,9 @@ pub struct MacosVmFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u8>,
     /// What each takes of the machine share (ADR-0021), in MiB, 1024 to 262144.
-    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`]. Once set, no `macos-vm`
-    /// profile may give its VM more.
+    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`], and each VM is charged the
+    /// larger of its profile's `memory_mib` and that figure (#21). Once set, no
+    /// `macos-vm` profile may give its VM more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
     /// Hours a tools disk may sit unused before the janitor evicts it (it is
@@ -1228,7 +1233,9 @@ pub struct VmLayout {
     pub linux_vm: bool,
     /// How many macOS VMs may run at once.
     pub macos_vms: usize,
-    /// What each macOS VM takes of the machine share, MiB.
+    /// What each macOS VM takes of the machine share, MiB, at the least. An
+    /// absent key leaves this at 8 GiB, and each VM is charged the larger of its
+    /// profile's `memory_mib` and this (#21); a written key also caps profiles.
     pub macos_vm_mib: u64,
 }
 
@@ -2805,6 +2812,18 @@ pub struct HostPolicy {
     /// [`HostPolicy::keep_memory_gib`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_cpus: Option<u64>,
+    /// Whether a machine hold (ADR-0021 §2c: memory pressure or growing swap)
+    /// also admits *light extras* beside its floor of one job — ADR-0021,
+    /// amendment of 2026-11-28. With `true`, while a job that is not an extra
+    /// runs, up to [`crate::limiter::LIGHT_EXTRAS_MAX`] Docker claims whose
+    /// memory cap is at most [`crate::limiter::LIGHT_EXTRA_MAX_MIB`] are
+    /// admitted beside it; every gate after the machine hold still binds them.
+    ///
+    /// Widens admission under pressure, so it ships off: absent (and `false`)
+    /// keeps the floor at one job, exactly as before this key (AGENTS.md).
+    /// Read at boot, like the rest of `[host]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_hold_light_extras: Option<bool>,
     /// Ignored since ADR-0026 (formerly ADR-0016: compose project prefixes whose
     /// images were declared recreatable). Faber no longer reclaims from Docker
     /// Desktop. Kept so an existing config still parses; a non-empty value warns
@@ -2990,6 +3009,7 @@ impl Default for HostPolicy {
             disk_admission_floor_gib: None,
             keep_memory_gib: None,
             keep_cpus: None,
+            machine_hold_light_extras: None,
             recreatable_projects: Vec::new(),
             recreatable_volumes: Vec::new(),
             network_pool: String::new(),
@@ -3060,6 +3080,12 @@ impl HostPolicy {
     /// [`HostPolicy::dind_requires_label`] resolved into its three states.
     pub fn dind_label_rule(&self) -> DindLabelRule {
         DindLabelRule::from_key(self.dind_requires_label)
+    }
+
+    /// Whether a machine hold admits light extras beside its one job
+    /// ([`HostPolicy::machine_hold_light_extras`]): only when stated `true`.
+    pub fn light_extras_under_hold(&self) -> bool {
+        self.machine_hold_light_extras == Some(true)
     }
 
     /// `keep_memory_gib` and `keep_cpus`, as the machine's share (ADR-0021 §2).
@@ -5916,6 +5942,35 @@ mod tests {
         assert_eq!(partial.host.machine_share().as_str(), "partial");
         assert!(partial.host.machine_share().yields_to_pressure());
         assert!(partial.validate().is_empty(), "{:?}", partial.validate());
+    }
+
+    #[test]
+    fn light_extras_under_a_hold_ship_off_and_survive_the_round_trip() {
+        // ADR-0021, amendment of 2026-11-28: absent keeps one job, and a config
+        // without the key serializes byte-identical to one written before it.
+        let unstated = with_host("keep_memory_gib = 16");
+        assert_eq!(unstated.host.machine_hold_light_extras, None);
+        assert!(!unstated.host.light_extras_under_hold());
+        let text = unstated.to_toml().unwrap();
+        assert!(!text.contains("light_extras"), "{text}");
+        let reread: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(reread.to_toml().unwrap(), text);
+
+        for (line, want, on) in [
+            ("machine_hold_light_extras = true", Some(true), true),
+            ("machine_hold_light_extras = false", Some(false), false),
+        ] {
+            let c = with_host(&format!("keep_memory_gib = 16\n{line}"));
+            assert_eq!(c.host.machine_hold_light_extras, want, "{line}");
+            assert_eq!(c.host.light_extras_under_hold(), on, "{line}");
+            // `faber check-config` judges a file by these.
+            assert!(c.validate().is_empty(), "{:?}", c.validate());
+            assert!(crate::update::config_errors(&c, false).is_empty(), "{line}");
+            let text = c.to_toml().unwrap();
+            assert!(text.contains(line), "{text}");
+            let reread: FileConfig = toml::from_str(&text).unwrap();
+            assert_eq!(reread.host.machine_hold_light_extras, want, "{line}");
+        }
     }
 
     fn with_update(update: &str) -> FileConfig {

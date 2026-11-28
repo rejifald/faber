@@ -1339,7 +1339,7 @@ impl Host for ThisHost {
         // Bounded, so a host whose places stay taken never holds the loop up: the
         // run records nothing and is tried again after a short back-off.
         let Ok(admission) =
-            tokio::time::timeout(PLACE_WAIT, self.limiter.vm_admit(None, |_| {})).await
+            tokio::time::timeout(PLACE_WAIT, self.limiter.vm_admit(None, None, |_| {})).await
         else {
             tracing::info!("golden verify: no macOS place for {image} within {PLACE_WAIT:?}");
             return VerifyEnd::Cancelled;

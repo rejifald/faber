@@ -22,6 +22,11 @@ the swap signal keeps the pressure gate's floor of one job, gives way to the
 pressure level under `warn` or `critical`, scales with the machine's memory,
 counts net growth, and resumes after 2 flat minutes instead of 5.
 
+**Amended 2026-11-28** (see the amendment of that date at the foot of this file):
+with `[host] machine_hold_light_extras = true`, both machine holds also admit,
+beside their one job, up to 2 Docker claims whose memory cap is at most 1 GiB.
+The key ships off; absent, the floor stays one job.
+
 accepted (2026-09-24). Recorded before implementation, as
 [ADR-0007](0007-faber-owns-the-docker-host.md) was. It adds a term for the
 machine faber runs on to two existing budgets: the autolimiter's Gate 1
@@ -380,3 +385,67 @@ sooner each, since resuming waited 5 flat minutes and now waits 2.
   available memory.
 
 Absent or `0` `keep_*` keys still build no gate, so they behave as before.
+
+## Amendment (2026-11-28): light extras beside the floor
+
+[rejifald/faber#126](https://github.com/rejifald/faber/issues/126). Under either
+machine hold, one job runs and every other claim parks, whatever it needs. A
+claim that reserves a fraction of a GiB and runs for a minute waits as long as
+one that reserves most of the budget. One week of a builder host's `outcome`
+lines showed, in round shares:
+
+- **Light claims are common.** About a quarter of Docker claims were for classes
+  that reserve up to 1 GiB. They carried about a tenth of the job-hours parked at
+  `machine-pressure` and `swap`: a few minutes at the median, most of an hour at
+  the 90th percentile, for jobs that run about a minute.
+- **The job the floor admits is heavy.** Under a hold with one claim admitted and
+  others waiting, the admitted job peaked above 2 GiB for more than nine tenths
+  of that time.
+- **A light runner runs a light job.** A runner minted for such a class ran a
+  small job in 98% of cases, although runners are not pinned to their job, so
+  admitting one rarely lets a heavy job in by the back door.
+
+Changes to §2c and the amendments of 2026-10-17 and 2026-11-27, all behind one
+new key, `[host] machine_hold_light_extras`:
+
+1. **Light extras beside the one job.** While a hold is on and a job that is not
+   an extra runs (Docker or macOS VM; an adopted job counts), a Docker claim is a
+   *light extra* when its reservation's cap is at most 1 GiB. Up to 2 run at a
+   time. Any other claim parks as before; with nothing running the floor still
+   takes one claim of any size.
+2. **Judged on the cap.** Light is the cap the container's `--memory` is set to,
+   services included, never ADR-0033's p75 figure. What the machine pays for an
+   extra is then known in advance whatever `reserve` is in force. The ledger
+   still debits what `reserve` says.
+3. **No new extras behind extras.** Once the job the extras ran beside has
+   ended, no new extra is admitted, and the floor is taken again only once they
+   have finished. A heavy claim therefore waits at most as long as the extras
+   already running, never behind a stream of new ones.
+4. **Every later gate binds.** An extra passes only the machine hold: liveness,
+   disk, the wall, the hard ceiling, the ledger and its head set-aside and CPU
+   all still apply. The extras are counted under the lock the floor's count is
+   read under, so two arriving at once cannot both take the last place.
+5. **VMs are unchanged.** A macOS VM job still needs nothing running under a
+   hold, and running extras count against that.
+
+**Constants, not keys.** 1 GiB and 2 are `LIGHT_EXTRA_MAX_MIB` and
+`LIGHT_EXTRAS_MAX` in the limiter, for the reason the amendment of 2026-11-27
+gives: a key would ask operators to tune a heuristic before it has run anywhere.
+The worst case they allow is 2 GiB of CI memory beside the floor's job, for
+about a minute.
+
+**Ships off.** Admitting more under pressure widens what a release does on a
+host that did not ask (AGENTS.md), so absent and `false` keep the floor at one
+job exactly. Turning it on is the operator's choice; making it the default is a
+future, release-noted change.
+
+**Not chosen:**
+
+- **A floor measured in reserved memory** instead of a count (option 3 in the
+  issue), so two light jobs may run where one heavy one may. Under pressure the
+  floor's cost should be a known figure, and a learned reservation is not one.
+  Revisit once the p90 reservation of
+  [ADR-0066](0066-a-reservation-at-p90-has-its-own-margin.md)
+  ([rejifald/faber#123](https://github.com/rejifald/faber/issues/123)) is live.
+- **Leaving the floor at one job.** It keeps light claims waiting behind a heavy
+  one for no gain to the machine, which pays the heavy job's cost either way.

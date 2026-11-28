@@ -523,8 +523,8 @@ refreshed at every retry. Admission's gates, in the order they are checked:
 |---|---|
 | `held` | The operator's hold, with its reason. |
 | `paused` | faber is paused — by the operator, or by the janitor for the length of a reclamation; the detail says which. |
-| `machine-pressure` | The machine itself reports memory pressure `warn` or `critical` (ADR-0021 §2c; macOS, once `[host] keep_memory_gib` is above 0). With no Docker job admitted, one is let through anyway (#160), and the detail names a Docker VM larger than the share. |
-| `swap` | The machine's swap use grew, net, by 5% of its memory (1 GiB at least) within 5 minutes, and has not yet been flat for 2, while macOS pressure is `normal` (under `warn` or `critical` the gate is `machine-pressure`) (ADR-0032 §3, ADR-0021's amendment of 2026-11-27; same condition). It keeps the same floor of one job. |
+| `machine-pressure` | The machine itself reports memory pressure `warn` or `critical` (ADR-0021 §2c; macOS, once `[host] keep_memory_gib` is above 0). With no Docker job admitted, one is let through anyway (#160), and the detail names a Docker VM larger than the share. With `[host] machine_hold_light_extras = true`, up to 2 Docker claims capped at 1 GiB or less also run beside a job that is not one of them (ADR-0021's amendment of 2026-11-28). |
+| `swap` | The machine's swap use grew, net, by 5% of its memory (1 GiB at least) within 5 minutes, and has not yet been flat for 2, while macOS pressure is `normal` (under `warn` or `critical` the gate is `machine-pressure`) (ADR-0032 §3, ADR-0021's amendment of 2026-11-27; same condition). It keeps the same floor of one job, and the same light extras when that key is on. |
 | `docker` | Gate 0: the availability probe has missed enough times that Docker counts as down. |
 | `disk` | The disk gate: free space on the Docker volume, less what the Docker jobs still held (admitted in the last ten minutes and not yet ended) were charged and less this job's own charge (10 GiB with dind, 3 GiB without), is under `[host] disk_admission_floor_gib` (ADR-0024, ADR-0032; only when that floor is set). The detail names the job's charge. |
 | `ceiling` | The hard ceiling: *N of N Docker jobs running*. |
@@ -735,6 +735,13 @@ machine itself. Here is the short version.
   net, less than an eighth of the growth threshold) for 2 minutes. On Linux the
   level is not gated on until thresholds are chosen from a Linux host; growing
   swap is. A reading over 2 minutes old holds nothing shut.
+- **Light extras.** With `[host] machine_hold_light_extras = true` (ADR-0021's
+  amendment of 2026-11-28), a hold also admits, while a job that is not an extra
+  runs, up to 2 Docker claims whose cap (the container's `--memory`, never the
+  p75 figure) is at most 1 GiB. Once only extras are left none is added, and the
+  next claim takes the floor when they have finished. Every gate after the
+  machine's still binds them, and a macOS VM job still needs nothing running.
+  Absent or `false`: one job, as before.
 - **Three states.** Absent is *unstated*: no share and no pressure gate, the
   behaviour before ADR-0021, warned about at every boot with the measured split
   (e.g. "the Docker VM holds 20 of this machine's 32 GiB, leaving it 12"), shown as
