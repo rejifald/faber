@@ -154,7 +154,11 @@ function imageAlarms(s: DaemonState): Alarm[] {
   }
   // #156: a warning, not a fault.
   for (const u of s.unqualified_images || []) {
-    out.push(alarm(`unqualified:${u.profile}`, 'warn', [{ strong: `Unqualified image: ${u.profile}` }, ` — ${u.message}`]));
+    // `field` tells a profile's own image from its dind image or the probe image (#9); absent means `image`.
+    const field = u.field || 'image';
+    const key = field === 'image' ? `unqualified:${u.profile}` : `unqualified:${u.profile}:${field}`;
+    const what = field === 'image' ? 'image' : field === 'dind_image' ? 'dind image' : 'probe image';
+    out.push(alarm(key, 'warn', [{ strong: `Unqualified ${what}${u.profile ? `: ${u.profile}` : ''}` }, ` — ${u.message}`]));
   }
   return out;
 }

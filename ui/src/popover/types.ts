@@ -593,8 +593,8 @@ export interface DaemonState {
   budget?: Budget;
   update?: UpdateView;
   missing_images?: Array<{ profile: string; image: string; since_ms?: number; cause?: string }>;
-  /** Profile images that would be pulled from a Docker Hub user namespace only because `pull_unqualified_images` is unstated (#156). */
-  unqualified_images?: Array<{ profile: string; image: string; message: string }>;
+  /** Images that would be pulled from a Docker Hub user namespace: a profile's own image while `pull_unqualified_images` is unstated (#156), or its dind or the probe image, which Docker pulls itself unless the key is `true` (#9). `profile` is empty for the probe image. */
+  unqualified_images?: Array<{ profile: string; field?: 'image' | 'dind_image' | 'probe_image'; image: string; message: string }>;
   /** The pull-through mirror (docs/mirrors.md); `null` with `[mirror]` absent. The daemon words its rows. */
   mirror?: MirrorView | null;
   runner_retirements?: Array<{
