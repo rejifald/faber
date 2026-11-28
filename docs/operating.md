@@ -528,10 +528,10 @@ faber stops an adopted job, and records `stopped_after_start`, in three cases:
 - faber can't judge it again on a Mac that now enforces, and only `record` allowed the
   earlier decision. That is a job the gate refused on trust and let run because the
   Mac only recorded, or one that ran with no verdict;
-- it started while faber wasn't watching, and nothing in the log says its hook let it
-  through, on a runner whose hook lets a job run when no verdict comes: one started for
-  a private repository while the Mac recorded. It is stopped if the Mac now enforces,
-  or if your gate refuses the job.
+- it started while faber wasn't watching (below), and nothing in the log says its hook
+  let it through, on a runner whose hook lets a job run when no verdict comes: one
+  started for a private repository while the Mac recorded. It is stopped if the Mac
+  now enforces, or if your gate refuses the job.
 
 A job stopped this way is not a hook fault. Where faber had allowed it at its start it
 is not a bypass either: the repository isn't held and its cache is kept.
@@ -539,6 +539,14 @@ is not a bypass either: the repository isn't held and its cache is kept.
 On a Mac that records, a job on a private repository that started while faber wasn't
 watching runs on, and faber records `not_watched`. Its hook may have waited and let it
 run, and faber can't tell.
+
+faber also wasn't watching a job start when it couldn't read the runner's container
+(`docker top` failed) for at least one hook deadline before it saw a hook, unless it
+then saw the container with no job started yet. Such a job is treated as one started
+while faber wasn't watching, exactly as above. Each stretch of at least one hook
+deadline in which faber couldn't read a runner's container is its own `job_start` fault,
+`unreadable`, naming the runner and how long it lasted, so a failing `docker top` stays
+visible. A shorter stretch is not recorded and changes nothing.
 
 A hook fault is what faber records when it can show a hook didn't do its work: no hook
 waited for a job faber watched start, a hook left early, or a job is running with

@@ -237,6 +237,20 @@ Docker-API exception, which #107 and #108 close.
     let the job run while no process watched. Under `record` faber writes a fault
     of its own, `not_watched`, and the job runs unverified. Under `enforce` the
     job is stopped.
+  - *A watch that could not read its container for a hook deadline* did not watch
+    the job start either. The owner decided this on 2026-11-28 (rejifald/faber#106).
+    A watch begun at the mint whose passes could not read the container, from the
+    last one that could to the next one that could, for at least one hook deadline
+    before it first saw a hook waiting, is treated exactly as a runner adopted with
+    no hook in sight and no line: under an allow outcome the hook may have waited
+    and let the job run while faber could not see. A pass after the stretch that
+    shows the container with no worker yet undoes this, since the job then starts
+    where faber can see it. Each such stretch, before or after a hook was seen, is
+    a fault of its own, `unreadable`, written when it ends and naming the runner
+    and how long it lasted, so a failing `docker top` stays visible. A shorter
+    stretch changes nothing, and a pass that could not read the container is never
+    a sight of the runner without a hook. A stretch after a hook was seen waiting
+    is judged by the rule above for a hook that leaves.
   - *One limit stays.* An allow leaves a line only if the line was written. If the
     write failed, or the process died between the delivery and the write, a job
     faber allowed is found with no line. Under a refuse outcome it is then a hook
@@ -284,9 +298,9 @@ Docker-API exception, which #107 and #108 close.
   own audit log at boot, as it does for bypasses (ADR-0030). Stopping the job
   never waits on that memory: it decides only what is written and counted.
 - **The records a restart adds are lines, not counts.** `not_judged_again`,
-  `not_watched`, `recovered` and `stopped_after_start` are fault lines: each is in
-  the audit log, and on the dashboard while it is among the daemon's most recent
-  faults. None has a 7-day count or a boot warning.
+  `not_watched`, `unreadable`, `recovered` and `stopped_after_start` are fault
+  lines: each is in the audit log, and on the dashboard while it is among the
+  daemon's most recent faults. None has a 7-day count or a boot warning.
 
 The mint-time verdict stays as the first filter: faber still mints only for jobs it
 would run. The job-start verdict is the one that decides what executes.
@@ -545,6 +559,7 @@ macOS VM:
 | A daemon restart under `record` while a job whose hook never ran is still running | one hook fault in the audit log and in the 7-day count, not two |
 | A restart inside a hook's wait, with no verdict before the hook's deadline, on a private repository under `record` | the job is written as run unverified, and no hook fault is recorded |
 | A stop longer than a hook's wait while a job starts, on a private repository under `record` | after the restart the job is written as not watched, and no hook fault is recorded |
+| `docker top` failing for longer than a hook's wait while a job starts, on a private repository under `record` | the job is written as not watched with an `unreadable` line naming the runner and the stretch's length, and no hook fault is recorded |
 | A restart with GitHub unreachable past the search deadline, then reachable again | the job runs on, faber judges it within about a minute of GitHub answering, and writes the closing line |
 | The same, after the gate was changed to refuse that job | the runner is stopped once GitHub answers, the repository is not held and its cache is kept |
 | A job taken by a runner minted for another job | judged at start as the job it is, found by `runner_name` |

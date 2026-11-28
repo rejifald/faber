@@ -9891,6 +9891,26 @@ impl Orchestrator {
                 )
                 .await;
             }
+            Act::Unreadable(unread) => {
+                // Said where it ended, so a `docker top` that keeps failing is
+                // not hidden behind what the watch then makes of the job.
+                let secs = unread.as_secs();
+                warn!(
+                    "{}: could not read runner {}'s container for {secs} s, at least one \
+                     job-started hook deadline (ADR-0059 §2)",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "unreadable",
+                    format!(
+                        "runner {} (minted for job {}): faber could not read its container for \
+                         {secs} s",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
             Act::Recovered => {
                 let job = w
                     .judged()
@@ -19826,6 +19846,61 @@ pub(crate) mod tests {
         );
         assert_eq!(hook_fault_lines(&log).len(), 1, "and no new hook fault");
         assert_eq!(orch.view().await.hook_faults_7d, 1);
+    }
+
+    /// A stretch in which faber could not read a runner's container is said
+    /// once, when it ends, with the runner and how long it lasted, where it
+    /// lasted at least one hook deadline. A shorter one is not said: a
+    /// `docker top` that fails now and then is no news.
+    #[tokio::test]
+    async fn a_container_faber_could_not_read_for_a_hook_deadline_is_a_fault_line() {
+        use crate::job_start::{Act, DeadlineOutcome, Seen, Top, Watch};
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Record));
+        let d = crate::config::JobStartDeadlines {
+            search: Duration::from_secs(60),
+            hook: Duration::from_secs(90),
+        };
+        let runner = "faber-7-1000";
+        let no_worker = Seen::Running(Top {
+            worker: false,
+            hook_waiting: false,
+        });
+        let mut w = Watch::new("owner/demo", runner, 7, 900, 0, DeadlineOutcome::Allow);
+        let mut acts = w.step(0, Seen::Gone, &d, OnBypass::Record);
+        // Unreadable from 0 to 90 s, then for 10 s, then for 95 s.
+        let mut stretch = |acts: &mut Vec<Act>, from: u64, to: u64| {
+            for now in (from + 2_000..to).step_by(2_000) {
+                acts.extend(w.step(now, Seen::Unknown, &d, OnBypass::Record));
+            }
+            acts.extend(w.step(to, no_worker, &d, OnBypass::Record));
+        };
+        stretch(&mut acts, 0, 90_000);
+        stretch(&mut acts, 90_000, 100_000);
+        stretch(&mut acts, 100_000, 195_000);
+        assert_eq!(
+            acts,
+            vec![
+                Act::Unreadable(Duration::from_secs(90)),
+                Act::Unreadable(Duration::from_secs(95)),
+            ]
+        );
+        orch.watch_job_start(w);
+        for act in acts {
+            orch.job_start_act(runner, act).await;
+        }
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (line, secs) in said.iter().zip([90, 95]) {
+            assert_eq!(line["action"], "unreadable");
+            assert_eq!(line["runner"], runner);
+            let cause = line["cause"].as_str().expect("a cause");
+            assert!(
+                cause.contains(runner)
+                    && cause.contains(&format!("could not read its container for {secs} s")),
+                "{cause}"
+            );
+        }
+        assert!(hook_fault_lines(&log).is_empty(), "and no hook fault");
     }
 
     #[test]
