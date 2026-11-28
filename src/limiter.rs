@@ -2010,14 +2010,21 @@ impl Limiter {
     /// run, which takes a macOS place like a job but is how an image becomes
     /// verified.
     pub fn vm_begin(self: &Arc<Self>, image: Option<&str>) -> Result<VmRun, Wait> {
-        self.vm_begin_with_held(crate::vm::job::global().quarantined().len(), image)
+        self.vm_begin_reading(|| crate::vm::job::global().quarantined().len(), image)
     }
 
-    /// [`Self::vm_begin`] given the VMs faber holds without running a job in
-    /// them ([`MacosInput::macos_held`]).
-    fn vm_begin_with_held(
+    /// [`Self::vm_begin`] given how to count the VMs faber holds without running
+    /// a job in them ([`MacosInput::macos_held`]). `held` is called with `inner`
+    /// taken, so it and `macos_running` are one snapshot (#20): a VM is
+    /// quarantined before its [`VmRun`] drops, so one read after the lock sees it
+    /// in the quarantine or still running, never in neither.
+    ///
+    /// Lock order is `inner` then the quarantine's own mutex. No `VmJobs` method
+    /// takes the limiter's lock, and no `VmRun` drops inside one, so the reverse
+    /// order never happens.
+    fn vm_begin_reading(
         self: &Arc<Self>,
-        macos_held: usize,
+        held: impl FnOnce() -> usize,
         image: Option<&str>,
     ) -> Result<VmRun, Wait> {
         if let Some(reason) = self.current_hold() {
@@ -2054,6 +2061,7 @@ impl Limiter {
             ramp_held.saturating_add(MACOS_VM_DISK_CHARGE_MIB),
             now,
         );
+        let macos_held = held();
         let unknown = Standing::Unknown;
         let gated = image
             .filter(|_| inner.vm.golden_required)
@@ -2118,7 +2126,12 @@ impl Limiter {
     /// The VM half of `/api/state`: the wall as its own state, apart from the
     /// holds a Docker claim parks behind, and the macOS class.
     fn vm_view(&self) -> VmView {
-        let macos_held = crate::vm::job::global().quarantined().len();
+        self.vm_view_reading(|| crate::vm::job::global().quarantined().len())
+    }
+
+    /// [`Self::vm_view`] counting the held VMs with `held`, read under `inner`
+    /// as admission reads it (#20), so the refusal shown is the one given.
+    fn vm_view_reading(&self, held: impl FnOnce() -> usize) -> VmView {
         let share_left = {
             let machine = self.machine.lock().unwrap();
             machine
@@ -2126,6 +2139,7 @@ impl Limiter {
                 .and_then(|size| machine.share().memory_left_mib(size))
         };
         let inner = self.inner.lock().unwrap();
+        let macos_held = held();
         let now = now_ms();
         let (_, ramp_held) = inner.disk.held_against(now, inner.disk.reading);
         let disk = host::short_of_room(
@@ -9051,12 +9065,57 @@ mod vm_admission_tests {
         l.observe_wall(Judgement::Green);
         // One VM adoption holds (stopping, unmanaged or pre-instance): it is no
         // running job, but Apple's licence counts it.
-        let a = l.vm_begin_with_held(1, None).expect("one slot is left");
+        let a = l.vm_begin_reading(|| 1, None).expect("one slot is left");
         assert_eq!(l.snapshot().vm.macos_running, 1);
-        assert_eq!(gate_of(l.vm_begin_with_held(1, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 1, None)), "macos_cap");
         // The held VM stopped: its slot is back.
-        let _b = l.vm_begin_with_held(0, None).expect("the hold is gone");
+        let _b = l.vm_begin_reading(|| 0, None).expect("the hold is gone");
         drop(a);
+    }
+
+    #[test]
+    fn a_vm_moving_from_running_to_quarantined_is_never_counted_in_neither() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let quarantined = AtomicUsize::new(0);
+        let a = l.vm_begin(None).expect("first");
+        let _b = l.vm_begin(None).expect("second");
+        // The job's stop is unconfirmed: quarantined first, its run drops after.
+        quarantined.store(1, Ordering::SeqCst);
+        drop(a);
+        // The count is read with the limiter's lock held, so it cannot predate
+        // the drop it is combined with.
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            quarantined.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            gate_of(l.vm_begin_reading(read_under_lock, None)),
+            "macos_cap",
+            "one running and one quarantined fill the cap of two"
+        );
+        assert_eq!(l.snapshot().vm.macos_running, 1);
+    }
+
+    #[test]
+    fn the_vm_view_counts_held_vms_as_admission_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let _a = l.vm_begin(None).expect("first");
+        let held = AtomicUsize::new(1);
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            held.load(Ordering::SeqCst)
+        };
+        let view = l.vm_view_reading(read_under_lock);
+        assert_eq!(view.refusal.map(|w| w.gate), Some("macos_cap".into()));
+        held.store(0, Ordering::SeqCst);
+        assert!(l
+            .vm_view_reading(|| held.load(Ordering::SeqCst))
+            .refusal
+            .is_none());
     }
 
     #[test]
@@ -9064,7 +9123,7 @@ mod vm_admission_tests {
         let l = lim();
         l.observe_wall(Judgement::Green);
         l.set_linux_vm_mib(8 * 1024);
-        assert_eq!(gate_of(l.vm_begin_with_held(2, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 2, None)), "macos_cap");
     }
 
     #[test]
