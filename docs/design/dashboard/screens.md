@@ -199,7 +199,8 @@ repo under 20 runs shows its numbers, badged, unflagged. Amber is the flag only;
 carries no word. A run that never parked is a zero wait; a run with no `job` mark is left out of
 the run time and counted. Jobs per run groups outcome lines by workflow run id; a line whose run
 cannot be named (an older line with no matching `decision`, or a runner whose job was never found)
-is left out and counted ("N of M runs name no workflow run").
+is left out and counted ("N of M runs name no workflow run"). A repo whose lines name no gate reads "no wait"
+in the gate cell only when it did not wait (p90 of zero), and "not measured" when it waited.
 
 The parked share turns amber at 25% (`PARKED_ATTENTION_SHARE`), a starting value to revisit once
 real distributions show (owner, 2026-10-30). Anything not measured reads "not measured", never zero; throttled time and bytes are prefixed

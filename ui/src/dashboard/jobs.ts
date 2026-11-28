@@ -191,6 +191,14 @@ export function coverage(s: Spread, runs: number): string | null {
   return `measured in ${s.runs} of ${runs} runs`;
 }
 
+/**
+ * The binding-gate cell when no gate is named: "no wait" when the repo's runs did not wait (p90 of
+ * zero), "not measured" when they waited but their lines name no gate.
+ */
+export function noGateText(wait: Spread): string {
+  return wait.p90 === 0 ? 'no wait' : NOT_MEASURED;
+}
+
 /** A median count of jobs per workflow run, or "not measured" when no run could be named. */
 export function fmtCount(s: Spread): string {
   return s.median === null ? NOT_MEASURED : String(s.median);

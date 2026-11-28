@@ -106,3 +106,9 @@ test('jobsWeek has one flagged repo, a profiling one left unflagged, and a repo 
   assert.equal(byRepo['acme/mobile'].unnamed_runs, byRepo['acme/mobile'].runs);
   assert.deepEqual(fx.jobsEmpty.repos, []);
 });
+
+test('a repo with no named gate says "no wait" only when it did not wait, and "not measured" when it did', () => {
+  assert.equal(j.noGateText({ median: 0, p90: 0, runs: 12 }), 'no wait');
+  assert.equal(j.noGateText({ median: 60_000, p90: 420_000, runs: 31 }), NM, 'a wait with no gate named is not "no wait"');
+  assert.equal(j.noGateText({ median: null, p90: null, runs: 0 }), NM);
+});

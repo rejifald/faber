@@ -9,6 +9,7 @@ import {
   coverage,
   fmtBytes,
   fmtCount,
+  noGateText,
   fmtCores,
   fmtMs,
   fmtShare,
@@ -129,7 +130,7 @@ function repoRowOf(r: JobsRepo, threshold: number): DataTableRow {
           <span className="text-caption text-faint">{fmtShare(r.binding_gate.share)} of the wait</span>
         </span>
       ) : (
-        faint('no wait recorded')
+        faint(noGateText(r.wait))
       ),
     },
   };
