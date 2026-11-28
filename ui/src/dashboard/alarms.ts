@@ -50,9 +50,8 @@ function credentialAlarms(s: DaemonState): Alarm[] {
   const out: Alarm[] = [];
   if (c.status === 'missing' || c.status === 'invalid') {
     out.push(blocking(alarm(`credential-${c.status}`, 'bad', [{ strong: `GitHub token ${c.status}` }, ` — nothing new is claimed: ${c.reason || ''}`])));
-  } else if (c.status === 'expiring') {
-    out.push(alarm('credential-expiring', 'warn', [{ strong: 'GitHub token expiring' }, ` — ${c.reason || 'The GitHub token expires soon.'}`]));
   }
+  // `expiring` is worded once, in the popover's `daemonRows`, which the dashboard composes below.
   if (c.file_warning) out.push(alarm('credential-file', 'warn', [{ strong: 'GitHub token file' }, ` — ${c.file_warning}`]));
   for (const m of c.missing_permissions || []) {
     out.push(
@@ -155,7 +154,11 @@ function imageAlarms(s: DaemonState): Alarm[] {
   }
   // #156: a warning, not a fault.
   for (const u of s.unqualified_images || []) {
-    out.push(alarm(`unqualified:${u.profile}`, 'warn', [{ strong: `Unqualified image: ${u.profile}` }, ` — ${u.message}`]));
+    // `field` tells a profile's own image from its dind image or the probe image (#9); absent means `image`.
+    const field = u.field || 'image';
+    const key = field === 'image' ? `unqualified:${u.profile}` : `unqualified:${u.profile}:${field}`;
+    const what = field === 'image' ? 'image' : field === 'dind_image' ? 'dind image' : 'probe image';
+    out.push(alarm(key, 'warn', [{ strong: `Unqualified ${what}${u.profile ? `: ${u.profile}` : ''}` }, ` — ${u.message}`]));
   }
   return out;
 }

@@ -232,6 +232,27 @@ pub async fn read_machine() -> Option<crate::machine::MachineReading> {
         reading.efficiency_cpus =
             split("hw.perflevel1.logicalcpu").and_then(crate::untrusted::number);
     }
+    // The swap-out counter and the demand figures (ADR-0021, observe phase). Each
+    // read is its own call, so a name or a tool this macOS lacks costs its fields
+    // and not the reading.
+    if let Some(out) =
+        crate::host::run_bounded_output("/usr/bin/vm_stat", &[], SYSCTL_TIMEOUT).await
+    {
+        let vm = parse_vm_stat(&out);
+        reading.swapouts_pages = vm.swapouts;
+        reading.anon_pages = vm.anon_pages;
+        reading.page_bytes = vm.page_bytes;
+    }
+    if let Some(out) = crate::host::run_bounded_output(
+        "/usr/sbin/sysctl",
+        &["vm.compressor_segment_pages_compressed"],
+        SYSCTL_TIMEOUT,
+    )
+    .await
+    {
+        reading.compressed_pages = sysctl_values(&out)("vm.compressor_segment_pages_compressed")
+            .and_then(crate::untrusted::number);
+    }
     Some(reading)
 }
 
@@ -247,7 +268,16 @@ pub async fn read_machine() -> Option<crate::machine::MachineReading> {
         .await
         .ok();
     let cpus = std::thread::available_parallelism().ok()?.get() as u64;
-    parse_linux_machine(&meminfo, psi.as_deref(), cpus)
+    let mut reading = parse_linux_machine(&meminfo, psi.as_deref(), cpus)?;
+    // The swap-out counter (ADR-0021, observe phase), and the page size it counts
+    // in. Either missing costs those fields only.
+    if let Ok(vmstat) = tokio::fs::read_to_string("/proc/vmstat").await {
+        reading.swapouts_pages = parse_pswpout(&vmstat);
+    }
+    if let Ok(auxv) = tokio::fs::read("/proc/self/auxv").await {
+        reading.page_bytes = page_size_from_auxv(&auxv);
+    }
+    Some(reading)
 }
 
 /// `None` — the machine is not modeled on this platform. Exists only so the
@@ -315,6 +345,72 @@ fn swapusage_mib(text: &str, field: &str) -> Option<u64> {
     };
     let mib = digits.parse::<f64>().ok()? * scale;
     (mib.is_finite() && mib >= 0.0).then(|| mib.round() as u64)
+}
+
+/// What `vm_stat` prints that the machine reading wants.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VmStat {
+    page_bytes: Option<u64>,
+    swapouts: Option<u64>,
+    anon_pages: Option<u64>,
+}
+
+/// `vm_stat`'s output: the page size from its header (`Mach Virtual Memory
+/// Statistics: (page size of 16384 bytes)`), and the *Swapouts* and *Anonymous
+/// pages* lines (`Swapouts:    1234.`). A line that is missing or unreadable costs
+/// that field only.
+#[cfg(any(target_os = "macos", test))]
+fn parse_vm_stat(text: &str) -> VmStat {
+    use crate::untrusted::number;
+    let page_bytes = text.lines().next().and_then(|header| {
+        let rest = header.split("page size of").nth(1)?;
+        number(rest.split_whitespace().next()?)
+    });
+    let counter = |name: &str| {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == name).then(|| number(value.trim().trim_end_matches('.')))?
+        })
+    };
+    VmStat {
+        page_bytes: page_bytes.filter(|b| *b > 0),
+        swapouts: counter("Swapouts"),
+        anon_pages: counter("Anonymous pages"),
+    }
+}
+
+/// `/proc/vmstat`'s `pswpout`: pages written to swap since boot.
+#[cfg(any(target_os = "linux", test))]
+fn parse_pswpout(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(char::is_whitespace)?;
+        (key == "pswpout").then(|| crate::untrusted::number(value.trim()))?
+    })
+}
+
+/// The page size out of `/proc/self/auxv`: its `AT_PAGESZ` entry. The file is
+/// pairs of native words, `(type, value)`, ended by `AT_NULL`; it needs no
+/// privilege and no libc binding, and is not assumed to be 4 KiB (some arm64
+/// kernels use 16 or 64 KiB).
+#[cfg(any(target_os = "linux", test))]
+fn page_size_from_auxv(auxv: &[u8]) -> Option<u64> {
+    const AT_NULL: u64 = 0;
+    const AT_PAGESZ: u64 = 6;
+    let word = std::mem::size_of::<usize>();
+    let read = |chunk: &[u8]| -> u64 {
+        let mut bytes = [0u8; 8];
+        bytes[..word].copy_from_slice(chunk);
+        u64::from_ne_bytes(bytes)
+    };
+    for pair in auxv.chunks_exact(2 * word) {
+        match read(&pair[..word]) {
+            AT_NULL => return None,
+            AT_PAGESZ => return Some(read(&pair[word..])).filter(|p| *p > 0),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A reading of the machine from `/proc/meminfo`, `/proc/pressure/memory` (when
@@ -442,6 +538,56 @@ mod tests {
         let split = sysctl_values("hw.perflevel0.logicalcpu: 4\nhw.perflevel1.logicalcpu: 6\n");
         assert_eq!(split("hw.perflevel1.logicalcpu"), Some("6"));
         assert_eq!(split("hw.perflevel2.logicalcpu"), None);
+    }
+
+    const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+        Pages free:                               1000.\n\
+        Anonymous pages:                        200000.\n\
+        Swapouts:                                 5000.\n";
+
+    #[test]
+    fn vm_stat_reads_swapouts_anonymous_pages_and_the_page_size() {
+        assert_eq!(
+            parse_vm_stat(VM_STAT),
+            VmStat {
+                page_bytes: Some(16_384),
+                swapouts: Some(5_000),
+                anon_pages: Some(200_000),
+            }
+        );
+        // A missing or unreadable line costs that field alone.
+        let r = parse_vm_stat(
+            "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nSwapouts: oops.\n\
+             Anonymous pages: 7.\n",
+        );
+        assert_eq!(
+            (r.page_bytes, r.swapouts, r.anon_pages),
+            (Some(4_096), None, Some(7))
+        );
+        assert_eq!(parse_vm_stat("Pages free: 1.\n"), VmStat::default());
+    }
+
+    #[test]
+    fn proc_vmstat_reads_pswpout() {
+        let text = "pgpgout 10\npswpin 3\npswpout 4242\npswpoutx 9\n";
+        assert_eq!(parse_pswpout(text), Some(4_242));
+        assert_eq!(parse_pswpout("pswpin 3\n"), None);
+        assert_eq!(parse_pswpout("pswpout junk\n"), None);
+    }
+
+    #[test]
+    fn the_page_size_comes_from_the_auxv_entry() {
+        let pair = |t: u64, v: u64| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(t as usize).to_ne_bytes());
+            b.extend_from_slice(&(v as usize).to_ne_bytes());
+            b
+        };
+        let auxv: Vec<u8> = [pair(33, 1), pair(6, 65_536), pair(0, 0)].concat();
+        assert_eq!(page_size_from_auxv(&auxv), Some(65_536));
+        let none: Vec<u8> = [pair(33, 1), pair(0, 0), pair(6, 4096)].concat();
+        assert_eq!(page_size_from_auxv(&none), None);
+        assert_eq!(page_size_from_auxv(&[]), None);
     }
 
     #[test]

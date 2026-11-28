@@ -1463,35 +1463,76 @@ pub struct MissingImageView {
     pub cause: String,
 }
 
-/// A Docker profile whose image faber would pull from a Docker Hub user namespace
-/// only because `[host] pull_unqualified_images` is unstated (#156). A warning
-/// only: nothing about admission or health changes while it stands.
+/// A Docker image that would be pulled from a Docker Hub user namespace: a
+/// profile's own image only because `[host] pull_unqualified_images` is unstated
+/// (#156), or a dind sidecar or probe image that Docker pulls itself unless the
+/// key says `true`. A warning only: nothing about admission or health changes
+/// while it stands.
 #[derive(Debug, Clone, Serialize)]
 pub struct UnqualifiedImageView {
+    /// The profile, or empty for the autolimit probe image.
     pub profile: String,
+    /// Which setting holds it: `image`, `dind_image` or `probe_image`.
+    pub field: &'static str,
     pub image: String,
     /// What the risk is and how to settle it, as boot logs it.
     pub message: String,
 }
 
-/// The profiles [`UnqualifiedImageView`] lists. Boot warns about each, on the
+/// The images [`UnqualifiedImageView`] lists. Boot warns about each, on the
 /// terms of [`cpu_unstated_warning`]: the old behaviour stands, and says so.
-fn unqualified_images(profiles: &[Profile], host: &HostPolicy) -> Vec<UnqualifiedImageView> {
-    profiles
+fn unqualified_images(
+    profiles: &[Profile],
+    host: &HostPolicy,
+    probe_image: &str,
+) -> Vec<UnqualifiedImageView> {
+    use crate::profile_image::{docker_pull_risk, docker_pull_warning};
+    let setting = host.pull_unqualified_images;
+    let mut out = Vec::new();
+    for p in profiles {
+        let Backend::Docker(d) = &p.backend else {
+            continue;
+        };
+        if crate::profile_image::unstated_risk(&d.image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "image",
+                image: d.image.clone(),
+                message: crate::profile_image::unstated_warning(&p.name, &d.image),
+            });
+        }
+        // A denied profile never runs its dind image.
+        if d.dind.granted() && docker_pull_risk(&d.dind_image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "dind_image",
+                image: d.dind_image.clone(),
+                message: docker_pull_warning(
+                    &format!("profile {}", p.name),
+                    "dind_image",
+                    &d.dind_image,
+                    setting,
+                ),
+            });
+        }
+    }
+    let any_docker = profiles
         .iter()
-        .filter_map(|p| match &p.backend {
-            Backend::Docker(d)
-                if crate::profile_image::unstated_risk(&d.image, host.pull_unqualified_images) =>
-            {
-                Some(UnqualifiedImageView {
-                    profile: p.name.clone(),
-                    image: d.image.clone(),
-                    message: crate::profile_image::unstated_warning(&p.name, &d.image),
-                })
-            }
-            _ => None,
-        })
-        .collect()
+        .any(|p| matches!(p.backend, Backend::Docker(_)));
+    if any_docker && docker_pull_risk(probe_image, setting) {
+        out.push(UnqualifiedImageView {
+            profile: String::new(),
+            field: "probe_image",
+            image: probe_image.to_string(),
+            message: docker_pull_warning(
+                "the autolimit probes and cache scans",
+                "[autolimit] probe_image",
+                probe_image,
+                setting,
+            ),
+        });
+    }
+    out
 }
 
 /// A profile whose runner GitHub has announced it will retire (#64). A warning
@@ -2165,6 +2206,19 @@ const REJECTED_RETRY_MS: u64 = 10 * 60 * 1000;
 /// the hourly probe into a burst.
 const PROBE_REPOS: usize = 50;
 
+/// Write the limiter's queued `machine` events (a pressure change, a swap hold
+/// starting or ending) to the audit log, once per machine tick.
+async fn machine_audit_loop(limiter: Arc<crate::limiter::Limiter>, audit: Audit) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        for event in limiter.take_machine_events() {
+            if let Err(e) = audit.append(&Record::machine(&event)).await {
+                warn!("audit append failed: {e}");
+            }
+        }
+    }
+}
+
 impl Orchestrator {
     /// Build the orchestrator for the account `owner` and open the audit log.
     ///
@@ -2236,7 +2290,7 @@ impl Orchestrator {
             if let Some(msg) = dind_label_rule_warning(&cfg.profiles, &cfg.host) {
                 warn!("{msg}");
             }
-            for u in unqualified_images(&cfg.profiles, &cfg.host) {
+            for u in unqualified_images(&cfg.profiles, &cfg.host, &cfg.autolimit.probe_image) {
                 warn!("{}", u.message);
             }
             // ADR-0021 §3: the co-tenants' peak from before the restart, so a
@@ -2259,6 +2313,7 @@ impl Orchestrator {
             warn!("{msg}");
         }
         tokio::spawn(limiter.clone().machine_loop());
+        tokio::spawn(machine_audit_loop(limiter.clone(), audit.clone()));
 
         // ADR-0035: the git mirrors, when a docker profile asks for them. The
         // refresh runs on the first such profile's runner image, which has git
@@ -3676,7 +3731,8 @@ impl Orchestrator {
             .collect();
         let runner_retirements = self.runner_retirements(now_ms());
         // A credential that claims nothing makes the host unhealthy, so the
-        // menu-bar app, which reads only `healthy` and `last_error`, shows it.
+        // menu-bar app shows it through `healthy` and `last_error`. An expiring
+        // token claims still, so the app reads `credential` for that (ADR-0027).
         let last_error = self
             .health
             .lock()
@@ -3794,7 +3850,11 @@ impl Orchestrator {
             last_error,
             missing_images,
             runner_retirements,
-            unqualified_images: unqualified_images(&self.cfg.profiles, &self.cfg.host),
+            unqualified_images: unqualified_images(
+                &self.cfg.profiles,
+                &self.cfg.host,
+                &self.cfg.autolimit.probe_image,
+            ),
             instance: self.instance.clone(),
             peers: self.peers.lock().unwrap().view(),
             budget,
@@ -20146,7 +20206,7 @@ pub(crate) mod tests {
             docker_profile("ghcr", "ghcr.io/owner/my-runner:1"),
             profile_named("macos", &["self-hosted", "macOS"]),
         ];
-        let unstated = unqualified_images(&profiles, &HostPolicy::default());
+        let unstated = unqualified_images(&profiles, &HostPolicy::default(), "busybox");
         assert_eq!(
             unstated
                 .iter()
@@ -20161,7 +20221,7 @@ pub(crate) mod tests {
                 ..HostPolicy::default()
             };
             assert!(
-                unqualified_images(&profiles, &host).is_empty(),
+                unqualified_images(&profiles, &host, "busybox").is_empty(),
                 "{stated:?}"
             );
         }
@@ -20169,6 +20229,71 @@ pub(crate) mod tests {
         let view = orch.view().await;
         assert_eq!(view.unqualified_images.len(), 1);
         assert!(view.healthy, "a warning, not a fault");
+    }
+
+    /// #9: a dind sidecar or probe image in a Docker Hub user namespace is
+    /// pulled by Docker itself, so it warns under an unstated or `false` key and
+    /// stays quiet under `true`; official, qualified, digest-pinned and
+    /// dind-denied images never warn.
+    #[tokio::test]
+    async fn a_docker_pulled_hub_image_is_warned_about_unless_the_key_is_true() {
+        use crate::docker::DindGrant::{Denied, Granted};
+        let with_dind = |name: &str, dind: &str, grant: crate::docker::DindGrant| {
+            let mut p = docker_profile(name, "ghcr.io/owner/my-runner:1");
+            if let Backend::Docker(d) = &mut p.backend {
+                d.dind_image = dind.to_string();
+                d.dind = grant;
+            }
+            p
+        };
+        let profiles = vec![
+            with_dind("hub", "owner/dind:27", Granted),
+            with_dind("denied", "owner/dind:27", Denied),
+            with_dind("official", "docker:dind", Granted),
+            with_dind("docker-io", "docker.io/owner/dind:27", Granted),
+            with_dind("pinned", "owner/dind@sha256:abc", Granted),
+        ];
+        let kinds = |host: &HostPolicy, probe: &str| {
+            unqualified_images(&profiles, host, probe)
+                .iter()
+                .map(|u| (u.profile.clone(), u.field))
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            ("hub".to_string(), "dind_image"),
+            (String::new(), "probe_image"),
+        ];
+        for stated in [None, Some(false)] {
+            let host = HostPolicy {
+                pull_unqualified_images: stated,
+                ..HostPolicy::default()
+            };
+            assert_eq!(kinds(&host, "owner/busybox"), both, "{stated:?}");
+            assert_eq!(
+                kinds(&host, "busybox"),
+                [("hub".to_string(), "dind_image")],
+                "{stated:?}"
+            );
+        }
+        let accepted = HostPolicy {
+            pull_unqualified_images: Some(true),
+            ..HostPolicy::default()
+        };
+        assert!(kinds(&accepted, "owner/busybox").is_empty());
+        assert!(kinds(&HostPolicy::default(), "ghcr.io/owner/busybox")
+            .iter()
+            .all(|(_, f)| *f != "probe_image"));
+        // The profile's own image and its dind image are two entries.
+        let mut p = docker_profile("both", "owner/my-runner:1");
+        if let Backend::Docker(d) = &mut p.backend {
+            d.dind_image = "owner/dind:27".to_string();
+            d.dind = Granted;
+        }
+        let two = unqualified_images(&[p], &HostPolicy::default(), "busybox");
+        assert_eq!(
+            two.iter().map(|u| u.field).collect::<Vec<_>>(),
+            ["image", "dind_image"]
+        );
     }
 
     // --- GitHub retiring a profile's runner warns, and only warns (#64) -----
