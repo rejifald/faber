@@ -2506,6 +2506,60 @@ impl Orchestrator {
         executed_class(&map, repo, runner)
     }
 
+    /// The job the outcome of a runner faber stopped at job start names (#103).
+    ///
+    /// Such a runner ran no representative job, so nothing here feeds the
+    /// learner (ADR-0059 §6). What is left is attribution: the job GitHub handed
+    /// the runner, found by its `runner_name` in what the job-start search or the
+    /// discovery scan already recorded, or else by one read of the runs changed
+    /// since `since_ms`. A runner refused because faber found no job at all took
+    /// a job that is not the one it was minted for, which ran elsewhere; naming
+    /// that one would show it failed. So a runner no read finds a job for is
+    /// recorded as job unknown.
+    async fn stopped_run_job(
+        &self,
+        repo: &str,
+        runner: &str,
+        minted_for: u64,
+        since_ms: u64,
+    ) -> OutcomeJob {
+        match self.executed_class(repo, runner, since_ms).await {
+            Some((_, ran_label, ran_job)) => OutcomeJob {
+                executed: (ran_job != minted_for).then_some(ran_job),
+                label: Some(ran_label),
+                unknown: false,
+            },
+            None => {
+                info!(
+                    "runner {runner} was stopped at job start and no GitHub job records it as \
+                     its runner: its outcome is recorded as job unknown, not as job {minted_for}"
+                );
+                OutcomeJob {
+                    executed: None,
+                    label: None,
+                    unknown: true,
+                }
+            }
+        }
+    }
+
+    /// The job an adopted runner's outcome names: the claim's, under `label`,
+    /// unless faber stopped the runner at job start. Then, as for a run this
+    /// process started, it is the job the runner took, or no job (#103).
+    async fn adopted_run_job(&self, a: &crate::docker::Adopted, label: &str) -> OutcomeJob {
+        let runner = a.registration();
+        if self.was_stopped_at_start(&runner) {
+            return self
+                .stopped_run_job(&a.repo, &runner, a.job_id, a.started_ms)
+                .await;
+        }
+        OutcomeJob {
+            executed: None,
+            label: Some(label.to_string()),
+            unknown: false,
+        }
+    }
+
     /// The runs (with their jobs) GitHub last changed at or after `since_ms`, newest
     /// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct
     /// [`Self::executed_class`] lookup. A job starting or finishing updates its run,
@@ -2970,6 +3024,7 @@ impl Orchestrator {
                     disk_mib: 0,
                     // No class, so no p75 figure: the shadow total counts it whole.
                     shadow_mib: o.mem_mib,
+                    shadow_p90_mib: o.mem_mib,
                 },
             );
         }
@@ -2992,6 +3047,7 @@ impl Orchestrator {
             // What the label says was debited; no p75 figure for a container
             // adopted across a restart.
             shadow_mib: a.reserved_mib,
+            shadow_p90_mib: a.reserved_mib,
         }
     }
 
@@ -3199,6 +3255,8 @@ impl Orchestrator {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: now_ms().saturating_sub(started_ms),
+                    own: None,
+                    job_unknown: false,
                 },
                 &report,
             )
@@ -4001,6 +4059,9 @@ impl Orchestrator {
         let ran = run.executed_job_id.unwrap_or(run.job_id);
         let polled = timeline.job.clone().filter(|j| j.job_id == ran);
         let job = match polled {
+            // The claim polled the job it was minted for, which ran on another
+            // runner (#103): none of its times or steps are this run's.
+            _ if run.job_unknown => None,
             Some(j) if j.is_complete() => Some(j),
             known => {
                 let fetch = report.container_started_ms.is_some() && !self.gh.rate_budget_low();
@@ -4019,6 +4080,14 @@ impl Orchestrator {
             }
         };
         let job = job.unwrap_or_default();
+        // What admission would debit for the class the sample went to, now that
+        // the run's own sample is learned (ADR-0066 §1). Only a line with a class
+        // has these figures; a run stopped at job start (job unknown or not) never
+        // has one, because `learns_from` keeps it out of the learner.
+        let taken = run
+            .class
+            .zip(run.own)
+            .map(|(class, own)| own.taken(&self.limiter, class));
         let mut footprint = Footprint {
             queued_ms: job.queued_ms,
             seen_ms: timeline.seen_ms,
@@ -4030,6 +4099,12 @@ impl Orchestrator {
             skewed: None,
             steps: job.steps,
             cpu_reserved_mcpu: timeline.reserved_mcpu,
+            mem_reserved_mib: timeline.reserved_mib,
+            mem_limit_runner_mib: (report.applied_runner_mib > 0)
+                .then_some(report.applied_runner_mib),
+            mem_limit_dind_mib: (report.applied_dind_mib > 0).then_some(report.applied_dind_mib),
+            mem_taken_mib: taken.map(|t| t.mib),
+            cpu_taken_mcpu: taken.map(|t| t.mcpu),
             cpu_throttled_runner_usec: report.runner_throttled_usec,
             cpu_throttled_dind_usec: report.dind_throttled_usec,
             io_runner: report.runner_io,
@@ -4075,7 +4150,9 @@ impl Orchestrator {
         // different executed job gets its identity from the verdict fetch, never
         // the minted job's PR. The claim is still in the map: it is released after
         // this returns.
-        let minted = run.executed_job_id.is_none_or(|e| e == run.job_id);
+        // A runner whose job is unknown (#103) borrows nothing: the minted job ran
+        // elsewhere.
+        let minted = !run.job_unknown && run.executed_job_id.is_none_or(|e| e == run.job_id);
         let claimed = if minted {
             self.inflight.lock().await.get(&run.job_id).map(|c| {
                 (
@@ -4095,10 +4172,17 @@ impl Orchestrator {
             }
             None => (None, None, None, None, None),
         };
-        // A reclaimed runner ran no job, so no conclusion is this run's to show.
-        let pending = (!report.reclaimed).then(|| PendingVerdict {
+        // A reclaimed runner ran no job, so no conclusion is this run's to show;
+        // nor is one for a runner whose job is unknown (#103), as the minted job's
+        // conclusion is another runner's.
+        let ran_job = if run.job_unknown {
+            0
+        } else {
+            run.executed_job_id.unwrap_or(run.job_id)
+        };
+        let pending = (!report.reclaimed && !run.job_unknown).then(|| PendingVerdict {
             repo: run.repo.to_string(),
-            job_id: run.executed_job_id.unwrap_or(run.job_id),
+            job_id: ran_job,
             runner: run.runner.to_string(),
             ts_ms: finished_ms,
             tries: 0,
@@ -4107,7 +4191,7 @@ impl Orchestrator {
         let event = OutcomeEvent {
             ts_ms: finished_ms,
             repo: run.repo.to_string(),
-            job_id: run.executed_job_id.unwrap_or(run.job_id),
+            job_id: ran_job,
             profile: run.profile.to_string(),
             runner: run.runner.to_string(),
             label: run.label.map(str::to_string),
@@ -4204,6 +4288,7 @@ impl Orchestrator {
             end: Some(end.word().to_string()),
             // ADR-0046 §9: absent when the runner had none.
             services: (!report.services.is_empty()).then(|| report.services.clone()),
+            job_unknown: run.job_unknown.then_some(true),
             footprint,
             ..Record {
                 ts_ms: finished_ms,
@@ -5039,7 +5124,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     if let Some(why) = orch.gh.claim_block() {
         debug!("claiming nothing: GitHub credential: {why}");
         if !orch.gh.is_rejected() {
-            reconcile_claims(orch, &HashSet::new()).await;
+            reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         }
         return Ok(Vec::new());
     }
@@ -5059,7 +5144,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // from a phantom-filled in-flight map. An empty `live` set is exactly right —
     // nothing was scanned, so every parked claim gets an authoritative job fetch.
     if orch.is_paused() || orch.is_draining() {
-        reconcile_claims(orch, &HashSet::new()).await;
+        reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         return Ok(spawned);
     }
     let repos = orch
@@ -5074,6 +5159,9 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // job of an active run, including its finished ones, so their dedup entries
     // survive the prune.
     let mut live = HashSet::new();
+    // Of `live`, the jobs GitHub has handed to a runner: no parked claim on one
+    // mints (#103).
+    let mut started = HashSet::new();
     for repo in &repos {
         // One repo's transient API error must not abort the whole cycle — but
         // "must not abort" is not "must not be recorded". A repo whose scan fails
@@ -5081,7 +5169,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         // sustained 403s) is silently never serviced, and the only prior evidence
         // was a `tracing` line among thousands. Recorded per repo, on transitions
         // only, so the persistent case stands out from the transient one.
-        let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live)
+        let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live, &mut started)
             .await
             .err()
             .map(|e| {
@@ -5100,8 +5188,9 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // again, so its snapshot would sit there forever.
     orch.cohorts.lock().await.retain(|r, _| repos.contains(r));
     // Reconcile the claim set against GitHub: release parked claims whose job has
-    // finished, and reclaim admitted runners that have gone idle (see issue #1).
-    reconcile_claims(orch, &live).await;
+    // finished or started on another runner (#103), and reclaim admitted runners
+    // that have gone idle (see issue #1).
+    reconcile_claims(orch, &live, &started).await;
     // Kill again the bypassed runners whose kill failed (ADR-0059 §4). A no-op
     // unless one did.
     orch.retry_bypass_kills().await;
@@ -5134,6 +5223,7 @@ async fn reconcile_repo(
     spawned: &mut Vec<JoinHandle<()>>,
     seen: &mut HashSet<u64>,
     live: &mut HashSet<u64>,
+    started: &mut HashSet<u64>,
 ) -> Result<(), GithubError> {
     let mut runs: Vec<WorkflowRun> = Vec::new();
     for status in ACTIVE_STATUSES {
@@ -5157,9 +5247,11 @@ async fn reconcile_repo(
     // Which job GitHub actually gave each of our runners, and which jobs are still
     // live. Both read the scan we just did, before it's consumed by the decision
     // seam. `live` is the claim-liveness signal: only a job GitHub still reports as
-    // queued/in-progress keeps its claim un-checked (see `reconcile_claims`).
+    // queued/in-progress keeps its claim un-checked, and of those, a parked claim
+    // on one in `started` is reclaimed (see `reconcile_claims`).
     orch.harvest_executed(&run_jobs, now_ms()).await;
     live.extend(live_job_ids(&run_jobs));
+    started.extend(started_job_ids(&run_jobs));
     // Whose code each run the gate judges this cycle carries (ADR-0059 §3).
     let codes = orch.read_codes(repo, &run_jobs).await;
     // The same scan, re-judged: did any runner this host minted take a job the
@@ -6282,8 +6374,11 @@ fn spawn_adopted(
             .label_for(&a.class)
             .unwrap_or_else(|| job_label(&a.repo, None, a.class.rsplit("::").next().unwrap_or("")));
         let mut class = None;
+        let named = orch.adopted_run_job(&a, &label).await;
+        // As for a run this process started, a runner faber stopped at job start
+        // feeds nothing (ADR-0059 §6).
         let stopped = orch.was_stopped_at_start(&a.registration());
-        if !report.timed_out && !report.reclaimed && !report.infra_error && !stopped {
+        if learns_from(&report, stopped) {
             // Peaks stripped, OOM kept: `sample_for` then yields a censored sample
             // for an OOM and nothing at all otherwise, which is exactly "may widen,
             // never narrow" without the learner needing to know about adoption.
@@ -6315,10 +6410,10 @@ fn spawn_adopted(
             Finished {
                 repo: &a.repo,
                 job_id: a.job_id,
-                executed_job_id: None,
+                executed_job_id: named.executed,
                 run_id: None,
                 class: class.as_deref(),
-                label: Some(&label),
+                label: named.label.as_deref(),
                 profile: &orch.cfg.profiles[profile_idx].name,
                 // The name GitHub knows the runner by, as for a run this process
                 // started — not the container's name. The OOM ledger, the audit
@@ -6333,6 +6428,8 @@ fn spawn_adopted(
                 // Measured from the container's start, not from adoption, so the
                 // record says how long the job actually took.
                 duration_ms: now_ms().saturating_sub(a.started_ms.min(start)),
+                own: None,
+                job_unknown: named.unknown,
             },
             &report,
         )
@@ -6437,6 +6534,9 @@ fn spawn_provision(
         let mut label;
         // The job GitHub actually dispatched to this runner, when it wasn't ours.
         let mut executed = None;
+        // Faber stopped the runner at job start and never found its job (#103).
+        let mut job_unknown = false;
+        let mut own = None;
         if matches!(backend, Backend::Docker(_)) {
             let profile_name = orch.cfg.profiles[profile_idx].name.clone();
             // ADR-0026 §Consequences: a daemon only for a job that asks for
@@ -6676,6 +6776,7 @@ fn spawn_provision(
             // per-container worst case, while the reservation is aggregate and
             // dispatch is a permutation over the cohort — see `Limiter::sizing_for`.
             let reservation = with_services(orch.limiter.reservation_for(&key, dind), &backend);
+            own = OwnLaunch::of(&backend);
             // Admission can block a long time under budget pressure. If the claim is
             // reclaimed while we wait here — still parked, no container — bail before
             // spending a reservation or spawning a doomed runner. Dropping the
@@ -6815,7 +6916,7 @@ fn spawn_provision(
             {
                 let mut f = footprint.lock().unwrap();
                 f.admitted_ms = Some(start + wait_ms);
-                f.reserved_mcpu = Some(reservation.mcpu);
+                f.note_reservation(&reservation);
             }
             // Won admission at the very instant drain began: bail before spawning a
             // container. Still parked here — no runner to orphan — so release
@@ -6926,9 +7027,19 @@ fn spawn_provision(
             // record the outcome below for visibility.
             label = Some(human);
             // ADR-0059 §6: a runner faber stopped at job start ran no
-            // representative job either, so it teaches the learner nothing.
+            // representative job either, so it teaches the learner nothing. Its
+            // outcome names the job it took, or no job (#103): never the one it
+            // was minted for on that account alone.
             let stopped = orch.was_stopped_at_start(&name);
-            if !report.timed_out && !report.reclaimed && !report.infra_error && !stopped {
+            if stopped {
+                let ran = orch
+                    .stopped_run_job(&repo, &name, job_id, start + wait_ms)
+                    .await;
+                executed = ran.executed;
+                label = ran.label;
+                job_unknown = ran.unknown;
+            }
+            if learns_from(&report, stopped) {
                 // Attribute to the job GitHub actually dispatched to this runner, not
                 // the one it was minted for — they differ routinely (see `ExecutedJob`).
                 // Unknown ⇒ don't guess: an unattributable sample would poison a class.
@@ -7103,6 +7214,8 @@ fn spawn_provision(
                 wait_ms,
                 parked: &parked,
                 duration_ms: now_ms().saturating_sub(start),
+                own,
+                job_unknown,
             },
             &report,
         )
@@ -7263,6 +7376,7 @@ fn with_services(mut reservation: Reservation, backend: &Backend) -> Reservation
     let extra = services_of(backend).per_job_mib();
     reservation.mib = reservation.mib.saturating_add(extra);
     reservation.shadow_mib = reservation.shadow_mib.saturating_add(extra);
+    reservation.shadow_p90_mib = reservation.shadow_p90_mib.saturating_add(extra);
     reservation
 }
 
@@ -7421,6 +7535,15 @@ fn merge_cohorts(acc: &mut CohortSightings, fresh: HashMap<usize, Vec<String>>, 
 /// and CPU is seeded from exactly those records, through the same censoring rule a
 /// live run gets — a throttled sample comes back as "at least this much", not as
 /// the quota it was held to.
+/// Whether a finished run may teach the class learner anything. A lifetime-cap
+/// kill, an idle reclaim or an infra failure ran no representative job, and a
+/// runner faber stopped at job start (ADR-0059 §6) took a job that is not the
+/// one it was minted for, so its outcome is recorded (job unknown or not) but
+/// never learned. The one gate for runs this process started and for adopted ones.
+fn learns_from(report: &RunReport, stopped_at_start: bool) -> bool {
+    !stopped_at_start && !report.timed_out && !report.reclaimed && !report.infra_error
+}
+
 fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
     for o in replayed {
         let label = o
@@ -7595,6 +7718,20 @@ fn live_job_ids(runs: &[(WorkflowRun, Vec<Job>)]) -> HashSet<u64> {
         .collect()
 }
 
+/// The subset of [`live_job_ids`] GitHub reports `in_progress` in this scan: it
+/// has handed each to a runner, so none still wants one minted for it (#103).
+///
+/// Kept apart from `live` rather than narrowing it, because `live` also says
+/// whether an *admitted* claim's runner is executing a live job
+/// ([`executing_live_job`]), and an `in_progress` job may be that runner's own.
+fn started_job_ids(runs: &[(WorkflowRun, Vec<Job>)]) -> HashSet<u64> {
+    runs.iter()
+        .flat_map(|(_, jobs)| jobs.iter())
+        .filter(|j| j.status == "in_progress")
+        .map(|j| j.id)
+        .collect()
+}
+
 /// Fold this cycle's scan into the runner→executed-job map, then drop mappings past
 /// [`EXECUTED_TTL`] so it tracks the live working set instead of growing forever.
 ///
@@ -7687,14 +7824,26 @@ enum ClaimVerdict {
     Reclaim(&'static str),
 }
 
+/// Why a parked claim whose job GitHub has handed to a runner is reclaimed
+/// (#103), whichever read showed it: the scan or the claim's own fetch.
+const PARKED_JOB_STARTED: &str = "job started on another runner";
+
 /// Parked-claim decision from the authoritative job fetch. A job that is gone
-/// (`None` = 404) or `completed` will never want a runner again ⇒ reclaim;
-/// anything still active ⇒ keep. (A *fetch error* is handled by the caller as
-/// keep — a claim is never released unconfirmed.)
+/// (`None` = 404) or `completed` will never want a runner again ⇒ reclaim. So
+/// does one that has started (#103): a parked claim has no runner yet, so its
+/// `in_progress` job is on another host's runner or on a runner this host minted
+/// for a sibling, and a runner minted now would only take some other job the
+/// gate never judged for it. Anything still waiting for a runner (`queued`,
+/// `waiting`, `requested`, `pending`) ⇒ keep. (A *fetch error* is handled by the
+/// caller as keep — a claim is never released unconfirmed.)
+///
+/// This is the one reading that differs from [`job_life`]'s, on purpose: an
+/// admitted claim's `in_progress` job may be its own runner's.
 fn parked_verdict(job: Option<&Job>) -> ClaimVerdict {
     match job {
         None => ClaimVerdict::Reclaim("job gone (404)"),
         Some(j) if is_terminal(&j.status) => ClaimVerdict::Reclaim("job completed"),
+        Some(j) if job_started(j) => ClaimVerdict::Reclaim(PARKED_JOB_STARTED),
         Some(_) => ClaimVerdict::Keep,
     }
 }
@@ -7714,7 +7863,9 @@ enum JobLife {
 
 /// [`JobLife`] from an authoritative job fetch that *succeeded* (`None` = 404).
 /// Mirrors [`parked_verdict`]'s reading of the same fetch, so the two phases can
-/// never disagree about what "this job is done" means.
+/// never disagree about what "this job is done" means. They differ on one status
+/// only, deliberately: `in_progress` is `Active` here, as an admitted claim's
+/// runner may be the one running it, while a parked claim is reclaimed (#103).
 fn job_life(job: Option<&Job>) -> JobLife {
     match job {
         None => JobLife::Terminal,
@@ -7997,10 +8148,14 @@ fn current_step(steps: &[Step]) -> Option<StepView> {
 /// run with a single job left kept several dead claims alive, each re-minting
 /// runners for a job that no longer existed.
 ///
-/// * **Parked** (no runner yet) and not in `live`: fetch the job. `completed`/404 ⇒
-///   gone ⇒ reclaim. Still active (a later-page job the single-page scan missed) or
-///   a transient error ⇒ keep — a claim is never released unconfirmed, which would
-///   double-provision a job faber is legitimately still serving.
+/// * **Parked** (no runner yet) whose job is in `started` (the scan saw it
+///   `in_progress`): reclaim (#103). A runner has it already, and it is not one
+///   minted for this claim, so minting one now serves nobody waiting.
+/// * **Parked** and not in `live`: fetch the job. `completed`/404, or started ⇒
+///   reclaim. Still waiting for a runner (a later-page job the single-page scan
+///   missed, a `waiting` job) or a transient error ⇒ keep — a claim is never
+///   released unconfirmed, which would double-provision a job faber is
+///   legitimately still serving.
 /// * **Admitted** (a runner was minted): judged on its own job first, with the
 ///   runner as a veto and the local container listing as a tie-breaker — see
 ///   [`admitted_verdict`] for the full table. Reclaim needs [`IDLE_RECLAIM_GRACE`]
@@ -8011,7 +8166,7 @@ fn current_step(steps: &[Step]) -> Option<StepView> {
 ///
 /// Only ever *signals* via each claim's cancel token; the owning task does the
 /// teardown and the release, so claim ownership stays with exactly one task.
-async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
+async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started: &HashSet<u64>) {
     struct Snap {
         job_id: u64,
         repo: String,
@@ -8075,8 +8230,13 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
     let grace_ms = IDLE_RECLAIM_GRACE.as_millis() as u64;
     for c in claims {
         if !c.admitted {
-            // Parked. A claim GitHub still reports queued/in-progress is live — leave
-            // it be. Anything else gets the authoritative fetch below.
+            // Parked. A job the scan saw handed to a runner wants no runner minted
+            // for it (#103); one it saw queued is live — leave it be. Anything else
+            // gets the authoritative fetch below.
+            if started.contains(&c.job_id) {
+                reclaim(c.job_id, &c.cancel, PARKED_JOB_STARTED);
+                continue;
+            }
             if live.contains(&c.job_id) {
                 continue;
             }
@@ -9223,6 +9383,54 @@ struct Finished<'a> {
     parked: &'a Parked,
     /// Claim → finish, `wait_ms` included.
     duration_ms: u64,
+    /// What the runner was launched with, for the debit a taken class would
+    /// carry. `None` for a run this process did not start (an adoption) and for
+    /// a macOS VM, whose line then omits the taken figures.
+    own: Option<OwnLaunch>,
+    /// Faber stopped the runner at job start and never found which job GitHub
+    /// had handed it (#103). The job it was minted for ran elsewhere, so the
+    /// outcome is the runner's alone: no label, no executed job, no verdict
+    /// fetch and none of that job's times. See [`Orchestrator::stopped_run_job`].
+    job_unknown: bool,
+}
+
+/// The job a runner's outcome is recorded against, when that is not simply the
+/// job it was minted for (#103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutcomeJob {
+    /// The job GitHub handed the runner, when it is not the one it was minted for.
+    executed: Option<u64>,
+    /// That job's `repo · workflow · job`, when it was found.
+    label: Option<String>,
+    /// No read found the job: the outcome names the runner and no job.
+    unknown: bool,
+}
+
+/// What a runner was launched with that a class's debit depends on: its dind
+/// grant and the memory its own per-job services hold (ADR-0066 §1).
+#[derive(Debug, Clone, Copy)]
+struct OwnLaunch {
+    dind: bool,
+    services_mib: u64,
+}
+
+impl OwnLaunch {
+    fn of(backend: &Backend) -> Option<Self> {
+        match backend {
+            Backend::Docker(d) => Some(Self {
+                dind: d.dind.granted(),
+                services_mib: services_of(backend).per_job_mib(),
+            }),
+            Backend::MacosVm(_) => None,
+        }
+    }
+
+    /// What admission would debit for `class` for this runner as it was launched.
+    fn taken(self, limiter: &Limiter, class: &str) -> Reservation {
+        let mut r = limiter.reservation_for(class, self.dind);
+        r.mib = r.mib.saturating_add(self.services_mib);
+        r
+    }
 }
 
 /// The human label for a job: `repo · workflow · job`. One shape, one function,
@@ -9935,6 +10143,26 @@ impl Orchestrator {
                 )
                 .await;
             }
+            Act::Unreadable(unread) => {
+                // Said where it ended, so a `docker top` that keeps failing is
+                // not hidden behind what the watch then makes of the job.
+                let secs = unread.as_secs();
+                warn!(
+                    "{}: could not read runner {}'s container for {secs} s, at least one \
+                     job-started hook deadline (ADR-0059 §2)",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "unreadable",
+                    format!(
+                        "runner {} (minted for job {}): faber could not read its container for \
+                         {secs} s",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
             Act::Recovered => {
                 let job = w
                     .judged()
@@ -10165,6 +10393,11 @@ impl Orchestrator {
             .await
             .map_err(|e| Miss::Github(e.to_string()))?
             .ok_or(Miss::NotListed)?;
+        // The job found by `runner_name` is the one the runner took, whatever
+        // follows: recorded so the runner's outcome names it should faber stop
+        // the runner here (#103), even when no later scan lists its run.
+        self.harvest_executed(&[(run.clone(), vec![job.clone()])], now_ms())
+            .await;
         let unread = |why: String| Miss::Unread {
             job_id: job.id,
             why,
@@ -11588,6 +11821,11 @@ pub(crate) mod tests {
         ])];
         let live = live_job_ids(&runs);
         assert_eq!(live, [3, 4].into_iter().collect::<HashSet<u64>>());
+        // #103: of those, only the one GitHub has handed to a runner has started.
+        assert_eq!(
+            started_job_ids(&runs),
+            [3].into_iter().collect::<HashSet<u64>>()
+        );
     }
 
     // --- cohort sizing (issue #13) ----------------------------------------
@@ -12281,7 +12519,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parked_verdict_reclaims_gone_and_completed_keeps_active() {
+    fn parked_verdict_reclaims_gone_completed_and_started_keeps_waiting() {
         use ClaimVerdict::*;
         // 404 (job/run deleted) and completed ⇒ the job will never want a runner.
         assert_eq!(parked_verdict(None), Reclaim("job gone (404)"));
@@ -12289,9 +12527,16 @@ pub(crate) mod tests {
             parked_verdict(Some(&job_with_status(1, "completed"))),
             Reclaim("job completed")
         );
-        // Anything still active is kept — never released unconfirmed (this is what
-        // stops a still-queued, later-page job from being double-provisioned).
-        for s in ["queued", "in_progress", "waiting", "requested", "pending"] {
+        // #103: a parked claim has no runner, so a started job is another
+        // runner's, and one minted now would take a job nobody judged for it.
+        assert_eq!(
+            parked_verdict(Some(&job_with_status(1, "in_progress"))),
+            Reclaim(PARKED_JOB_STARTED)
+        );
+        // Anything still waiting for a runner is kept — never released unconfirmed
+        // (this is what stops a still-queued, later-page job from being
+        // double-provisioned).
+        for s in ["queued", "waiting", "requested", "pending"] {
             assert_eq!(
                 parked_verdict(Some(&job_with_status(1, s))),
                 Keep,
@@ -12909,21 +13154,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn job_life_matches_the_parked_reading_of_the_same_fetch() {
-        // 404 and completed are terminal; everything else may still want a runner —
-        // the same split `parked_verdict` makes, so the two phases can't disagree.
+    fn job_life_matches_the_parked_reading_of_the_same_fetch_but_for_a_started_job() {
+        // 404 and completed are terminal in both phases, and a job still waiting
+        // for a runner is active in both, so the two can't disagree about what
+        // "this job is done" means.
         assert_eq!(job_life(None), JobLife::Terminal);
         assert_eq!(
-            job_life(Some(&job_with_status(1, "completed"))),
-            JobLife::Terminal
+            parked_verdict(None),
+            ClaimVerdict::Reclaim("job gone (404)")
         );
-        for s in ["queued", "in_progress", "waiting", "requested", "pending"] {
-            assert_eq!(
-                job_life(Some(&job_with_status(1, s))),
-                JobLife::Active,
-                "a {s} job is still active"
-            );
+        let completed = job_with_status(1, "completed");
+        assert_eq!(job_life(Some(&completed)), JobLife::Terminal);
+        assert!(matches!(
+            parked_verdict(Some(&completed)),
+            ClaimVerdict::Reclaim(_)
+        ));
+        for s in ["queued", "waiting", "requested", "pending"] {
+            let job = job_with_status(1, s);
+            assert_eq!(job_life(Some(&job)), JobLife::Active, "a {s} job is active");
+            assert_eq!(parked_verdict(Some(&job)), ClaimVerdict::Keep, "{s}");
         }
+        // The one deliberate difference (#103): an `in_progress` job is active
+        // for an admitted claim, whose own runner may be running it, and reclaims
+        // a parked one, which has no runner to be running it.
+        let started = job_with_status(1, "in_progress");
+        assert_eq!(job_life(Some(&started)), JobLife::Active);
+        assert_eq!(
+            parked_verdict(Some(&started)),
+            ClaimVerdict::Reclaim(PARKED_JOB_STARTED)
+        );
     }
 
     #[test]
@@ -14039,10 +14298,14 @@ pub(crate) mod tests {
             mcpu: 2000,
             disk_mib: 512,
             shadow_mib: 3000,
+            shadow_p90_mib: 2800,
         };
         let mut d = crate::docker::DockerConfig::new("ghcr.io/owner/my-runner:latest".into());
         let none = with_services(base, &Backend::Docker(d.clone()));
-        assert_eq!((none.mib, none.shadow_mib), (4096, 3000));
+        assert_eq!(
+            (none.mib, none.shadow_mib, none.shadow_p90_mib),
+            (4096, 3000, 2800)
+        );
 
         d.services = plan(&[
             ("postgres", Some("16"), 2048),
@@ -14050,7 +14313,10 @@ pub(crate) mod tests {
             ("mailpit", None, 128),
         ]);
         let r = with_services(base, &Backend::Docker(d));
-        assert_eq!((r.mib, r.shadow_mib), (4096 + 384, 3000 + 384));
+        assert_eq!(
+            (r.mib, r.shadow_mib, r.shadow_p90_mib),
+            (4096 + 384, 3000 + 384, 2800 + 384)
+        );
         assert_eq!((r.mcpu, r.disk_mib), (2000, 512), "memory only");
     }
 
@@ -14611,6 +14877,7 @@ pub(crate) mod tests {
             mcpu: 0,
             disk_mib: 0,
             shadow_mib: orch.limiter.snapshot().budget_mib,
+            shadow_p90_mib: orch.limiter.snapshot().budget_mib,
         });
         orch.inflight.lock().await.insert(
             JOB,
@@ -14838,7 +15105,7 @@ pub(crate) mod tests {
         };
         *claim.runner_name.lock().unwrap() = Some("faber-7-1000".to_string());
         orch.inflight.lock().await.insert(7, claim);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         assert!(
             seen.lock().unwrap().is_empty(),
             "nothing may be asked of GitHub"
@@ -14849,7 +15116,7 @@ pub(crate) mod tests {
         let ours = drain_claim(watch::channel(false).0, true);
         *ours.runner_name.lock().unwrap() = Some("faber-8-2000".to_string());
         orch.inflight.lock().await.insert(8, ours);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let seen = seen.lock().unwrap().clone();
         assert!(
             seen.iter().any(|r| r.contains("/actions/jobs/8")),
@@ -14859,6 +15126,57 @@ pub(crate) mod tests {
             !seen.iter().any(|r| r.contains("/actions/jobs/7")),
             "{seen:?}"
         );
+    }
+
+    /// #103: a parked claim whose job has started is cancelled before it mints,
+    /// whether the scan saw the job `in_progress` or the claim's own fetch reads
+    /// it so; one whose job still waits for a runner keeps its claim.
+    #[tokio::test]
+    async fn a_parked_claim_whose_job_has_started_is_cancelled_before_it_mints() {
+        let (base, seen) = spawn_routed_api(|request| {
+            if request.starts_with("GET /repos/owner/demo/actions/jobs/3 ") {
+                (
+                    "200 OK",
+                    r#"{"id":3,"name":"build","status":"in_progress","runner_name":"faber-9-1"}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/4 ") {
+                ("200 OK", r#"{"id":4,"name":"build","status":"waiting"}"#)
+            } else {
+                ("404 Not Found", r#"{"message":"stand-in"}"#)
+            }
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        // 1: the scan saw it in progress. 2: the scan saw it queued. 3: not in the
+        // scan, and its fetch reads in progress. 4: not in the scan, and waiting.
+        let mut cancels = HashMap::new();
+        for job in [1u64, 2, 3, 4] {
+            let (tx, rx) = watch::channel(false);
+            orch.inflight
+                .lock()
+                .await
+                .insert(job, drain_claim(tx, false));
+            cancels.insert(job, rx);
+        }
+        let live: HashSet<u64> = [1, 2].into();
+        let started: HashSet<u64> = [1].into();
+        reconcile_claims(&orch, &live, &started).await;
+
+        assert!(*cancels[&1].borrow(), "started, by the scan: cancelled");
+        assert!(!*cancels[&2].borrow(), "queued: kept");
+        assert!(
+            *cancels[&3].borrow(),
+            "started, by its own fetch: cancelled"
+        );
+        assert!(!*cancels[&4].borrow(), "waiting: kept");
+        let seen = seen.lock().unwrap().clone();
+        for job in [1, 2] {
+            let path = format!("/actions/jobs/{job} ");
+            assert!(
+                !seen.iter().any(|r| r.contains(&path)),
+                "the scan settled job {job}: no fetch of it: {seen:?}"
+            );
+        }
     }
 
     /// A claim reads `running` once its runner is busy, whichever job it holds.
@@ -14914,7 +15232,7 @@ pub(crate) mod tests {
             "nothing is known before a pass"
         );
 
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let want = vec![
             // Own job queued, runner busy on a sibling.
             (7, JobPhase::Running),
@@ -15008,7 +15326,7 @@ pub(crate) mod tests {
             "nothing is sent about a runner no record names"
         );
 
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let requests = seen.lock().unwrap().clone();
         assert!(
             requests.iter().any(|r| r.contains("/actions/jobs/7")),
@@ -15473,6 +15791,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
+                job_unknown: false,
             },
             &report,
         )
@@ -15513,6 +15833,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
+                job_unknown: false,
             },
             &report,
         )
@@ -15550,6 +15872,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
+                job_unknown: false,
             },
             &report,
         )
@@ -15606,6 +15930,8 @@ pub(crate) mod tests {
             wait_ms: 10_000,
             parked: &NOT_PARKED,
             duration_ms: 90_000,
+            own: None,
+            job_unknown: false,
         }
     }
 
@@ -15652,6 +15978,7 @@ pub(crate) mod tests {
                 prepared_ms: Some(t0 + 21_000),
                 admitted_ms: Some(t0 + 31_000),
                 reserved_mcpu: Some(2_000),
+                reserved_mib: Some(3_072),
                 job: Some(JobTimes::of(&job)),
             }),
         );
@@ -15679,6 +16006,7 @@ pub(crate) mod tests {
         assert_eq!(rec["job_started_ms"], t0 + 40_000);
         assert_eq!(rec["job_completed_ms"], t0 + 100_000);
         assert_eq!(rec["cpu_reserved_mcpu"], 2_000);
+        assert_eq!(rec["mem_reserved_mib"], 3_072);
         assert_eq!(rec["cpu_throttled_runner_usec"], 1_500_000);
         assert_eq!(rec["io_runner"]["net_sent"], 4_000);
         assert!(
@@ -15693,6 +16021,283 @@ pub(crate) mod tests {
             .map(|s| s["bucket"].as_str().unwrap())
             .collect();
         assert_eq!(buckets, ["setup", "steps", "teardown"]);
+    }
+
+    /// The orchestrator a stopped-at-start outcome test runs on (#103): GitHub
+    /// answers nothing, runner `faber-7-1000` (minted for job 7) was stopped at
+    /// job start, its claim polled job 7 to completion, and the learner holds
+    /// one run of job 7's class. Returns the learner's classes as they stand.
+    async fn stopped_at_start_orch() -> (Arc<Orchestrator>, TempDir, String) {
+        let (base, _seen) = spawn_recording_api().await;
+        let (orch, tmp) = test_orch_on(profiles(), Github::at(base));
+        orch.limiter.record_run(
+            &class_key("owner/demo", 900, "build"),
+            "owner/demo · ci · build",
+            &RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(512),
+                ..Default::default()
+            },
+        );
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": 7, "name": "build", "status": "completed",
+            "created_at": "2026-03-02T10:00:00Z",
+            "started_at": "2026-03-02T10:00:40Z",
+            "completed_at": "2026-03-02T10:01:40Z",
+        }))
+        .unwrap();
+        orch.inflight.lock().await.insert(
+            7,
+            footprint_claim(Timeline {
+                job: Some(JobTimes::of(&job)),
+                ..Default::default()
+            }),
+        );
+        orch.stopped_runners
+            .lock()
+            .unwrap()
+            .insert("faber-7-1000".to_string(), now_ms());
+        let window = serde_json::to_string(&orch.limiter.snapshot().classes).unwrap();
+        (orch, tmp, window)
+    }
+
+    /// A refusal at start, as the outcome sees it.
+    fn refused_at_start() -> RunReport {
+        RunReport {
+            cause: Some("refused at job start".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// #103: a runner faber stopped at job start and whose job no read found is
+    /// recorded against the runner, job unknown. The job it was minted for ran
+    /// elsewhere, so none of it is on the line: no label, no executed job, none
+    /// of its times, no verdict fetch. The learner learns nothing.
+    #[tokio::test]
+    async fn a_runner_stopped_at_start_whose_job_is_not_found_is_recorded_as_job_unknown() {
+        let (orch, tmp, window) = stopped_at_start_orch().await;
+        let ran = orch
+            .stopped_run_job("owner/demo", "faber-7-1000", 7, 0)
+            .await;
+        assert_eq!(
+            ran,
+            OutcomeJob {
+                executed: None,
+                label: None,
+                unknown: true,
+            }
+        );
+        orch.record_outcome(
+            Finished {
+                executed_job_id: ran.executed,
+                label: ran.label.as_deref(),
+                job_unknown: ran.unknown,
+                ..footprint_run(7, None)
+            },
+            &refused_at_start(),
+        )
+        .await;
+
+        let rec = &audit_lines(&tmp)[0];
+        assert_eq!(rec["kind"], "outcome");
+        assert_eq!(rec["runner"], "faber-7-1000");
+        assert_eq!(rec["job_unknown"], true);
+        assert_eq!(rec["result"], "failure");
+        for absent in [
+            "executed_job_id",
+            "label",
+            "class",
+            "queued_ms",
+            "job_started_ms",
+        ] {
+            assert!(rec.get(absent).is_none(), "{absent} on {rec}");
+        }
+        {
+            let m = orch.metrics.lock().await;
+            assert!(m.pending_verdicts.is_empty(), "no verdict fetch for job 7");
+            let o = m.recent_outcomes.back().unwrap();
+            assert_eq!(o.job_id, 0, "the feed names no job");
+            assert_eq!(o.runner, "faber-7-1000");
+            assert!(o.label.is_none() && o.job_name.is_none() && o.event.is_none());
+        }
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            window,
+            "the learner learns nothing"
+        );
+    }
+
+    /// #103, the merge condition: a `job_unknown` outcome teaches the class
+    /// learner nothing. The gate refuses a stopped-at-start report, and a
+    /// replay of the log onto a fresh learner leaves every class as it was
+    /// (the line has no `class`, so the replay drops it).
+    #[tokio::test]
+    async fn a_job_unknown_run_teaches_the_learner_nothing() {
+        let (orch, _tmp, _window) = stopped_at_start_orch().await;
+        let heavy = RunReport {
+            job_ok: true,
+            runner_peak_mib: Some(9000),
+            dind_peak_mib: Some(4000),
+            oom_runner: true,
+            ..Default::default()
+        };
+        assert!(learns_from(&heavy, false));
+        assert!(
+            !learns_from(&heavy, true),
+            "stopped at start is never learned"
+        );
+        assert!(!learns_from(
+            &RunReport {
+                timed_out: true,
+                ..Default::default()
+            },
+            false
+        ));
+
+        // One learned run in the log first, so the replay has something to compare.
+        let class = "owner/demo::900::build";
+        orch.record_outcome(
+            finished(5, Some(class)),
+            &RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(512),
+                ..Default::default()
+            },
+        )
+        .await;
+        let figures = |orch: &Orchestrator| {
+            let fresh = Limiter::new(orch.cfg.autolimit.clone(), &HashMap::new());
+            seed_limiter(&fresh, &orch.audit.replay_outcomes());
+            serde_json::to_string(&fresh.snapshot().classes).unwrap()
+        };
+        let live_before = serde_json::to_string(&orch.limiter.snapshot().classes).unwrap();
+        let replay_before = figures(&orch);
+
+        let ran = orch
+            .stopped_run_job("owner/demo", "faber-7-1000", 7, 0)
+            .await;
+        assert!(ran.unknown);
+        orch.record_outcome(
+            Finished {
+                executed_job_id: ran.executed,
+                label: ran.label.as_deref(),
+                job_unknown: ran.unknown,
+                ..footprint_run(7, None)
+            },
+            &heavy,
+        )
+        .await;
+        let lines = audit_lines(&_tmp);
+        let rec = lines.last().unwrap();
+        assert_eq!(rec["job_unknown"], true);
+        assert!(rec.get("class").is_none(), "{rec}");
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            live_before,
+            "the live learner is unchanged"
+        );
+        assert_eq!(figures(&orch), replay_before, "so is a restart's replay");
+    }
+
+    /// #103: the same runner, once a read by `runner_name` has found the job it
+    /// took, is recorded against that job; the learner still learns nothing.
+    #[tokio::test]
+    async fn a_runner_stopped_at_start_whose_job_is_found_is_recorded_against_that_job() {
+        let (orch, tmp, window) = stopped_at_start_orch().await;
+        orch.executed.lock().await.insert(
+            "faber-7-1000".to_string(),
+            ExecutedJob {
+                job_id: 9,
+                workflow_id: 900,
+                workflow_name: Some("ci".to_string()),
+                job_name: "lint".to_string(),
+                seen_ms: now_ms(),
+            },
+        );
+        let ran = orch
+            .stopped_run_job("owner/demo", "faber-7-1000", 7, 0)
+            .await;
+        assert_eq!(
+            ran,
+            OutcomeJob {
+                executed: Some(9),
+                label: Some("owner/demo · ci · lint".to_string()),
+                unknown: false,
+            }
+        );
+        orch.record_outcome(
+            Finished {
+                executed_job_id: ran.executed,
+                label: ran.label.as_deref(),
+                job_unknown: ran.unknown,
+                ..footprint_run(7, None)
+            },
+            &refused_at_start(),
+        )
+        .await;
+
+        let rec = &audit_lines(&tmp)[0];
+        assert_eq!(rec["executed_job_id"], 9);
+        assert_eq!(rec["label"], "owner/demo · ci · lint");
+        assert!(rec.get("job_unknown").is_none(), "{rec}");
+        assert!(rec.get("class").is_none(), "{rec}");
+        {
+            let m = orch.metrics.lock().await;
+            assert_eq!(m.recent_outcomes.back().unwrap().job_id, 9);
+            assert_eq!(m.pending_verdicts.back().map(|p| p.job_id), Some(9));
+        }
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            window,
+            "the learner learns nothing"
+        );
+    }
+
+    /// #103, the adoption outcome: an adopted runner faber stopped at job start
+    /// is named the same way as one this process started, by the job it took or
+    /// as job unknown, and any other adopted runner keeps its claim's label.
+    #[tokio::test]
+    async fn an_adopted_runner_stopped_at_start_is_named_like_one_this_process_started() {
+        let (orch, _tmp, _window) = stopped_at_start_orch().await;
+        let a = adopted("/faber-runner-7-1000", "owner/demo");
+        assert_eq!(a.registration(), "faber-7-1000");
+        assert_eq!(
+            orch.adopted_run_job(&a, "owner/demo · ci · build").await,
+            OutcomeJob {
+                executed: None,
+                label: None,
+                unknown: true,
+            }
+        );
+        orch.executed.lock().await.insert(
+            "faber-7-1000".to_string(),
+            ExecutedJob {
+                job_id: 9,
+                workflow_id: 900,
+                workflow_name: Some("ci".to_string()),
+                job_name: "lint".to_string(),
+                seen_ms: now_ms(),
+            },
+        );
+        assert_eq!(
+            orch.adopted_run_job(&a, "owner/demo · ci · build").await,
+            OutcomeJob {
+                executed: Some(9),
+                label: Some("owner/demo · ci · lint".to_string()),
+                unknown: false,
+            }
+        );
+        // Not stopped: the claim's label, as before.
+        let other = adopted("/faber-runner-8-2000", "owner/demo");
+        assert_eq!(
+            orch.adopted_run_job(&other, "owner/demo · ci · build")
+                .await,
+            OutcomeJob {
+                executed: None,
+                label: Some("owner/demo · ci · build".to_string()),
+                unknown: false,
+            }
+        );
     }
 
     /// A local stand-in for GitHub that answers any `actions/jobs/{id}` with a
@@ -15845,7 +16450,7 @@ pub(crate) mod tests {
         *claim.runner_name.lock().unwrap() = Some("faber-7-1000".to_string());
         let footprint = claim.footprint.clone();
         orch.inflight.lock().await.insert(7, claim);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let stored = footprint.lock().unwrap().job.clone().expect("stored");
         assert_eq!(stored.job_id, 7);
         assert!(stored.is_complete());
@@ -15933,6 +16538,8 @@ pub(crate) mod tests {
                     by_gate: [("image".to_string(), 500), ("memory".to_string(), 3_500)].into(),
                 },
                 duration_ms: 31_000,
+                own: None,
+                job_unknown: false,
             },
             &report,
         )
@@ -15991,6 +16598,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 90_000,
+                own: None,
+                job_unknown: false,
             },
             &RunReport {
                 job_ok: true,
@@ -16081,6 +16690,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 40_000,
+                own: None,
+                job_unknown: false,
             },
             &report,
         )
@@ -16140,6 +16751,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
+                job_unknown: false,
             },
             &RunReport {
                 job_ok: true,
@@ -16180,6 +16793,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
+                job_unknown: false,
             },
             &RunReport {
                 job_ok: true,
@@ -16216,6 +16831,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
+                job_unknown: false,
             },
             // A genuine non-zero exit: the runner ran, the job's step failed.
             &RunReport::default(),
@@ -16293,6 +16910,8 @@ pub(crate) mod tests {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: 1_000,
+                    own: None,
+                    job_unknown: false,
                 },
                 &report,
             )
@@ -16349,6 +16968,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
+                job_unknown: false,
             },
             &RunReport {
                 job_ok: true,
@@ -16373,6 +16994,8 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
+                job_unknown: false,
             },
             &RunReport {
                 job_ok: true,
@@ -16828,6 +17451,8 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
+            job_unknown: false,
         }
     }
 
@@ -16861,6 +17486,81 @@ pub(crate) mod tests {
         );
         let silent = lines[1].as_object().unwrap();
         assert!(silent.keys().all(|k| !k.starts_with("cpu_")), "{silent:?}");
+    }
+
+    #[tokio::test]
+    async fn an_outcome_records_the_memory_limits_it_ran_under() {
+        let (orch, tmp) = test_orch();
+        let with_dind = RunReport {
+            applied_runner_mib: 4096,
+            applied_dind_mib: 2048,
+            ..Default::default()
+        };
+        let without = RunReport {
+            applied_runner_mib: 4096,
+            ..Default::default()
+        };
+        orch.record_outcome(finished(7, None), &with_dind).await;
+        orch.record_outcome(finished(8, None), &without).await;
+        orch.record_outcome(finished(9, None), &RunReport::default())
+            .await;
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_limit_runner_mib"], 4096);
+        assert_eq!(lines[0]["mem_limit_dind_mib"], 2048);
+        assert_eq!(lines[1]["mem_limit_runner_mib"], 4096);
+        assert!(lines[1].get("mem_limit_dind_mib").is_none());
+        let silent = lines[2].as_object().unwrap();
+        assert!(
+            silent.keys().all(|k| !k.starts_with("mem_limit_")
+                && !k.starts_with("mem_reserved")
+                && !k.ends_with("_taken_mib")
+                && !k.ends_with("_taken_mcpu")),
+            "{silent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_with_a_class_records_what_its_class_would_debit() {
+        let (orch, tmp) = test_orch();
+        let own = Some(OwnLaunch {
+            dind: true,
+            services_mib: 512,
+        });
+        let taken_class = "owner/demo::900::e2e";
+        // Minted for another class: the claim's own debit is what it was minted
+        // with, the taken figures are the class that ran.
+        orch.inflight.lock().await.insert(
+            7,
+            footprint_claim(Timeline {
+                reserved_mcpu: Some(1_000),
+                reserved_mib: Some(1_111),
+                ..Default::default()
+            }),
+        );
+        let run = Finished {
+            own,
+            ..finished(7, Some(taken_class))
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // No class: neither taken figure.
+        let run = Finished {
+            own,
+            ..finished(8, None)
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // A class but nothing known of the launch (an adoption): omitted too.
+        orch.record_outcome(finished(9, Some(taken_class)), &RunReport::default())
+            .await;
+
+        let want = orch.limiter.reservation_for(taken_class, true);
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_reserved_mib"], 1_111);
+        assert_eq!(lines[0]["mem_taken_mib"], want.mib + 512);
+        assert_eq!(lines[0]["cpu_taken_mcpu"], want.mcpu);
+        for l in &lines[1..] {
+            assert!(l.get("mem_taken_mib").is_none(), "{l:?}");
+            assert!(l.get("cpu_taken_mcpu").is_none(), "{l:?}");
+        }
     }
 
     #[tokio::test]
@@ -19809,6 +20509,61 @@ pub(crate) mod tests {
         assert_eq!(orch.view().await.hook_faults_7d, 1);
     }
 
+    /// A stretch in which faber could not read a runner's container is said
+    /// once, when it ends, with the runner and how long it lasted, where it
+    /// lasted at least one hook deadline. A shorter one is not said: a
+    /// `docker top` that fails now and then is no news.
+    #[tokio::test]
+    async fn a_container_faber_could_not_read_for_a_hook_deadline_is_a_fault_line() {
+        use crate::job_start::{Act, DeadlineOutcome, Seen, Top, Watch};
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Record));
+        let d = crate::config::JobStartDeadlines {
+            search: Duration::from_secs(60),
+            hook: Duration::from_secs(90),
+        };
+        let runner = "faber-7-1000";
+        let no_worker = Seen::Running(Top {
+            worker: false,
+            hook_waiting: false,
+        });
+        let mut w = Watch::new("owner/demo", runner, 7, 900, 0, DeadlineOutcome::Allow);
+        let mut acts = w.step(0, Seen::Gone, &d, OnBypass::Record);
+        // Unreadable from 0 to 90 s, then for 10 s, then for 95 s.
+        let mut stretch = |acts: &mut Vec<Act>, from: u64, to: u64| {
+            for now in (from + 2_000..to).step_by(2_000) {
+                acts.extend(w.step(now, Seen::Unknown, &d, OnBypass::Record));
+            }
+            acts.extend(w.step(to, no_worker, &d, OnBypass::Record));
+        };
+        stretch(&mut acts, 0, 90_000);
+        stretch(&mut acts, 90_000, 100_000);
+        stretch(&mut acts, 100_000, 195_000);
+        assert_eq!(
+            acts,
+            vec![
+                Act::Unreadable(Duration::from_secs(90)),
+                Act::Unreadable(Duration::from_secs(95)),
+            ]
+        );
+        orch.watch_job_start(w);
+        for act in acts {
+            orch.job_start_act(runner, act).await;
+        }
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (line, secs) in said.iter().zip([90, 95]) {
+            assert_eq!(line["action"], "unreadable");
+            assert_eq!(line["runner"], runner);
+            let cause = line["cause"].as_str().expect("a cause");
+            assert!(
+                cause.contains(runner)
+                    && cause.contains(&format!("could not read its container for {secs} s")),
+                "{cause}"
+            );
+        }
+        assert!(hook_fault_lines(&log).is_empty(), "and no hook fault");
+    }
+
     #[test]
     fn note_bypass_forgets_past_the_window() {
         let mut m = Metrics::default();
@@ -20412,6 +21167,8 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
+            job_unknown: false,
         };
         let broken = RunReport {
             infra_error: true,
@@ -20508,6 +21265,8 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
+            job_unknown: false,
         }
     }
 

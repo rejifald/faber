@@ -71,6 +71,18 @@ pub struct RunLine {
 }
 
 impl RunLine {
+    /// The title for a run no label names: `Job unknown`, or `Job {id}`. `None`
+    /// when the run has a label, which names it itself.
+    fn unlabelled_title(&self) -> Option<String> {
+        if self.label.is_some() || self.class.is_some() {
+            return None;
+        }
+        Some(match self.ran_job() {
+            Some(job) => format!("Job {job}"),
+            None => "Job unknown".to_string(),
+        })
+    }
+
     fn phases(&self) -> [PhaseSpan; 7] {
         self.footprint.marks(self.ts_ms).phases()
     }
@@ -339,7 +351,10 @@ pub fn jobs_view(runs: &[RunLine], days: u64, now_ms: u64) -> JobsView {
                 let label = r.label.as_deref()?;
                 Some(key_of_label.get(label).map_or(label, |k| k).to_string())
             })
-            .unwrap_or_else(|| format!("{} · job {}", r.repo, r.job_id));
+            .unwrap_or_else(|| match r.ran_job() {
+                Some(job) => format!("{} · job {job}", r.repo),
+                None => format!("{} · job unknown", r.repo),
+            });
         groups.entry(key).or_default().push(r);
     }
     let repos = repo_views(runs.iter().filter(|r| r.ts_ms >= from_ms));
@@ -437,7 +452,14 @@ fn class_view(key: String, runs: &[&RunLine]) -> ClassView {
         .and_then(|r| r.label.clone())
         .unwrap_or_else(|| key.clone());
     let repo = latest.map(|r| r.repo.clone()).unwrap_or_default();
-    let (workflow, job) = split_label(&label);
+    // No run in the group names a job: a single sentence-case title, with the
+    // repo left to its own line (no separator between facts).
+    let untitled = latest.and_then(RunLine::unlabelled_title);
+    let label = untitled.clone().unwrap_or(label);
+    let (workflow, job) = match untitled {
+        Some(shown) => (None, shown),
+        None => split_label(&label),
+    };
 
     let spans: Vec<[PhaseSpan; 7]> = runs.iter().map(|r| r.phases()).collect();
     let phases = Phase::ALL
@@ -520,10 +542,19 @@ fn split_label(label: &str) -> (Option<String>, String) {
     }
 }
 
+impl RunLine {
+    /// The job that ran on the line's runner, or `None` when faber never found
+    /// it (#103). Never the minted-for job on that account alone.
+    fn ran_job(&self) -> Option<u64> {
+        (self.job_unknown != Some(true)).then(|| self.executed_job_id.unwrap_or(self.job_id))
+    }
+}
+
 /// One run's own footprint, for Activity's row detail.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunView {
     pub runner: String,
+    /// The job that ran; `0` when faber never found it (#103).
     pub job_id: u64,
     pub label: Option<String>,
     pub result: Option<String>,
@@ -548,7 +579,7 @@ pub fn run_view(runs: &[RunLine], runner: &str) -> Option<RunView> {
         .find(|r| r.runner.as_deref() == Some(runner))?;
     Some(RunView {
         runner: runner.to_string(),
-        job_id: r.executed_job_id.unwrap_or(r.job_id),
+        job_id: r.ran_job().unwrap_or(0),
         label: r.label.clone(),
         result: r.result.clone(),
         finished_ms: r.ts_ms,
@@ -749,6 +780,39 @@ mod tests {
         assert_eq!(view.phases[0].ms, Some(20_000));
         assert_eq!(view.split.unwrap().steps, 50_000);
         assert!(run_view(&runs, "faber-0-0").is_none());
+    }
+
+    /// #103: a line whose job is unknown is never read as its minted-for job,
+    /// neither for the run's detail nor for the class it is grouped under.
+    #[test]
+    fn a_run_whose_job_is_unknown_names_no_job() {
+        let line: RunLine = serde_json::from_value(serde_json::json!({
+            "ts_ms": NOW, "kind": "outcome", "repo": "owner/demo", "job_id": 7,
+            "runner": "faber-7-1000", "result": "failure", "job_unknown": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            run_view(std::slice::from_ref(&line), "faber-7-1000")
+                .unwrap()
+                .job_id,
+            0
+        );
+        let view = jobs_view(&[line], 7, NOW);
+        assert_eq!(view.classes[0].job, "Job unknown");
+        assert_eq!(view.classes[0].label, "Job unknown");
+        assert_eq!(view.classes[0].workflow, None);
+        assert_eq!(view.classes[0].repo, "owner/demo");
+
+        // The id fallback has the same shape: one phrase, no separator.
+        let known: RunLine = serde_json::from_value(serde_json::json!({
+            "ts_ms": NOW, "kind": "outcome", "repo": "owner/demo", "job_id": 7,
+            "runner": "faber-7-1000", "result": "success",
+        }))
+        .unwrap();
+        let view = jobs_view(&[known], 7, NOW);
+        assert_eq!(view.classes[0].job, "Job 7");
+        assert!(!view.classes[0].job.contains('·'));
+        assert_eq!(view.classes[0].label, "Job 7");
     }
 
     #[test]

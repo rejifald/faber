@@ -221,6 +221,9 @@ pub struct Reservation {
     /// Equal to `mib` wherever no p75 figure exists (an adoption, a profiling
     /// class).
     pub shadow_mib: u64,
+    /// The same for ADR-0066's p90 reservation, `min(cap, p90 × 1.1)`: measured,
+    /// never debited, equal to `mib` wherever no p90 figure exists.
+    pub shadow_p90_mib: u64,
 }
 
 /// A memory-only reservation — the shape every admission had before ADR-0019, so
@@ -235,6 +238,7 @@ impl From<u64> for Reservation {
             mcpu: 0,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib: mib,
+            shadow_p90_mib: mib,
         }
     }
 }
@@ -279,6 +283,14 @@ pub struct ClassCap {
     /// Rebuilt by the startup replay, so they need no storage of their own.
     p75_runs: u64,
     p75_trips: u64,
+    /// The would-be p90 reservation of each container (ADR-0066 §1), in MiB:
+    /// `min(cap, p90(window) × 1.1)`, equal to the cap in the same three cases as
+    /// the p75 figure. Measured only.
+    shadow_p90_runner_mib: u64,
+    shadow_p90_dind_mib: u64,
+    /// The p75 pair's twins for the p90 reservation.
+    p90_runs: u64,
+    p90_trips: u64,
     /// ADR-0053: the class was OOM-killed and wants more than the escalation
     /// threshold, so an OOMing container is held there. Set by [`apply_want`].
     oom_held: bool,
@@ -311,6 +323,10 @@ impl ClassCap {
             shadow_dind_mib: defaults.dind_mib,
             p75_runs: 0,
             p75_trips: 0,
+            shadow_p90_runner_mib: defaults.runner_mib,
+            shadow_p90_dind_mib: defaults.dind_mib,
+            p90_runs: 0,
+            p90_trips: 0,
             oom_held: false,
             held_pin: (0, 0),
         }
@@ -326,6 +342,9 @@ struct Shares {
     /// The would-be p75 reservations (ADR-0033), never debited.
     shadow_runner_mib: u64,
     shadow_dind_mib: u64,
+    /// The would-be p90 reservations (ADR-0066), never debited.
+    shadow_p90_runner_mib: u64,
+    shadow_p90_dind_mib: u64,
     runner_mcpu: u64,
     dind_mcpu: u64,
 }
@@ -339,6 +358,8 @@ impl Shares {
             dind_mib: cfg.profiling_cap_mib,
             shadow_runner_mib: cfg.profiling_cap_mib,
             shadow_dind_mib: cfg.profiling_cap_mib,
+            shadow_p90_runner_mib: cfg.profiling_cap_mib,
+            shadow_p90_dind_mib: cfg.profiling_cap_mib,
             runner_mcpu: cpu_ceiling(&cfg.cpu),
             dind_mcpu: PROFILING_DIND_MCPU,
         }
@@ -352,6 +373,8 @@ impl Shares {
                 dind_mib: c.dind_mib,
                 shadow_runner_mib: c.shadow_runner_mib,
                 shadow_dind_mib: c.shadow_dind_mib,
+                shadow_p90_runner_mib: c.shadow_p90_runner_mib,
+                shadow_p90_dind_mib: c.shadow_p90_dind_mib,
                 runner_mcpu: c.runner_mcpu,
                 dind_mcpu: c.dind_mcpu,
             },
@@ -368,6 +391,8 @@ impl Shares {
             mcpu: self.runner_mcpu + if dind { self.dind_mcpu } else { 0 },
             disk_mib: disk_charge_mib(dind),
             shadow_mib: self.shadow_runner_mib + if dind { self.shadow_dind_mib } else { 0 },
+            shadow_p90_mib: self.shadow_p90_runner_mib
+                + if dind { self.shadow_p90_dind_mib } else { 0 },
         }
     }
 }
@@ -446,6 +471,8 @@ struct Inner {
     /// What the same jobs would hold under ADR-0033's p75 reservation. Measured
     /// beside the ledger, read by nothing that admits.
     shadow_reserved_mib: u64,
+    /// The same for ADR-0066's p90 reservation.
+    shadow_reserved_p90_mib: u64,
     /// The CPU half of the same sum, in millicores. Tracked in every CPU mode.
     reserved_mcpu: u64,
     /// Count of admitted-and-running Docker jobs (for the hard ceiling + readout).
@@ -1039,6 +1066,9 @@ impl Drop for AdmissionGuard {
             inner.shadow_reserved_mib = inner
                 .shadow_reserved_mib
                 .saturating_sub(self.reservation.shadow_mib);
+            inner.shadow_reserved_p90_mib = inner
+                .shadow_reserved_p90_mib
+                .saturating_sub(self.reservation.shadow_p90_mib);
             inner.reserved_mcpu = inner.reserved_mcpu.saturating_sub(self.reservation.mcpu);
             inner.docker_inflight = inner.docker_inflight.saturating_sub(1);
             if self.extra {
@@ -1591,6 +1621,7 @@ impl Limiter {
             let mut inner = self.inner.lock().unwrap();
             inner.reserved_mib += reservation.mib;
             inner.shadow_reserved_mib += reservation.shadow_mib;
+            inner.shadow_reserved_p90_mib += reservation.shadow_p90_mib;
             inner.reserved_mcpu += reservation.mcpu;
             inner.docker_inflight += 1;
         }
@@ -2949,6 +2980,7 @@ impl Limiter {
         }
         inner.reserved_mib += need;
         inner.shadow_reserved_mib += res.shadow_mib;
+        inner.shadow_reserved_p90_mib += res.shadow_p90_mib;
         inner.reserved_mcpu += res.mcpu;
         inner.docker_inflight += 1;
         if extra {
@@ -3092,6 +3124,11 @@ impl Limiter {
         // ADR-0033 rollout step 1: judge the run against the p75 reservation the
         // class held *before* it, then fold it in. Measurement only.
         judge_p75(
+            entry,
+            (report.runner_peak_mib, report.oom_runner),
+            (report.dind_peak_mib, report.oom_dind),
+        );
+        judge_p90(
             entry,
             (report.runner_peak_mib, report.oom_runner),
             (report.dind_peak_mib, report.oom_dind),
@@ -3297,6 +3334,7 @@ impl Limiter {
             return;
         }
         judge_p75(entry, (runner_peak, runner_oom), (dind_peak, dind_oom));
+        judge_p90(entry, (runner_peak, runner_oom), (dind_peak, dind_oom));
         if let Some(r) = runner_peak {
             push_sample(
                 &mut entry.peaks_runner,
@@ -3797,6 +3835,7 @@ impl Limiter {
             docker_reachable,
             reserved_mib: inner.reserved_mib,
             reserved_p75_mib: inner.shadow_reserved_mib,
+            reserved_p90_mib: inner.shadow_reserved_p90_mib,
             reserve,
             docker_inflight: inner.docker_inflight,
             frozen: inner.frozen,
@@ -4021,6 +4060,11 @@ fn class_view(key: &str, c: &ClassCap) -> ClassCapView {
         reserve_p75_mib: c.shadow_runner_mib + c.shadow_dind_mib,
         p75_runs: c.p75_runs,
         p75_trips: c.p75_trips,
+        reserve_p90_runner_mib: c.shadow_p90_runner_mib,
+        reserve_p90_dind_mib: c.shadow_p90_dind_mib,
+        reserve_p90_mib: c.shadow_p90_runner_mib + c.shadow_p90_dind_mib,
+        p90_runs: c.p90_runs,
+        p90_trips: c.p90_trips,
         peaks_runner_mib: c.peaks_runner.iter().copied().collect(),
         peaks_dind_mib: c.peaks_dind.iter().copied().collect(),
         censored_runner: c.censored_runner.iter().copied().collect(),
@@ -4276,13 +4320,43 @@ fn push_sample(
 /// The 75th percentile of a window, by nearest rank: the smallest sample with at
 /// least 75% of the window at or below it. `0` for an empty window.
 fn p75(window: &VecDeque<u64>) -> u64 {
+    nearest_rank(window, 3, 4)
+}
+
+/// The 90th percentile of a window, by nearest rank: the smallest sample with at
+/// least 90% of the window at or below it. `0` for an empty window.
+fn p90(window: &VecDeque<u64>) -> u64 {
+    nearest_rank(window, 9, 10)
+}
+
+fn nearest_rank(window: &VecDeque<u64>, num: usize, den: usize) -> u64 {
     if window.is_empty() {
         return 0;
     }
     let mut sorted: Vec<u64> = window.iter().copied().collect();
     sorted.sort_unstable();
-    let rank = (sorted.len() * 3).div_ceil(4);
+    let rank = (sorted.len() * num).div_ceil(den);
     sorted[rank.max(1) - 1]
+}
+
+/// ADR-0066 §1's fixed multiplier on the p90. A constant of its own: it does not
+/// follow `margin`.
+const P90_MARGIN: f64 = 1.1;
+
+/// The reservation ADR-0066 §1 would debit for one container:
+/// `min(cap, p90(window) × 1.1)`, equal to the cap in the same three cases as
+/// [`p75_reservation`]. Measured only.
+fn p90_reservation(
+    window: &VecDeque<u64>,
+    censored: &VecDeque<bool>,
+    cap: u64,
+    full: usize,
+    pinned: bool,
+) -> u64 {
+    if pinned || window.len() < full.max(1) || censored.iter().any(|c| *c) {
+        return cap;
+    }
+    cap.min((p90(window) as f64 * P90_MARGIN).ceil() as u64)
 }
 
 /// The reservation ADR-0033 §1 would debit for one container:
@@ -4323,6 +4397,20 @@ fn refresh_shadow(entry: &mut ClassCap, margin: f64, full: usize) {
         full,
         entry.pinned,
     );
+    entry.shadow_p90_runner_mib = p90_reservation(
+        &entry.peaks_runner,
+        &entry.censored_runner,
+        entry.runner_mib,
+        full,
+        entry.pinned,
+    );
+    entry.shadow_p90_dind_mib = p90_reservation(
+        &entry.peaks_dind,
+        &entry.censored_dind,
+        entry.dind_mib,
+        full,
+        entry.pinned,
+    );
 }
 
 /// Judge a finished run against the p75 reservation its class held before it
@@ -4342,6 +4430,24 @@ fn judge_p75(entry: &mut ClassCap, runner: (Option<u64>, bool), dind: (Option<u6
         entry.p75_runs += 1;
         if verdicts.contains(&Some(true)) {
             entry.p75_trips += 1;
+        }
+    }
+}
+
+/// [`judge_p75`] for the p90 reservation (ADR-0066): the same rule, its own
+/// counters.
+fn judge_p90(entry: &mut ClassCap, runner: (Option<u64>, bool), dind: (Option<u64>, bool)) {
+    let exceeds = |(peak, oom): (Option<u64>, bool), reserved: u64, cap: u64| {
+        (reserved < cap).then(|| oom || peak.is_some_and(|p| p > reserved))
+    };
+    let verdicts = [
+        exceeds(runner, entry.shadow_p90_runner_mib, entry.runner_mib),
+        exceeds(dind, entry.shadow_p90_dind_mib, entry.dind_mib),
+    ];
+    if verdicts.iter().any(Option::is_some) {
+        entry.p90_runs += 1;
+        if verdicts.contains(&Some(true)) {
+            entry.p90_trips += 1;
         }
     }
 }
@@ -4379,6 +4485,14 @@ pub struct ClassCapView {
     /// often `"p75"` would have tripped.
     pub p75_runs: u64,
     pub p75_trips: u64,
+    /// What ADR-0066's p90 reservation would debit for this class: `min(cap,
+    /// p90 × 1.1)`, equal to the cap in the cases the p75 figure is. Measured only.
+    pub reserve_p90_runner_mib: u64,
+    pub reserve_p90_dind_mib: u64,
+    pub reserve_p90_mib: u64,
+    /// The p75 counters' twins, judged against the p90 reservation.
+    pub p90_runs: u64,
+    pub p90_trips: u64,
     /// The windows of measured peaks the caps are learned from, oldest first
     /// (MiB), bounded by the learner's `window`; empty until the class has
     /// samples. The two are separate windows, not one per run: a run that left
@@ -4403,6 +4517,7 @@ impl ClassCapView {
             &Reservation {
                 mib: self.reservation(),
                 shadow_mib: self.reserve_p75_mib,
+                shadow_p90_mib: self.reserve_p90_mib,
                 ..Default::default()
             },
             p75,
@@ -4633,6 +4748,9 @@ pub struct LimiterView {
     /// What the running jobs would hold under ADR-0033's p75 reservation (MiB),
     /// summed as `reserved_mib` is. Measured only; no gate reads it.
     pub reserved_p75_mib: u64,
+    /// What the running jobs would hold under ADR-0066's p90 reservation (MiB).
+    /// Measured only; no gate reads it.
+    pub reserved_p90_mib: u64,
     /// ADR-0033 §2, §4: the configured reserve mode, the one in force, and the
     /// fallback's trips and next re-arm. Additive.
     pub reserve: ReserveView,
@@ -5195,6 +5313,11 @@ mod tests {
             reserve_p75_mib: 2048,
             p75_runs: 0,
             p75_trips: 0,
+            reserve_p90_runner_mib: 1536,
+            reserve_p90_dind_mib: 512,
+            reserve_p90_mib: 2048,
+            p90_runs: 0,
+            p90_trips: 0,
             peaks_runner_mib: vec![],
             peaks_dind_mib: vec![],
             censored_runner: vec![],
@@ -6446,6 +6569,7 @@ mod tests {
             mcpu,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib: mib,
+            shadow_p90_mib: mib,
         }
     }
 
@@ -7699,6 +7823,7 @@ mod tests {
             mcpu: 0,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib,
+            shadow_p90_mib: shadow_mib,
         };
         // Its p75 figure is under 1 GiB, but its container may take 2 GiB.
         assert!(machine_parked(lim.try_admit(NO_TICKET, capped(2048, 512))));
@@ -8779,6 +8904,132 @@ mod tests {
     }
 
     #[test]
+    fn p90_is_the_nearest_rank_of_the_window() {
+        assert_eq!(p90(&VecDeque::new()), 0);
+        assert_eq!(p90(&window_of(&[7])), 7);
+        // 10 samples: rank ceil(0.9 × 10) = 9.
+        let ten: Vec<u64> = (1..=10).collect();
+        assert_eq!(p90(&window_of(&ten)), 9);
+        // 20 samples: rank 18, whatever the order.
+        let mut w: Vec<u64> = (1..=20).collect();
+        assert_eq!(p90(&window_of(&w)), 18);
+        w.reverse();
+        assert_eq!(p90(&window_of(&w)), 18);
+    }
+
+    #[test]
+    fn the_p90_reservation_is_the_cap_until_full_or_with_an_oom_or_pinned() {
+        let w = window_of(&[1000; 19]);
+        assert_eq!(p90_reservation(&w, &clean(19), 5000, 20, false), 5000);
+        let w = window_of(&[1000; 20]);
+        let mut censored = clean(20);
+        assert_eq!(p90_reservation(&w, &censored, 5000, 20, false), 1100);
+        censored[3] = true;
+        assert_eq!(p90_reservation(&w, &censored, 5000, 20, false), 5000);
+        assert_eq!(p90_reservation(&w, &clean(20), 5000, 20, true), 5000);
+    }
+
+    #[test]
+    fn a_full_window_reserves_min_of_cap_and_p90_times_one_point_one() {
+        let w = window_of(&[1000; 20]);
+        assert_eq!(p90_reservation(&w, &clean(20), 5000, 20, false), 1100);
+        assert_eq!(p90_reservation(&w, &clean(20), 1050, 20, false), 1050);
+        // `margin` moves the p75 figure and not this one.
+        for margin in [1.2, 1.4, 2.0] {
+            let mut c = cfg();
+            c.window = 4;
+            c.margin = margin;
+            c.profiling_cap_mib = 16 * 1024;
+            let lim = Limiter::new(c, &HashMap::new());
+            let k = "owner/demo::1::visual";
+            for peak in [1000, 1000, 1000, 1000] {
+                lim.record_run(k, "visual", &report(peak, 0));
+            }
+            let v = class_view(&lim, k);
+            assert_eq!(v.reserve_p90_runner_mib, 1100, "margin {margin}");
+        }
+    }
+
+    #[test]
+    fn the_view_counts_how_often_p90_would_have_tripped() {
+        let mut c = cfg();
+        c.window = 10;
+        c.margin = 1.0;
+        c.profiling_cap_mib = 16 * 1024;
+        let lim = Limiter::new(c, &HashMap::new());
+        let k = "owner/demo::1::visual";
+        // p90 of nine 1000s and one 9000 is 1000 (rank 9); reserve 1100, cap 9000.
+        for peak in [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 9000] {
+            lim.record_run(k, "visual", &report(peak, 100));
+        }
+        let v = class_view(&lim, k);
+        assert_eq!((v.runner_mib, v.reserve_p90_runner_mib), (9000, 1100));
+        assert_eq!(
+            v.reserve_p90_mib,
+            v.reserve_p90_runner_mib + v.reserve_p90_dind_mib
+        );
+        let before = (v.p90_runs, v.p90_trips);
+        lim.record_run(k, "visual", &report(900, 100));
+        let v = class_view(&lim, k);
+        assert_eq!((v.p90_runs, v.p90_trips), (before.0 + 1, before.1));
+        lim.record_run(k, "visual", &report(3000, 100));
+        let v = class_view(&lim, k);
+        assert_eq!((v.p90_runs, v.p90_trips), (before.0 + 2, before.1 + 1));
+        let json = serde_json::to_value(lim.snapshot()).unwrap();
+        let class = &json["classes"][0];
+        for key in [
+            "reserve_p90_mib",
+            "reserve_p90_runner_mib",
+            "reserve_p90_dind_mib",
+            "p90_runs",
+            "p90_trips",
+        ] {
+            assert!(class.get(key).is_some(), "{key}");
+        }
+        assert!(json.get("reserved_p90_mib").is_some());
+    }
+
+    #[test]
+    fn a_restart_rebuilds_the_p90_figures_and_counters_from_seeded_runs() {
+        let mut c = cfg();
+        c.window = 3;
+        let lim = Limiter::new(c, &HashMap::new());
+        let k = "owner/demo::1::build";
+        lim.seed_censored(k, "build", (Some(1000), false), (Some(1000), false));
+        lim.seed_censored(k, "build", (Some(1000), false), (Some(1000), false));
+        lim.seed_censored(k, "build", (Some(1000), false), (Some(1000), false));
+        let v = class_view(&lim, k);
+        assert_eq!(
+            (v.reserve_p90_runner_mib, v.reserve_p90_dind_mib),
+            (1100, 1100)
+        );
+        lim.seed_censored(k, "build", (Some(900), false), (Some(1000), false));
+        lim.seed_censored(k, "build", (Some(2000), false), (Some(1000), false));
+        let v = class_view(&lim, k);
+        assert_eq!((v.p90_runs, v.p90_trips), (2, 1));
+        // An OOM sample in the window sends the figure back to the cap.
+        lim.seed_censored(k, "build", (Some(1000), true), (Some(1000), false));
+        let v = class_view(&lim, k);
+        assert_eq!(v.reserve_p90_runner_mib, v.runner_mib);
+    }
+
+    #[test]
+    fn the_p90_shadow_total_leaves_with_its_job() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(64 * 1024);
+        let guard = lim.adopt(Reservation {
+            mib: 3000,
+            shadow_mib: 1200,
+            shadow_p90_mib: 1300,
+            ..Default::default()
+        });
+        assert_eq!(lim.snapshot().reserved_p90_mib, 1300);
+        assert_eq!(lim.snapshot().reserved_mib, 3000);
+        drop(guard);
+        assert_eq!(lim.snapshot().reserved_p90_mib, 0);
+    }
+
+    #[test]
     fn the_reservation_is_the_cap_until_the_window_is_full() {
         let w = window_of(&[1000; 19]);
         assert_eq!(p75_reservation(&w, &clean(19), 5000, 1.4, 20, false), 5000);
@@ -9051,6 +9302,7 @@ mod tests {
         let guard = lim.adopt(Reservation {
             mib: 3000,
             shadow_mib: 1200,
+            shadow_p90_mib: 1300,
             ..Default::default()
         });
         assert_eq!(lim.snapshot().reserved_p75_mib, 1200);
@@ -9187,6 +9439,7 @@ mod tests {
         let other = Reservation {
             mib: 12_000,
             shadow_mib: 12_000,
+            shadow_p90_mib: 12_000,
             ..Default::default()
         };
         // 12000 + the head's 1000 fits; under max the head would hold 9000.

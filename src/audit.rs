@@ -322,6 +322,12 @@ pub struct Record {
     /// only; ADR-0046 §9). Absent when it had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// `true` on the `outcome` of a runner faber stopped at job start without
+    /// ever finding which job GitHub had handed it (#103). `job_id` is then only
+    /// the job it was minted for, which ran on another runner: the line names
+    /// the runner, and no job ran on it that faber knows of. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_unknown: Option<bool>,
     /// Where the run's time and resources went (`outcome` records only;
     /// ADR-0056). Flattened, so each of its fields is a field of the line.
     #[serde(flatten)]
@@ -400,6 +406,7 @@ impl Record {
             to: None,
             port: None,
             services: None,
+            job_unknown: None,
             footprint: Default::default(),
         }
     }
@@ -890,6 +897,9 @@ pub struct Entry {
     pub armed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// See [`Record::job_unknown`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_unknown: Option<bool>,
 }
 
 /// A tolerant view of any audit line, for replay filtering.

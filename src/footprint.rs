@@ -167,6 +167,8 @@ pub struct Timeline {
     pub admitted_ms: Option<u64>,
     /// The CPU share the ledger debited for the run, in millicores.
     pub reserved_mcpu: Option<u64>,
+    /// The memory the ledger debited for the run, services included, in MiB.
+    pub reserved_mib: Option<u64>,
     /// The last read of the claim's own job, kept once GitHub reports it
     /// completed.
     pub job: Option<JobTimes>,
@@ -311,6 +313,23 @@ pub struct Footprint {
     /// The CPU share the ledger debited for the run, in millicores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_reserved_mcpu: Option<u64>,
+    /// The memory the ledger debited for the claim, services included, in MiB
+    /// (ADR-0066 §1). Under `reserve = "p75"` that is the smaller figure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_reserved_mib: Option<u64>,
+    /// The memory limit each container was launched under, in MiB. The dind one
+    /// is absent for a run without a daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_limit_runner_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_limit_dind_mib: Option<u64>,
+    /// What admission would debit for the line's `class`, as the line is written:
+    /// the runner's own dind grant and services, the run's own sample learned.
+    /// Present only when the line has a `class`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_taken_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_taken_mcpu: Option<u64>,
     /// CPU time each container lost to its own quota (`cpu.stat`
     /// `throttled_usec`), as of the last sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +341,14 @@ pub struct Footprint {
     pub io_runner: Option<IoBytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_dind: Option<IoBytes>,
+}
+
+impl Timeline {
+    /// Note what admission debited for the claim: its CPU share and its memory.
+    pub fn note_reservation(&mut self, reservation: &crate::limiter::Reservation) {
+        self.reserved_mcpu = Some(reservation.mcpu);
+        self.reserved_mib = Some(reservation.mib);
+    }
 }
 
 impl Footprint {
@@ -404,6 +431,38 @@ fn parse_io_bytes(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_memory_fields_are_omitted_when_empty_and_read_back_when_present() {
+        let none = serde_json::to_value(Footprint::default()).unwrap();
+        assert!(none.as_object().unwrap().is_empty(), "{none}");
+        // A line from before the fields still parses.
+        let old: Footprint = serde_json::from_str(r#"{"cpu_reserved_mcpu":2000}"#).unwrap();
+        assert_eq!(old.mem_reserved_mib, None);
+        let f = Footprint {
+            mem_reserved_mib: Some(3_000),
+            mem_limit_runner_mib: Some(4_096),
+            mem_taken_mib: Some(2_000),
+            cpu_taken_mcpu: Some(1_500),
+            ..Default::default()
+        };
+        let back: Footprint = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
+        assert_eq!(back, f);
+    }
+
+    #[test]
+    fn noting_a_reservation_records_its_memory_beside_its_cpu() {
+        let mut t = Timeline::default();
+        t.note_reservation(&crate::limiter::Reservation {
+            mib: 3_000,
+            mcpu: 2_000,
+            ..Default::default()
+        });
+        assert_eq!(
+            (t.reserved_mib, t.reserved_mcpu),
+            (Some(3_000), Some(2_000))
+        );
+    }
+
     use super::*;
 
     fn step(name: &str) -> Bucket {

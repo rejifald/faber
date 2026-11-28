@@ -29,6 +29,11 @@ const classes: ClassCap[] = [
     reserve_p75_mib: 1536,
     p75_runs: 20,
     p75_trips: 1,
+    reserve_p90_runner_mib: 1792,
+    reserve_p90_dind_mib: 0,
+    reserve_p90_mib: 1792,
+    p90_runs: 20,
+    p90_trips: 0,
   },
   {
     key: 'acme/api|CI|e2e',
@@ -47,6 +52,11 @@ const classes: ClassCap[] = [
     reserve_p75_mib: 5120,
     p75_runs: 0,
     p75_trips: 0,
+    reserve_p90_runner_mib: 3072,
+    reserve_p90_dind_mib: 2048,
+    reserve_p90_mib: 5120,
+    p90_runs: 0,
+    p90_trips: 0,
   },
 ];
 
@@ -56,6 +66,7 @@ const healthyBudget: Budget = {
   docker_reachable: true,
   reserved_mib: 3584,
   reserved_p75_mib: 3072,
+  reserved_p90_mib: 3584,
   docker_inflight: 1,
   frozen: false,
   reserve_mib: 3072,
