@@ -805,6 +805,18 @@ const HOST_FIELDS: &[FieldSpec] = &[
 
 const LINUX_VM_FIELDS: &[FieldSpec] = &[
     FieldSpec {
+        // Blank writes nothing back: absent already means on, so there is no
+        // tightening to state (AGENTS.md), and `unstated_saves` stays unset.
+        optional: true,
+        options: &["not stated — on", "on", "off"],
+        hint: Some(
+            "Whether faber runs the Linux VM that serves its Docker. Off keeps it stopped, \
+             docker profiles get no runner, and jobs already running finish. Its disk stays. \
+             Blank = on.",
+        ),
+        ..f("linux_vm.enabled", "Linux VM", "bool")
+    },
+    FieldSpec {
         min: Some(1.0),
         optional: true,
         hint: Some("vCPUs for the Linux VM that runs Docker. Blank = 6."),
@@ -831,6 +843,29 @@ const LINUX_VM_FIELDS: &[FieldSpec] = &[
              until the VM is rebuilt. 64 turns growth off. Blank = 128.",
         ),
         ..f("linux_vm.disk_max_gib", "Linux VM disk ceiling", "int")
+    },
+];
+
+const MACOS_VM_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        min: Some(0.0),
+        optional: true,
+        hint: Some(
+            "How many macOS VMs may run at once, 0 to 2, Apple's limit. 0 turns them off: \
+             macos-vm profiles get no runner, and jobs already running finish. More than 0 \
+             needs the session account that sudo faber setup creates. Blank = 2.",
+        ),
+        ..f("macos_vm.count", "macOS VM count", "int")
+    },
+    FieldSpec {
+        unit: Some("MiB"),
+        min: Some(1024.0),
+        optional: true,
+        hint: Some(
+            "What each macOS VM is charged against the machine share, at least. Once set, no \
+             macos-vm profile may give its VM more. Blank = 8192.",
+        ),
+        ..f("macos_vm.memory_mib", "macOS VM memory", "int")
     },
 ];
 
@@ -1102,6 +1137,11 @@ const SECTIONS: &[SectionSpec] = &[
         title: "Linux VM",
         hint: Some("ADR-0026. On a set-up macOS host faber's Docker runs in a Linux VM of its own, not in Docker Desktop. Applies on restart."),
         fields: LINUX_VM_FIELDS,
+    },
+    SectionSpec {
+        title: "macOS VMs",
+        hint: Some("ADR-0051. The VMs that macos-vm profiles run in. Applies on restart."),
+        fields: MACOS_VM_FIELDS,
     },
     SectionSpec {
         title: "Updates",
@@ -1399,9 +1439,12 @@ mod tests {
         c.host.pull_unqualified_images = Some(false);
         c.host.dind_requires_label = Some(true);
         c.host.prevent_sleep = Some(crate::config::SleepPolicy::Always);
+        c.linux_vm.enabled = Some(false);
         c.linux_vm.cpus = Some(6);
         c.linux_vm.memory_mib = Some(16384);
         c.linux_vm.disk_max_gib = Some(128);
+        c.macos_vm.count = Some(1);
+        c.macos_vm.memory_mib = Some(12288);
         c
     }
 
@@ -2169,6 +2212,58 @@ mod tests {
         saved.host.pull_unqualified_images = Some(true);
         assert!(saved.validate().is_empty(), "{:?}", saved.validate());
         assert_eq!(pending_restart(&baseline, &saved), vec!["host"]);
+    }
+
+    #[test]
+    fn the_vm_layout_keys_wait_for_a_restart_and_state_nothing_when_blank() {
+        // Issue #47: `macos_vm.count 0` is the one-line way to stop macOS jobs,
+        // read at boot only, so a save reports it as pending (ADR-0051).
+        let fields: Vec<&FieldSpec> = FORM_SCHEMA
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .filter(|f| f.key.starts_with("macos_vm.") || f.key == "linux_vm.enabled")
+            .collect();
+        let keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        assert_eq!(
+            keys,
+            ["linux_vm.enabled", "macos_vm.count", "macos_vm.memory_mib"]
+        );
+        assert!(fields.iter().all(|f| !f.live && f.optional), "{keys:?}");
+        assert!(
+            SECTIONS.iter().any(|s| s.title == "macOS VMs"),
+            "the macOS VMs section"
+        );
+        // The count hint names Apple's cap, so a change to it shows up here.
+        let count = fields.iter().find(|f| f.key == "macos_vm.count").unwrap();
+        assert!(count
+            .hint
+            .unwrap()
+            .contains(&format!("0 to {}", crate::vm::admit::MACOS_VM_CAP)));
+
+        // A tri-state: unset, true, false, and a blank writes nothing back.
+        let enabled = fields.iter().find(|f| f.key == "linux_vm.enabled").unwrap();
+        assert_eq!(
+            (enabled.kind, enabled.unstated_saves, enabled.options.len()),
+            ("bool", None, 3)
+        );
+
+        let baseline = cfg();
+        let mut off = baseline.clone();
+        off.macos_vm.count = Some(0);
+        assert_eq!(
+            off.validate(),
+            baseline.validate(),
+            "count = 0 adds no error"
+        );
+        assert_eq!(pending_restart(&baseline, &off), vec!["macos_vm"]);
+        let mut linux = baseline.clone();
+        linux.linux_vm.enabled = Some(false);
+        assert_eq!(pending_restart(&baseline, &linux), vec!["linux_vm"]);
+        // Blank is absent, and absent serializes to nothing.
+        let text = baseline.to_toml().unwrap();
+        assert!(!text.contains("macos_vm"), "{text}");
+        assert_eq!(baseline.linux_vm.enabled, None);
     }
 
     #[test]

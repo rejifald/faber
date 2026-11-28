@@ -177,17 +177,30 @@ Between Activity and Memory in the sidebar. Data: `GET /api/jobs?days=N` (7, 30 
 the audit log's `outcome` lines, not from `/api/state`. Not drawn on a canvas: its reference is
 the build, captured from its stories and frozen with no canvas round (owner, 2026-10-30):
 `./reference/B-Jobs.png`, `./reference/B-Jobs-dark.png` and Activity's
-`./reference/B-Activity-run-phases.png`.
+`./reference/B-Activity-run-phases.png`. B-Jobs.png and B-Jobs-dark.png predate the Repositories
+table and are stale: they show the classes table alone. The `Busy` and `FlaggedRepository` stories
+are the current build.
 
 | Element | Component | Verdict | Fidelity |
 |---|---|---|---|
 | Title, live dot, "N classes, M ranked in the last 7 days" | `PageHeader` | reuse | not drawn |
 | Window (7, 30, 90 days) | `SegmentedControl` | reuse | not drawn |
-| Lead line: ranked by total wall time; throttled time and bytes are lower bounds | text | — | not drawn |
+| Repositories table above the classes: repository (mono; Profiling badge under 20 runs), runs, admission wait (the `parked` phase, median and p90), run time (the `job` phase), jobs per run (median, from the outcome lines' run ids), binding gate and its share of the repo's wait. One row per repo with a run in the window; none, no section. A figure shows how many runs measured it when not all did, and "not measured" when none did | `DataTable` + `StatusBadge` | reuse | not drawn |
+| "Classes" heading and lead line: ranked by total wall time; throttled time and bytes are lower bounds | text | — | not drawn |
 | Classes table: class (the job name in the UI face, its repo and workflow muted in mono under it, owner 2026-10-30; Profiling badge under 20 runs), runs, wall time, where the time went, parked share and gate, CPU used / reserved, throttled, bytes | `DataTable` + `StatusBadge` | reuse | not drawn |
 | Where the time went, in a cell | `PhaseBar` `compact` (kit chart, visx) | **new** | not drawn |
 | Row detail: the phase bar with each median and p90, then wall, parked share, CPU, throttling, bytes, macOS runs without resources, skewed clocks | `PhaseBar` + `KeyValueList` `layout="grid"` | reuse | not drawn |
-| "Reading this table" | `Panel` with text | reuse | not drawn |
+| "Reading the classes table" | `Panel` with text | reuse | not drawn |
+
+A repository is flagged when its median admission wait is more than its median run time and it has
+at least 20 runs (`PROFILING_RUNS`): the row takes the amber wash and says "Its jobs wait longer
+than they run. Folding them into fewer jobs is the lever." Equal medians are not flagged, and a
+repo under 20 runs shows its numbers, badged, unflagged. Amber is the flag only; an unflagged repo
+carries no word. A run that never parked is a zero wait; a run with no `job` mark is left out of
+the run time and counted. Jobs per run groups outcome lines by workflow run id; a line whose run
+cannot be named (an older line with no matching `decision`, or a runner whose job was never found)
+is left out and counted ("N of M runs name no workflow run"). A repo whose lines name no gate reads "no wait"
+in the gate cell only when it did not wait (p90 of zero), and "not measured" when it waited.
 
 The parked share turns amber at 25% (`PARKED_ATTENTION_SHARE`), a starting value to revisit once
 real distributions show (owner, 2026-10-30). Anything not measured reads "not measured", never zero; throttled time and bytes are prefixed

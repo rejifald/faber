@@ -5,7 +5,7 @@
 import type { Budget, ClassCap, DaemonState, Inflight, Outcome, SpeedHint } from '../popover/types';
 import { rowIdent } from '../popover/attention';
 import { dashboardAlarms } from './alarms';
-import type { JobClass, JobsView, PhaseId, PhaseSpread, RunFootprint, Spread } from './jobs';
+import type { JobClass, JobsRepo, JobsView, PhaseId, PhaseSpread, RunFootprint, Spread } from './jobs';
 
 /** The moment every fixture is read at. */
 export const NOW = Date.UTC(2026, 9, 28, 12, 0, 0);
@@ -526,6 +526,58 @@ const profilingClass: JobClass = {
   io_bytes: spread(80_000_000, 120_000_000, 4),
 };
 
+/** A repo whose jobs wait longer than they run: the flagged row. */
+const flaggedRepo: JobsRepo = {
+  repo: 'acme/api',
+  runs: 138,
+  profiling: false,
+  wait: spread(412_000, 1_680_000, 138),
+  run_time: spread(96_000, 240_000, 131),
+  jobs_per_run: spread(4, 7, 36),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'memory', ms: 41_000_000, share: 0.72 },
+  flagged: true,
+};
+
+/** A repo that runs longer than it waits: no flag, no word. */
+const calmRepo: JobsRepo = {
+  repo: 'acme/web',
+  runs: 212,
+  profiling: false,
+  wait: spread(8_000, 31_000, 212),
+  run_time: spread(280_000, 410_000, 212),
+  jobs_per_run: spread(2, 3, 104),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'cpu', ms: 2_300_000, share: 0.54 },
+  flagged: false,
+};
+
+/** A macOS repo whose older runs name no workflow run: those are counted, and its jobs per run is left out. */
+const unnamedRunsRepo: JobsRepo = {
+  repo: 'acme/mobile',
+  runs: 31,
+  profiling: false,
+  wait: spread(60_000, 420_000, 31),
+  run_time: spread(1_340_000, 1_620_000, 29),
+  jobs_per_run: spread(null, null, 0),
+  unnamed_runs: 31,
+  binding_gate: null,
+  flagged: false,
+};
+
+/** Too few runs to flag: its numbers show, though it waits longer than it runs. */
+const profilingRepo: JobsRepo = {
+  repo: 'owner/demo',
+  runs: 4,
+  profiling: true,
+  wait: spread(190_000, 240_000, 4),
+  run_time: spread(31_000, 44_000, 4),
+  jobs_per_run: spread(1, 1, 4),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'memory', ms: 760_000, share: 1 },
+  flagged: false,
+};
+
 /** A week of four classes: one parked, one throttled, a macOS one and one still profiling. */
 export const jobsWeek: JobsView = {
   window_days: 7,
@@ -533,10 +585,11 @@ export const jobsWeek: JobsView = {
   to_ms: NOW,
   profiling_runs: 20,
   classes: [parkedClass, throttledClass, macosClass, profilingClass],
+  repos: [flaggedRepo, calmRepo, unnamedRunsRepo, profilingRepo],
 };
 
 /** A host with no recorded run in the window. */
-export const jobsEmpty: JobsView = { ...jobsWeek, classes: [] };
+export const jobsEmpty: JobsView = { ...jobsWeek, classes: [], repos: [] };
 
 /** One Docker run, every phase measured, with its steps. */
 export const runFootprint: RunFootprint = {
