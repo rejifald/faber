@@ -2165,6 +2165,19 @@ const REJECTED_RETRY_MS: u64 = 10 * 60 * 1000;
 /// the hourly probe into a burst.
 const PROBE_REPOS: usize = 50;
 
+/// Write the limiter's queued `machine` events (a pressure change, a swap hold
+/// starting or ending) to the audit log, once per machine tick.
+async fn machine_audit_loop(limiter: Arc<crate::limiter::Limiter>, audit: Audit) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        for event in limiter.take_machine_events() {
+            if let Err(e) = audit.append(&Record::machine(&event)).await {
+                warn!("audit append failed: {e}");
+            }
+        }
+    }
+}
+
 impl Orchestrator {
     /// Build the orchestrator for the account `owner` and open the audit log.
     ///
@@ -2259,6 +2272,7 @@ impl Orchestrator {
             warn!("{msg}");
         }
         tokio::spawn(limiter.clone().machine_loop());
+        tokio::spawn(machine_audit_loop(limiter.clone(), audit.clone()));
 
         // ADR-0035: the git mirrors, when a docker profile asks for them. The
         // refresh runs on the first such profile's runner image, which has git
