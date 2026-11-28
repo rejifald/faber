@@ -2414,7 +2414,11 @@ impl Limiter {
         };
         self.reserve_logged.store(reserve, Ordering::SeqCst);
         if reserve > floor {
-            warn!("autolimiter: {}", reserve_line(reserve, floor));
+            if reserve_is_worth_a_warning(reserve, floor) {
+                warn!("autolimiter: {}", reserve_line(reserve, floor));
+            } else {
+                info!("autolimiter: {}", reserve_line(reserve, floor));
+            }
         }
         self.recompute_budget();
     }
@@ -3730,14 +3734,20 @@ impl Limiter {
     }
 }
 
+/// Whether a restored co-tenant peak above `reserve_mib` is a warning at boot:
+/// only when it is [`RESERVE_LOG_STEP_MIB`] or more over, the step the running
+/// loop already treats as worth a line. A smaller excess is information.
+fn reserve_is_worth_a_warning(reserve: u64, floor: u64) -> bool {
+    reserve.saturating_sub(floor) >= RESERVE_LOG_STEP_MIB
+}
+
 /// The co-tenant reserve in force, as the log says it (ADR-0021 §3).
 fn reserve_line(reserve: u64, floor: u64) -> String {
     if reserve > floor {
+        let (reserve, floor) = host::fmt_gib_pair(reserve, floor);
         format!(
-            "Gate 1 holds back {} GiB, the peak the Docker VM's other tenants used in the \
-             last 24 h, rather than reserve_mib's {} GiB (ADR-0021 §3)",
-            host::fmt_gib(reserve),
-            host::fmt_gib(floor)
+            "Gate 1 holds back {reserve}, the peak the Docker VM's other tenants used in the \
+             last 24 h, rather than reserve_mib's {floor} (ADR-0021 §3)"
         )
     } else {
         format!(
@@ -4796,17 +4806,15 @@ impl Wait {
                 level,
                 vm_mib,
                 left_mib,
-            } => (
-                "machine-pressure",
+            } => ("machine-pressure", {
+                let (vm, left) = crate::host::fmt_gib_pair(*vm_mib, *left_mib);
                 format!(
-                    "macOS memory pressure is {} and the Docker VM ({} GiB) is larger than the \
-                     machine share leaves for CI ({} GiB): resize the VM — running one job at a \
-                     time",
-                    level.as_str(),
-                    crate::host::fmt_gib(*vm_mib),
-                    crate::host::fmt_gib(*left_mib)
-                ),
-            ),
+                    "macOS memory pressure is {} and the Docker VM ({vm}) is larger than the \
+                         machine share leaves for CI ({left}): resize the VM — running one job at \
+                         a time",
+                    level.as_str()
+                )
+            }),
             Wait::DockerUnreachable => ("docker", "Docker is not answering".to_string()),
             Wait::Disk {
                 free_mib,
@@ -4955,6 +4963,31 @@ impl WaitView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reserve_line_never_shows_one_figure_on_both_sides() {
+        let line = super::reserve_line(4128, 4096);
+        assert!(
+            line.contains("4128 MiB") && line.contains("4096 MiB"),
+            "{line}"
+        );
+        let line = super::reserve_line(5 * 1024, 4 * 1024);
+        assert!(line.contains("5 GiB") && line.contains("4 GiB"), "{line}");
+    }
+
+    #[test]
+    fn the_boot_reserve_is_a_warning_only_from_one_log_step_over() {
+        let floor = 4096;
+        assert!(!super::reserve_is_worth_a_warning(floor + 32, floor));
+        assert!(!super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB - 1,
+            floor
+        ));
+        assert!(super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB,
+            floor
+        ));
+    }
+
     use super::*;
     use crate::machine::PressureLevel;
 

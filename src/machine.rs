@@ -43,7 +43,7 @@ use std::collections::VecDeque;
 use serde::Serialize;
 
 use crate::cotenant::{self, CoTenantPeak, CoTenantView};
-use crate::host::fmt_gib;
+use crate::host::{fmt_gib, fmt_gib_pair};
 
 /// The share of the machine's physical memory that swap must grow by, net,
 /// inside [`SWAP_GROWTH_WINDOW_MS`] to pause admission (ADR-0021, amendment of
@@ -302,12 +302,13 @@ pub fn encroachment(
     if let (Some(left), Some(keep)) = (share.memory_left_mib(machine), share.keep_memory_gib) {
         let held = vm_mib.saturating_add(macos_mib);
         if vm_mib > 0 && held > left {
+            let (held_text, left_text) =
+                fmt_gib_pair(if macos_mib == 0 { vm_mib } else { held }, left);
             let what = if macos_mib == 0 {
-                format!("the Docker VM holds {} GiB", fmt_gib(vm_mib))
+                format!("the Docker VM holds {held_text}")
             } else {
                 format!(
-                    "faber's VMs hold {} GiB (the Linux VM's {} and up to {} for macOS VMs)",
-                    fmt_gib(held),
+                    "faber's VMs hold {held_text} (the Linux VM's {} and up to {} for macOS VMs)",
                     fmt_gib(vm_mib),
                     fmt_gib(macos_mib)
                 )
@@ -320,13 +321,12 @@ pub fn encroachment(
                 ),
             };
             out.push(format!(
-                "{what} of this machine's {} GiB, more than the {} GiB that \
+                "{what} of this machine's {} GiB, more than the {left_text} that \
                  host.keep_memory_gib = {keep} leaves CI: {fix}. The Linux VM never gives \
                  memory back to the machine, so its size is the machine's only memory \
                  reservation, and macOS memory pressure will not clear while it is larger: \
                  faber runs one Docker job at a time meanwhile (ADR-0021, ADR-0026)",
                 fmt_gib(machine.mem_mib),
-                fmt_gib(left),
             ));
         }
     }
@@ -805,6 +805,18 @@ mod tests {
         assert!(share(Some(16), Some(2)).errors(mac()).is_empty());
         assert!(share(Some(0), Some(0)).errors(mac()).is_empty());
         assert!(share(None, None).errors(mac()).is_empty());
+    }
+
+    #[test]
+    fn an_encroaching_vm_is_not_said_to_exceed_a_share_it_prints_alike() {
+        let warnings = encroachment(16 * GIB + 40, 2, 0, mac(), share(Some(16), Some(2)));
+        assert!(
+            warnings[0].starts_with(
+                "the Docker VM holds 16424 MiB of this machine's 32 GiB, more than the 16384 MiB"
+            ),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[test]
