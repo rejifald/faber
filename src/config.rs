@@ -213,6 +213,9 @@
 //!                                     # account `sudo faber setup` creates
 //! memory_mib = 8192                   # what each takes of the share; no
 //!                                     # profile's VM may be larger
+//! tools_disk_idle_ttl_hours = 168     # evict a tools disk (~200 MiB, one per
+//!                                     # runner version and agent build) no job
+//!                                     # has used for this long; 0 = never
 //!
 //! # The trust boundary this host enforces (issue #42). Every key here NARROWS:
 //! # there is nothing in this section that lets faber run something it would
@@ -1152,9 +1155,30 @@ pub struct MacosVmFile {
     /// profile may give its VM more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
+    /// Hours a tools disk may sit unused before the janitor evicts it (it is
+    /// rebuilt on the next job that needs it). Absent =
+    /// [`DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS`]; `0` = never evict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_disk_idle_ttl_hours: Option<u64>,
 }
 
+/// The tools-disk idle window when `[macos_vm] tools_disk_idle_ttl_hours` is absent.
+pub const DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 168;
+
+/// The most `tools_disk_idle_ttl_hours` may be: ten years, well inside a `Duration`.
+const MAX_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 24 * 365 * 10;
+
 impl MacosVmFile {
+    /// How long a tools disk may sit unused before eviction: `None` when
+    /// eviction is off (`0`).
+    pub fn tools_disk_idle(&self) -> Option<std::time::Duration> {
+        let hours = self
+            .tools_disk_idle_ttl_hours
+            .unwrap_or(DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS)
+            .min(MAX_TOOLS_DISK_IDLE_TTL_HOURS);
+        (hours > 0).then(|| std::time::Duration::from_secs(hours * 3600))
+    }
+
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -1175,6 +1199,15 @@ impl MacosVmFile {
             .is_some_and(|m| MemoryMib::try_from(m).is_err())
         {
             errs.push("macos_vm.memory_mib must be 1024 to 262144".to_string());
+        }
+        if self
+            .tools_disk_idle_ttl_hours
+            .is_some_and(|h| h > MAX_TOOLS_DISK_IDLE_TTL_HOURS)
+        {
+            errs.push(format!(
+                "macos_vm.tools_disk_idle_ttl_hours must be 0 (never evict) to \
+                 {MAX_TOOLS_DISK_IDLE_TTL_HOURS}"
+            ));
         }
         errs
     }
@@ -7384,6 +7417,7 @@ image = "ghcr.io/owner/my-runner:latest"
         let bad = MacosVmFile {
             count: Some(3),
             memory_mib: Some(512),
+            ..Default::default()
         };
         assert_eq!(
             bad.errors(),
@@ -7915,6 +7949,31 @@ allowed_events = ["pull_request_target"]"#,
         assert_eq!(cfg.runner_image.idle_ttl_hours, 168);
         assert_eq!(cfg.runner_image.build_timeout_secs, 1200);
         assert!(cfg.runner_image.dockerfile.is_none());
+    }
+
+    #[test]
+    fn tools_disk_idle_ttl_defaults_on_and_zero_turns_it_off() {
+        let h = |t: &str| {
+            FileConfig::load_from_str(t, "test")
+                .unwrap()
+                .macos_vm
+                .tools_disk_idle()
+        };
+        let hours = |n: u64| Some(std::time::Duration::from_secs(n * 3600));
+        assert_eq!(h(""), hours(168), "absent = 168 h");
+        assert_eq!(h("[macos_vm]\ncount = 1"), hours(168));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 24"), hours(24));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 0"), None);
+        let bad =
+            FileConfig::load_from_str("[macos_vm]\ntools_disk_idle_ttl_hours = 999999999", "test")
+                .unwrap();
+        assert!(
+            bad.macos_vm
+                .errors()
+                .iter()
+                .any(|e| e.contains("tools_disk_idle_ttl_hours")),
+            "check-config refuses an absurd window"
+        );
     }
 
     #[test]

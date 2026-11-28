@@ -65,7 +65,11 @@ use crate::untrusted;
 
 /// Sweep once immediately, then every `interval`, forever. Spawned by the
 /// daemon alongside the reconcile loop when a Docker profile is configured.
-pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
+pub async fn run_loop(
+    orch: Arc<Orchestrator>,
+    interval: Duration,
+    tools_disk_idle: Option<Duration>,
+) {
     let tick = janitor_tick(interval);
     info!(
         "janitor: checking disk every {tick:?}, sweeping leaked docker resources \
@@ -124,6 +128,9 @@ pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
             sweep_cache_volumes(&orch).await;
             tend_git_mirrors(&orch).await;
             evict_cold_variants(&orch).await;
+            if let Some(idle) = tools_disk_idle {
+                evict_idle_tools_disks(idle).await;
+            }
             since_sweep = Duration::ZERO;
         }
         tokio::time::sleep(tick).await;
@@ -729,6 +736,43 @@ async fn evict_cold_variants(orch: &Arc<Orchestrator>) {
             "janitor: evicted cold runner-image variants — {}",
             gone.join(", ")
         );
+    }
+}
+
+/// Evict the macOS VM tools disks no job has used for `idle` and none boots
+/// with. A disk is built from the runner release and the installed agent, so
+/// the next job that wants it rebuilds it; nothing here is irreplaceable. One
+/// info line, only when something went.
+async fn evict_idle_tools_disks(idle: Duration) {
+    let Some(cache) = crate::vm::tools_disk::process_cache() else {
+        return;
+    };
+    let gone = crate::vm::tools_disk::evict_idle(
+        cache,
+        crate::vm::job::global(),
+        std::time::SystemTime::now(),
+        idle,
+    )
+    .await;
+    if !gone.is_empty() {
+        let names: Vec<&str> = gone.iter().map(|n| n.as_str()).collect();
+        info!(
+            "janitor: evicted idle macOS VM tools disks — {}",
+            names.join(", ")
+        );
+    }
+}
+
+/// The tools-disk eviction on its own loop: once at start, then every
+/// [`janitor_tick`] of `interval`. It exists because [`run_loop`], which
+/// evicts them otherwise, is spawned only where a Docker profile exists, so a
+/// host that runs macOS VM jobs and nothing else would never evict. The daemon
+/// spawns exactly one of the two.
+pub async fn tools_disk_loop(interval: Duration, idle: Duration) {
+    let tick = janitor_tick(interval);
+    loop {
+        evict_idle_tools_disks(idle).await;
+        tokio::time::sleep(tick).await;
     }
 }
 

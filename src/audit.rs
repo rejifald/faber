@@ -31,7 +31,8 @@ pub fn now_ms() -> u64 {
 /// (a job got past its job-started hook — see [`Record::job_start`]), `"control"`
 /// (a trust-widening settings change through the control API, allowed or refused —
 /// see [`Record::control`]), `"grant"` (a change to the VM wall's grants, made
-/// as root — see [`Record::grant`]), or `"waste"` (a claim found likely wasted —
+/// as root — see [`Record::grant`]), `"machine"` (the machine's pressure level
+/// changing, or a swap hold starting or ending — see [`Record::machine`]), or `"waste"` (a claim found likely wasted —
 /// see [`Record::waste`]). Fields not relevant to a kind are omitted.
 ///
 /// Every field is optional but `ts_ms` / `kind` / `repo` / `job_id`, so build one
@@ -271,6 +272,17 @@ pub struct Record {
     /// checkpoint how much has accrued since).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub armed_ms: Option<u64>,
+    /// The machine's memory demand in MiB (`machine` lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demand_mib: Option<u64>,
+    /// The swap-out rate now, MiB per minute over the last minute (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_rate_mib_per_min: Option<u64>,
+    /// The highest swap-out rate since the previous `machine` line (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_peak_mib_per_min: Option<u64>,
     /// How the caller reached the control API: `socket` or `session` (`control`
     /// lines only; ADR-0028).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,6 +378,9 @@ impl Record {
             cooloff_ms: None,
             until_ms: None,
             armed_ms: None,
+            demand_mib: None,
+            swapout_rate_mib_per_min: None,
+            swapout_peak_mib_per_min: None,
             caller: None,
             caller_class: None,
             uid: None,
@@ -509,6 +524,23 @@ impl Record {
             armed_ms,
             cause: Some(cause),
             ..Self::new(crate::reserve::AUDIT_KIND, "", 0)
+        }
+    }
+
+    /// Build a `machine` record (ADR-0021, observe phase): the pressure level
+    /// changed (`action` is `pressure`, `reason` the level entered), or a swap hold
+    /// started or ended (`action` is `swap`, `reason` `started` or `ended`). It
+    /// carries the machine's demand and the swap-out rate now and at its highest
+    /// since the previous `machine` line, so a host's own log can choose
+    /// thresholds. Written only on a change, never every tick.
+    pub fn machine(event: &crate::machine::MachineEvent) -> Self {
+        Self {
+            action: Some(event.action.to_string()),
+            reason: Some(event.reason.to_string()),
+            demand_mib: event.demand_mib,
+            swapout_rate_mib_per_min: event.swapout_rate_mib_per_min,
+            swapout_peak_mib_per_min: event.swapout_peak_mib_per_min,
+            ..Self::new("machine", "", 0)
         }
     }
 
