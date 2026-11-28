@@ -4702,15 +4702,30 @@ pub(crate) mod tests {
             .count();
         assert_eq!(moves, 1);
 
-        // On Linux, the XDG directories.
-        let lin = legacy_dirs(&legacy(&Env::with_home("/home/owner")));
-        #[cfg(target_os = "linux")]
+        // The XDG directories, written out by the fixture: checked on every host.
+        let lin = legacy_dirs(&legacy_paths(Os::Linux, home));
         assert_eq!(
             lin,
-            [".config/faber", ".local/state/faber", ".cache/faber"]
-                .map(|d| Path::new("/home/owner").join(d))
+            [".config/faber", ".local/state/faber", ".cache/faber"].map(|d| home.join(d))
         );
-        assert!(!lin.is_empty());
+    }
+
+    /// The fixture `legacy_paths` writes out for the host's own OS agrees with
+    /// `platform::legacy`, which is host-dispatched. Without this, the fixture
+    /// assertions above would only test the fixture against itself.
+    #[test]
+    fn legacy_paths_match_platform_legacy_on_this_host() {
+        let home = Path::new("/home/owner");
+        let real = legacy(&Env::with_home(home));
+        let fixture = legacy_paths(Os::HOST, home);
+        assert_eq!(
+            real.config_path.as_deref().and_then(Path::parent),
+            fixture.config_path.as_deref().and_then(Path::parent),
+            "config_path's parent"
+        );
+        assert_eq!(real.state_dir, fixture.state_dir, "state_dir");
+        assert_eq!(real.log_dir, fixture.log_dir, "log_dir");
+        assert_eq!(real.cache_dir, fixture.cache_dir, "cache_dir");
     }
 
     /// Fix for a review finding: the root copy `sudo faber` runs must sit
