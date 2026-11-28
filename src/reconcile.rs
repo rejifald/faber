@@ -2197,6 +2197,16 @@ impl Orchestrator {
                 .iter()
                 .any(|p| matches!(p.backend, Backend::MacosVm(_))),
         );
+        limiter.set_largest_macos_profile_mib(
+            cfg.profiles
+                .iter()
+                .filter_map(|p| match &p.backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    Backend::Docker(_) => None,
+                })
+                .max()
+                .unwrap_or(0),
+        );
         limiter.set_vm_layout(cfg.vm_layout);
         limiter.prime_machine().await;
         // Restored, not placed: `since_ms` is when the operator held admission,
@@ -2593,17 +2603,20 @@ impl Orchestrator {
     /// still parked and published through `waiting`. `None` means the claim was
     /// reclaimed while it waited, and nothing was counted.
     ///
-    /// `image` is the job's golden image, which must be verified (ADR-0049 §7).
+    /// `vm` is the job's profile: its golden image must be verified (ADR-0049 §7),
+    /// and its `memory_mib` sets the VM's charge against the share (#21).
     async fn vm_slot(
         &self,
-        image: Option<&str>,
+        vm: Option<&crate::backend::MacosVmConfig>,
         cancel: &mut watch::Receiver<bool>,
         waiting: &std::sync::Mutex<Parking>,
     ) -> Option<VmRun> {
+        let image = vm.map(|v| v.image.as_str());
+        let profile_mib = vm.map(|v| u64::from(v.memory_mib.get()));
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => None,
-            run = self.limiter.vm_admit(image, |w| publish_wait(waiting, w.view())) => Some(run),
+            run = self.limiter.vm_admit(image, profile_mib, |w| publish_wait(waiting, w.view())) => Some(run),
         }
     }
 
@@ -3008,7 +3021,13 @@ impl Orchestrator {
             .unwrap_or_default();
         // Charged past every gate: the VM holds its memory and a macOS slot
         // whatever the ledger says, so a new VM job's admission waits behind it.
-        let charge = self.limiter.vm_adopt();
+        let charge =
+            self.limiter.vm_adopt_sized(profile_idx.and_then(
+                |i| match &self.cfg.profiles[i].backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    _ => None,
+                },
+            ));
         let started_ms = r.started_unix.saturating_mul(1000);
 
         let rebuilt = match (mint, profile_idx) {
@@ -6929,11 +6948,11 @@ fn spawn_provision(
                 {
                     break None;
                 }
-                let image = match &orch.cfg.profiles[profile_idx].backend {
-                    Backend::MacosVm(vm) => Some(vm.image.as_str()),
+                let vm = match &orch.cfg.profiles[profile_idx].backend {
+                    Backend::MacosVm(vm) => Some(vm),
                     Backend::Docker(_) => None,
                 };
-                let slot = orch.vm_slot(image, &mut cancel, &waiting).await;
+                let slot = orch.vm_slot(vm, &mut cancel, &waiting).await;
                 match slot {
                     Some(p) if orch.repo_block(&repo, &labels).await.is_some() => drop(p),
                     Some(p) if orch.gh.mint_turn(now_ms()).is_err() => drop(p),

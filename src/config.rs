@@ -1148,8 +1148,9 @@ pub struct MacosVmFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u8>,
     /// What each takes of the machine share (ADR-0021), in MiB, 1024 to 262144.
-    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`]. Once set, no `macos-vm`
-    /// profile may give its VM more.
+    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`], and each VM is charged the
+    /// larger of its profile's `memory_mib` and that figure (#21). Once set, no
+    /// `macos-vm` profile may give its VM more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
 }
@@ -1195,7 +1196,9 @@ pub struct VmLayout {
     pub linux_vm: bool,
     /// How many macOS VMs may run at once.
     pub macos_vms: usize,
-    /// What each macOS VM takes of the machine share, MiB.
+    /// What each macOS VM takes of the machine share, MiB, at the least. An
+    /// absent key leaves this at 8 GiB, and each VM is charged the larger of its
+    /// profile's `memory_mib` and this (#21); a written key also caps profiles.
     pub macos_vm_mib: u64,
 }
 
