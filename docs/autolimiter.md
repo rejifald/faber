@@ -206,8 +206,20 @@ kill, an idle reclaim, or an infra failure.
 
 ### Cap update rule — rolling window, raise-fast/lower-slow
 
-Read `memory.peak` (cgroup v2) at teardown of **every** job, not just profiling
-runs. `cap = rolling-max(last ~20 peaks for this class) × margin`.
+Sample each job's memory peak, **every** job, not just profiling runs: the
+largest `docker stats` reading taken each `STATS_POLL` while it ran, which
+excludes inactive page cache. `cap = rolling-max(last ~20 peaks for this class)
+× margin`. The learner reads that sampled peak alone.
+
+`docker stats` shows current usage, so a spike between two polls is missed and
+the sampled peak is a lower bound. The cgroup's own `memory.peak` (cgroup v2)
+has no such gap, but it counts page cache, so an I/O-heavy job sits at its cap
+without any memory pressure. faber therefore reads `memory.peak` from the runner
+and dind cgroups on the same cadence and records the highest value as
+`mem_cgroup_peak_runner_mib` / `mem_cgroup_peak_dind_mib` on the `outcome` line,
+beside the sampled `mem_peak_*_mib`. It is measurement only: nothing learns from
+it until outcome lines show how far the two differ (rejifald/faber#57). The
+runner's cgroup is gone at teardown, so it is read while the job runs.
 
 - **Raise fast:** a bigger peak or an OOM bumps the cap immediately (protect
   first).
@@ -816,8 +828,10 @@ This table is memory-only; CPU's knobs (`cpu_overcommit`, `reserve_cpus`,
 
 ## Verify at implementation (facts, not decisions)
 
-- cgroup v2 `memory.peak` present on the Docker VM kernel (≥ 5.19); else poll
-  `memory.current` / `docker stats`. OOM via `docker inspect .State.OOMKilled`.
+- cgroup v2 `memory.peak` present on the Docker VM kernel (≥ 5.19). It is
+  recorded beside the sampled `docker stats` peak, which stays the learner's
+  input; where the file is absent the recorded value is omitted, never zero.
+  OOM via `docker inspect .State.OOMKilled`.
 - `docker info --format '{{.MemTotal}}'` parses cleanly.
 - Exact stable class-key fields in the GitHub run/job payload (workflow
   name/path + `job.name`).
