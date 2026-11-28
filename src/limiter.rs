@@ -913,6 +913,9 @@ pub struct Limiter {
     /// Fallback trips and re-arms the probe loop saw, waiting for the memory
     /// freeze loop to audit them.
     reserve_events: Mutex<Vec<reserve::Event>>,
+    /// Changes of the machine's pressure level and swap holds, waiting to be
+    /// audited as `machine` lines.
+    machine_events: Mutex<Vec<crate::machine::MachineEvent>>,
     /// Every memory-tick reading, for the memory freeze to decide on (§3).
     readings: watch::Sender<MemReading>,
 }
@@ -1067,6 +1070,7 @@ impl Limiter {
             wake: tokio::sync::Notify::new(),
             fallback: Mutex::new(Fallback::default()),
             reserve_events: Mutex::new(Vec::new()),
+            machine_events: Mutex::new(Vec::new()),
             readings: watch::Sender::new(MemReading::default()),
         })
     }
@@ -1125,6 +1129,12 @@ impl Limiter {
     /// caller to audit.
     pub fn take_reserve_events(&self) -> Vec<reserve::Event> {
         std::mem::take(&mut *self.reserve_events.lock().unwrap())
+    }
+
+    /// The `machine` events the machine loop saw since the last call, for the
+    /// caller to audit.
+    pub fn take_machine_events(&self) -> Vec<crate::machine::MachineEvent> {
+        std::mem::take(&mut *self.machine_events.lock().unwrap())
     }
 
     /// Every memory reading as it is taken, for the memory freeze.
@@ -2266,11 +2276,15 @@ impl Limiter {
     /// change of gate is logged, so a swap figure that moves every tick does not
     /// repeat itself.
     fn observe_machine(&self, reading: Option<MachineReading>, at_ms: u64) {
-        let hold = {
+        let (hold, events) = {
             let mut machine = self.machine.lock().unwrap();
             machine.observe(reading, at_ms);
-            machine.hold(at_ms)
+            let hold = machine.hold(at_ms);
+            (hold, machine.take_events(at_ms, hold))
         };
+        if !events.is_empty() {
+            self.machine_events.lock().unwrap().extend(events);
+        }
         let was = self.current_machine_hold();
         self.machine_hold.send_if_modified(|h| {
             let changed = *h != hold;
@@ -7144,6 +7158,41 @@ mod tests {
             keep_memory_gib: Some(16),
             keep_cpus: Some(2),
         }
+    }
+
+    #[test]
+    fn the_limiter_queues_a_machine_event_per_change_and_none_per_tick() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_machine_share(example_share());
+        let t0 = 1_000_000;
+        let read = |level, swap_mib| MachineReading {
+            swap_used_mib: Some(swap_mib),
+            swapouts_pages: Some(0),
+            anon_pages: Some(1_000),
+            compressed_pages: Some(1_000),
+            page_bytes: Some(4_096),
+            ..machine(Some(level))
+        };
+        let at = |i: u64, level, swap_mib| {
+            lim.set_machine_for_test(Some(read(level, swap_mib)), t0 + i * 60_000);
+            lim.take_machine_events()
+                .into_iter()
+                .map(|e| (e.action, e.reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(0, PressureLevel::Normal, 0), [("pressure", "normal")]);
+        assert!(at(1, PressureLevel::Normal, 0).is_empty());
+        // Swap grows past its threshold: the hold starts.
+        assert_eq!(at(2, PressureLevel::Normal, 2_048), [("swap", "started")]);
+        assert!(at(3, PressureLevel::Normal, 2_048).is_empty());
+        // Pressure is named first, so the swap hold ends as the level moves.
+        assert_eq!(
+            at(4, PressureLevel::Warn, 2_048),
+            [("pressure", "warn"), ("swap", "ended")]
+        );
+        // A failed reading changes nothing.
+        lim.set_machine_for_test(None, t0 + 5 * 60_000);
+        assert!(lim.take_machine_events().is_empty());
     }
 
     #[test]
