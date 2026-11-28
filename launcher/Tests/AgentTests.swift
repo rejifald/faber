@@ -412,6 +412,10 @@ private func testStreamFrameReader(_ t: Harness) {
 
 private let fastDeadlines = AgentDeadlines(ready: 5, reply: 0.5, started: 2, poll: 0.05, lockWait: 0.4)
 
+/// For a case that expects a violation other than `timeout`: the deadlines are far past any
+/// scheduler delay, so only the event under test can end the walk, and it ends on that event.
+private let wideDeadlines = AgentDeadlines(ready: 30, reply: 30, started: 30, poll: 0.05, lockWait: 0.4)
+
 private func socketPair() -> (Int32, Int32)? {
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return nil }
@@ -632,7 +636,7 @@ private func testAgentStatusSilence(_ t: Harness) {
 
 @MainActor
 private func testAgentViolations(_ t: Harness) {
-    func run(_ name: String, want: AgentViolation, deadlines: AgentDeadlines = fastDeadlines, hello: String? = nil,
+    func run(_ name: String, want: AgentViolation, deadlines: AgentDeadlines = wideDeadlines, hello: String? = nil,
              drive: ((AgentChannel) -> Void)? = nil, closeGuest: Bool = false,
              _ script: @escaping @Sendable (Int, AgentRequestFrame) -> [UInt8]?) {
         guard let (host, guest) = socketPair() else {
@@ -651,11 +655,12 @@ private func testAgentViolations(_ t: Harness) {
         channel.start()
         channel.connect(fd: host, owner: nil)
         if closeGuest {
-            usleep(100_000)
+            // Shut the guest only once the fake has answered its first status: an event, not a sleep.
+            t.check("\(name): the channel reached ready before the close", eventually(20) { channel.status.state == .ready })
             shutdown(guest, SHUT_RDWR)
         }
         drive?(channel)
-        let seen = eventually { violation.get != nil }
+        let seen = eventually(20) { violation.get != nil }
         t.check("\(name): \(want.rawValue)", seen && violation.get == want, "\(String(describing: violation.get))")
         usleep(100_000)
         t.check("\(name): reported once, and polling stopped", calls.get == 1 && channel.hasFailed)
@@ -673,10 +678,16 @@ private func testAgentViolations(_ t: Harness) {
         n == 1 ? ready(f.id) : line(#"{"id":\#(f.id),"reply":{"status":{"phase":"waiting_console"}}}"#)
     }
     run("failed", want: .startFailed) { _, f in line(#"{"id":\#(f.id),"reply":{"status":{"phase":"failed"}}}"#) }
-    run("a silent agent", want: .timeout) { _, _ in nil }
+    run("a silent agent", want: .timeout, deadlines: fastDeadlines) { _, _ in nil }
     run("two replies to one request", want: .unasked) { _, f in ready(f.id) + ready(f.id) }
     run("a reply with a trailing byte", want: .unasked) { _, f in ready(f.id) + [0x7B] }
     run("a closed connection", want: .connectionLost, closeGuest: true) { _, f in ready(f.id) }
+    // The old flake, made deterministic: the fake answers its first status 0.8 s late, past the
+    // 0.5 s `reply` the case used to run under, and the close still reads as a lost connection.
+    run("a closed connection after a slow answer", want: .connectionLost, closeGuest: true) { n, f in
+        if n == 1 { usleep(800_000) }
+        return ready(f.id)
+    }
     run("never ready", want: .timeout, deadlines: AgentDeadlines(ready: 0.3, reply: 0.5, started: 2, poll: 0.05, lockWait: 0.4)) { _, f in
         line(#"{"id":\#(f.id),"reply":{"status":{"phase":"waiting_console"}}}"#)
     }
