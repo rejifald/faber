@@ -1258,6 +1258,17 @@ async fn cli() -> anyhow::Result<()> {
                         tools_disk_idle,
                     ));
                 }
+                // The janitor is not spawned without a Docker profile; a host that
+                // runs only macOS VM jobs still ages out its tools disks. Never
+                // both loops: `run_loop` evicts them where it runs.
+                if !sweeps_docker && runs_vms && sweep_secs > 0 {
+                    if let Some(idle) = tools_disk_idle {
+                        tokio::spawn(faber::sweep::tools_disk_loop(
+                            Duration::from_secs(sweep_secs),
+                            idle,
+                        ));
+                    }
+                }
                 // The VM sweep (ADR-0026): stops VMs of this host's own that no job
                 // holds, and frees each slot held for a VM once it is gone. Its own
                 // loop, since the janitor runs only where Docker profiles exist; each

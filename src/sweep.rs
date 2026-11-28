@@ -763,6 +763,19 @@ async fn evict_idle_tools_disks(idle: Duration) {
     }
 }
 
+/// The tools-disk eviction on its own loop: once at start, then every
+/// [`janitor_tick`] of `interval`. It exists because [`run_loop`], which
+/// evicts them otherwise, is spawned only where a Docker profile exists, so a
+/// host that runs macOS VM jobs and nothing else would never evict. The daemon
+/// spawns exactly one of the two.
+pub async fn tools_disk_loop(interval: Duration, idle: Duration) {
+    let tick = janitor_tick(interval);
+    loop {
+        evict_idle_tools_disks(idle).await;
+        tokio::time::sleep(tick).await;
+    }
+}
+
 /// How long to let an in-flight provisioning ramp finish after admission is shut
 /// before deleting anything.
 ///
