@@ -539,11 +539,7 @@ fn render(
             "  {:>10}  {:<11}  {}",
             ago(now, f.ts_ms),
             f.result.as_deref().unwrap_or("?"),
-            field(
-                &f.label
-                    .clone()
-                    .unwrap_or_else(|| format!("{} job {}", f.repo, f.job_id))
-            ),
+            field(&failed_what(f)),
         ));
         out.push(format!("{INDENT}{}", detail(f)));
         if let Some(cause) = &f.cause {
@@ -551,6 +547,23 @@ fn render(
         }
     }
     out.join("\n")
+}
+
+/// What a failed run is listed as: its job's label, or the job by id. A runner
+/// faber stopped at job start without finding its job (#103) is listed as the
+/// runner, job unknown: `job_id` is then the job it was minted for, which ran on
+/// another runner and did not fail here.
+fn failed_what(f: &Entry) -> String {
+    if f.job_unknown == Some(true) {
+        return format!(
+            "{} · runner {} · job unknown",
+            f.repo,
+            f.runner.as_deref().unwrap_or("?")
+        );
+    }
+    f.label
+        .clone()
+        .unwrap_or_else(|| format!("{} job {}", f.repo, f.job_id))
 }
 
 /// The one-line context under a failed run: what faber minted for it, which
@@ -672,6 +685,7 @@ mod tests {
             until_ms: None,
             armed_ms: None,
             services: None,
+            job_unknown: None,
         }
     }
 
@@ -717,6 +731,41 @@ mod tests {
             .map(|f| f.result.clone().unwrap())
             .collect();
         assert_eq!(results, vec!["failure", "infra_error"], "newest first");
+    }
+
+    /// #103: a runner faber stopped at job start without finding its job is
+    /// listed as the runner, job unknown. Its `job_id` is the job it was minted
+    /// for, which ran on another runner, so naming that job would show a job as
+    /// failed that never failed here.
+    #[test]
+    fn a_failure_with_its_job_unknown_is_listed_as_the_runner() {
+        let unknown = Entry {
+            job_id: 7,
+            runner: Some("faber-7-1000".to_string()),
+            job_unknown: Some(true),
+            ..outcome("failure", 20)
+        };
+        let named = Entry {
+            job_id: 8,
+            runner: Some("faber-8-2000".to_string()),
+            label: Some("o/r · ci · build".to_string()),
+            ..outcome("failure", 10)
+        };
+        let s = summarize(vec![named, unknown], None, 0);
+        assert_eq!(s.failures.len(), 2, "still a failure, still counted");
+        let text = render(&s, None, "audit.jsonl", &opts(false), 30);
+        assert!(
+            text.contains("failure      o/r · runner faber-7-1000 · job unknown\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("o/r job 7"),
+            "never as its minted-for job: {text}"
+        );
+        assert!(
+            text.contains("o/r · ci · build"),
+            "a found job keeps its label: {text}"
+        );
     }
 
     #[test]
