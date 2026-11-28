@@ -156,6 +156,12 @@ export interface ClassCap {
   reserve_p75_mib: number;
   p75_runs: number;
   p75_trips: number;
+  /** What a p90 reservation would debit (ADR-0066); equal to the caps until the window is full. */
+  reserve_p90_runner_mib: number;
+  reserve_p90_dind_mib: number;
+  reserve_p90_mib: number;
+  p90_runs: number;
+  p90_trips: number;
   /** The windows of measured peaks the caps are learned from, oldest first (MiB). Separate windows,
    * not one per run: a run that left no dind sample adds to the runner's only. Absent from an older daemon. */
   peaks_runner_mib?: number[];
@@ -222,6 +228,8 @@ export interface Budget {
   docker_reachable?: boolean;
   /** What the reservation would be under p75 (ADR-0033 step 1): measured, not debited. */
   reserved_p75_mib?: number;
+  /** What the reservation would be under p90 (ADR-0066): measured, not debited. */
+  reserved_p90_mib?: number;
   /** The autolimiter knobs the Limits view steps (settings/anatomy.md § 1); an older daemon omits them. */
   reserve_mib?: number;
   headroom_mib?: number;
