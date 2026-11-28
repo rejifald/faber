@@ -296,6 +296,12 @@ test('no row or group text joins facts with a middle dot', () => {
   assert.deepEqual(dotted, []);
 });
 
+test('the machine-hold row says light jobs may join only when the daemon says the key is on', () => {
+  const text = (snap) => attention.daemonRows(snap.state, fx.NOW).find((r) => r.key === 'machine').parts.map((p) => (typeof p === 'string' ? p : p.strong)).join('');
+  assert.match(text(fx.machineHeld), /a job starts only when none is running, until it eases\.$/);
+  assert.match(text(fx.machineHeldLight), /a job starts only when none is running \(light jobs may join it\), until it eases\.$/);
+});
+
 test('an older or partial daemon state draws without throwing', () => {
   const partial = {
     budget: {

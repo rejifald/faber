@@ -207,6 +207,8 @@ export interface MachineView {
   hold?: string | null;
   /** Docker VM larger than the machine's share (ADR-0021 § 2a): each line is the fix, as the daemon words it. */
   encroaches?: string[];
+  /** `[host] machine_hold_light_extras` is on: a hold also admits up to 2 light jobs beside its one. */
+  light_extras?: boolean;
 }
 
 /** One trip of the p75 reserve's fallback (`TripView`, src/reserve.rs). */

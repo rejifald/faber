@@ -332,6 +332,16 @@ export const oomHeld = online({
   }),
 });
 
+/** The machine holds admission under memory pressure: one job at a time. */
+export const machineHeld = online({
+  budget: budget({ machine: { hold: 'machine-pressure', pressure: 'warn', light_extras: false } }),
+});
+
+/** The same hold with `[host] machine_hold_light_extras` on: the row says light jobs may join the one. */
+export const machineHeldLight = online({
+  budget: budget({ machine: { hold: 'machine-pressure', pressure: 'warn', light_extras: true } }),
+});
+
 /** The three action rows: a hold to release, a repo hold to clear, and a staged update. */
 export const attentionActions = online({
   budget: budget({ hold: { reason: 'disk cleanup', since_ms: ago(1800) } }),

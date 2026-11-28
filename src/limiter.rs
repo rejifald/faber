@@ -1758,6 +1758,7 @@ impl Limiter {
     /// Called once at startup, beside [`Self::set_machine_share`].
     pub fn set_light_extras(&self, on: bool) {
         self.light_extras_on.store(on, Ordering::SeqCst);
+        self.machine.lock().unwrap().set_light_extras(on);
         self.wake.notify_waiters();
     }
 
@@ -2334,6 +2335,7 @@ impl Limiter {
                     level,
                     vm_mib,
                     left_mib,
+                    light_extras: self.light_extras_on.load(Ordering::SeqCst),
                 };
             }
         }
@@ -4814,6 +4816,8 @@ pub enum Wait {
         level: PressureLevel,
         vm_mib: u64,
         left_mib: u64,
+        /// `[host] machine_hold_light_extras` is on: light jobs run beside the one.
+        light_extras: bool,
     },
     /// Gate 0: the availability probe has missed enough times in a row that
     /// Docker counts as down.
@@ -4890,12 +4894,17 @@ impl Wait {
                 level,
                 vm_mib,
                 left_mib,
+                light_extras,
             } => ("machine-pressure", {
                 let (vm, left) = crate::host::fmt_gib_pair(*vm_mib, *left_mib);
+                let pace = if *light_extras {
+                    "one job at a time, plus up to 2 light ones"
+                } else {
+                    "one job at a time"
+                };
                 format!(
                     "macOS memory pressure is {} and the Docker VM ({vm}) is larger than the \
-                         machine share leaves for CI ({left}): resize the VM — running one job at \
-                         a time",
+                         machine share leaves for CI ({left}): resize the VM — running {pace}",
                     level.as_str()
                 )
             }),
@@ -7751,6 +7760,15 @@ mod tests {
                  machine share leaves for CI (16 GiB): resize the VM — running one job at a time"
             )
         );
+        // With light extras on, the wording says they may join.
+        lim.set_light_extras(true);
+        assert!(lim
+            .try_admit(NO_TICKET, 2000)
+            .unwrap_err()
+            .view()
+            .detail
+            .ends_with("running one job at a time, plus up to 2 light ones"));
+        lim.set_light_extras(false);
         // A VM that fits the share gets the plain wording.
         lim.set_vm_total_for_test(12 * 1024);
         assert_eq!(

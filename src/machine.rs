@@ -298,6 +298,24 @@ pub fn encroachment(
     machine: MachineSize,
     share: MachineShare,
 ) -> Vec<String> {
+    encroachment_with(vm_mib, vm_ncpu, macos_mib, machine, share, false)
+}
+
+/// [`encroachment`], worded for `[host] machine_hold_light_extras`: with it on, a
+/// hold also admits up to 2 light jobs beside the one, so the text says so.
+pub fn encroachment_with(
+    vm_mib: u64,
+    vm_ncpu: u64,
+    macos_mib: u64,
+    machine: MachineSize,
+    share: MachineShare,
+    light_extras: bool,
+) -> Vec<String> {
+    let one_at_a_time = if light_extras {
+        "one Docker job at a time, plus up to 2 light ones,"
+    } else {
+        "one Docker job at a time"
+    };
     let mut out = Vec::new();
     if let (Some(left), Some(keep)) = (share.memory_left_mib(machine), share.keep_memory_gib) {
         let held = vm_mib.saturating_add(macos_mib);
@@ -325,7 +343,7 @@ pub fn encroachment(
                  host.keep_memory_gib = {keep} leaves CI: {fix}. The Linux VM never gives \
                  memory back to the machine, so its size is the machine's only memory \
                  reservation, and macOS memory pressure will not clear while it is larger: \
-                 faber runs one Docker job at a time meanwhile (ADR-0021, ADR-0026)",
+                 faber runs {one_at_a_time} meanwhile (ADR-0021, ADR-0026)",
                 fmt_gib(machine.mem_mib),
             ));
         }
@@ -508,9 +526,16 @@ pub struct MachineState {
     /// before anyone turns it on.
     cotenant: CoTenantPeak,
     cotenant_latest: Option<(u64, u64)>,
+    /// `[host] machine_hold_light_extras`: a hold admits light extras beside its
+    /// one job. Only the wording and `MachineView::light_extras` read it here.
+    light_extras: bool,
 }
 
 impl MachineState {
+    pub fn set_light_extras(&mut self, on: bool) {
+        self.light_extras = on;
+    }
+
     pub fn set_share(&mut self, share: MachineShare) {
         self.share = share;
     }
@@ -628,7 +653,9 @@ impl MachineState {
     /// See [`encroachment`]. Empty until both the machine and the VM are measured.
     pub fn encroachment(&self, vm_mib: u64, vm_ncpu: u64, macos_mib: u64) -> Vec<String> {
         match self.size() {
-            Some(m) => encroachment(vm_mib, vm_ncpu, macos_mib, m, self.share),
+            Some(m) => {
+                encroachment_with(vm_mib, vm_ncpu, macos_mib, m, self.share, self.light_extras)
+            }
             None => Vec::new(),
         }
     }
@@ -666,6 +693,7 @@ impl MachineState {
             compressor_mib: fresh.and_then(|r| r.compressor_mib),
             hold: self.hold(now_ms).map(|h| h.view().0),
             encroaches: self.encroachment(vm_mib, vm_ncpu, macos_mib),
+            light_extras: self.light_extras,
         }
     }
 }
@@ -708,6 +736,9 @@ pub struct MachineView {
     pub hold: Option<&'static str>,
     /// The VM is larger than the share leaves CI: each warning, worded as its fix.
     pub encroaches: Vec<String>,
+    /// `[host] machine_hold_light_extras` is on: a hold admits up to 2 light jobs
+    /// beside its one, so the "one job at a time" copy says so.
+    pub light_extras: bool,
 }
 
 #[cfg(test)]
@@ -1215,5 +1246,13 @@ mod tests {
         assert_eq!(v["compressor_mib"], 3 * GIB);
         assert_eq!(v["hold"], "machine-pressure");
         assert_eq!(v["encroaches"].as_array().unwrap().len(), 1);
+        assert_eq!(v["light_extras"], false);
+        m.set_light_extras(true);
+        let v = serde_json::to_value(m.view(now, 24 * GIB, 8, 0)).unwrap();
+        assert_eq!(v["light_extras"], true);
+        assert!(v["encroaches"][0]
+            .as_str()
+            .unwrap()
+            .contains("one Docker job at a time, plus up to 2 light ones, meanwhile"));
     }
 }

@@ -91,6 +91,7 @@ const healthyBudget: Budget = {
     compressor_mib: 1024,
     hold: null,
     encroaches: [],
+    light_extras: false,
   },
   cotenant: { mode: 'measured', floor_mib: 3072, latest_mib: 2048, latest_age_s: 10, peak_mib: 3400, history_s: 86400, reserve_mib: 3072, peak_binds: false },
   warnings: [],

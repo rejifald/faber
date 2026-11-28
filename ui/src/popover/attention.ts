@@ -340,13 +340,15 @@ export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
   }
   if (b.machine?.hold) {
     // ADR-0021 § 2c: the machine's own memory, not the VM's. Both holds keep a floor of one job.
+    // `[host] machine_hold_light_extras`: up to 2 light jobs may start beside the running one.
+    const light = b.machine.light_extras ? ' (light jobs may join it)' : '';
     const why = b.machine.hold === 'swap' ? 'swap is growing' : `memory pressure is ${b.machine.pressure || 'high'}`;
     rows.push({
       key: 'machine',
       sev: 'warn',
       icon: 'frozen',
       blocking: true,
-      parts: [{ strong: 'Machine under pressure' }, ` — ${why}; a job starts only when none is running, until it eases.`],
+      parts: [{ strong: 'Machine under pressure' }, ` — ${why}; a job starts only when none is running${light}, until it eases.`],
     });
   }
   if (b.machine?.encroaches?.length) {
