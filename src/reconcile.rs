@@ -2901,6 +2901,7 @@ impl Orchestrator {
                     disk_mib: 0,
                     // No class, so no p75 figure: the shadow total counts it whole.
                     shadow_mib: o.mem_mib,
+                    shadow_p90_mib: o.mem_mib,
                 },
             );
         }
@@ -2923,6 +2924,7 @@ impl Orchestrator {
             // What the label says was debited; no p75 figure for a container
             // adopted across a restart.
             shadow_mib: a.reserved_mib,
+            shadow_p90_mib: a.reserved_mib,
         }
     }
 
@@ -7176,6 +7178,7 @@ fn with_services(mut reservation: Reservation, backend: &Backend) -> Reservation
     let extra = services_of(backend).per_job_mib();
     reservation.mib = reservation.mib.saturating_add(extra);
     reservation.shadow_mib = reservation.shadow_mib.saturating_add(extra);
+    reservation.shadow_p90_mib = reservation.shadow_p90_mib.saturating_add(extra);
     reservation
 }
 
@@ -13947,10 +13950,14 @@ pub(crate) mod tests {
             mcpu: 2000,
             disk_mib: 512,
             shadow_mib: 3000,
+            shadow_p90_mib: 2800,
         };
         let mut d = crate::docker::DockerConfig::new("ghcr.io/owner/my-runner:latest".into());
         let none = with_services(base, &Backend::Docker(d.clone()));
-        assert_eq!((none.mib, none.shadow_mib), (4096, 3000));
+        assert_eq!(
+            (none.mib, none.shadow_mib, none.shadow_p90_mib),
+            (4096, 3000, 2800)
+        );
 
         d.services = plan(&[
             ("postgres", Some("16"), 2048),
@@ -13958,7 +13965,10 @@ pub(crate) mod tests {
             ("mailpit", None, 128),
         ]);
         let r = with_services(base, &Backend::Docker(d));
-        assert_eq!((r.mib, r.shadow_mib), (4096 + 384, 3000 + 384));
+        assert_eq!(
+            (r.mib, r.shadow_mib, r.shadow_p90_mib),
+            (4096 + 384, 3000 + 384, 2800 + 384)
+        );
         assert_eq!((r.mcpu, r.disk_mib), (2000, 512), "memory only");
     }
 
@@ -14519,6 +14529,7 @@ pub(crate) mod tests {
             mcpu: 0,
             disk_mib: 0,
             shadow_mib: orch.limiter.snapshot().budget_mib,
+            shadow_p90_mib: orch.limiter.snapshot().budget_mib,
         });
         orch.inflight.lock().await.insert(
             JOB,

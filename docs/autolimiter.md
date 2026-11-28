@@ -293,6 +293,29 @@ cgroup is gone once the runner exits, so a kill in the last sampling interval
 before exit is not seen, and a runner with no reading at all is never classified
 (it stays a class OOM, as today). dind gets a final read just before teardown.
 
+**The shadow p90 reservation (ADR-0066 §1).** Beside the p75 figure faber works
+out, on every host and in every mode, the reservation `reserve = "p90"` would debit:
+
+```text
+reserve_p90 = min(cap, p90(window) × 1.1)
+```
+
+with `p90` the nearest-rank 90th percentile of the same window: the smallest sample
+with at least 90% of the window at or below it. The 1.1 is a constant of its own;
+it does not follow `margin`. The figure equals the cap in the same three cases as
+the p75 one (window not full, a censored sample in it, a pinned class). It is
+measured only, and rebuilt from the audit log at startup with the caps. Each field
+means what its p75 sibling means:
+
+| Where | Field | Meaning |
+|---|---|---|
+| `budget` | `reserved_p90_mib` | what the running jobs would hold under p90 |
+| `budget.classes[]` | `reserve_p90_runner_mib`, `reserve_p90_dind_mib`, `reserve_p90_mib` | the would-be p90 reservation |
+| `budget.classes[]` | `p90_runs`, `p90_trips` | finished runs judged against a p90 reservation below the cap, and how many peaked above it or were OOM-killed |
+
+A job's per-job services are added to its p90 figure as to its p75 one. Admission
+debits exactly what it did before.
+
 ### `priority_repos` (ADR-0036)
 
 ```toml
