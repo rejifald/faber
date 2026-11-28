@@ -64,7 +64,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -171,38 +171,80 @@ pub enum WallVerdict {
     Unreadable,
 }
 
+/// What one [`WallProof::arm`] armed: the only handle its verdict and its
+/// disarm act on. Two proofs for one claim can overlap (the engine always
+/// proves under one fixed claim), and each must touch only what its own `arm`
+/// kept: never the other's entry, and never the other's baseline.
+///
+/// Not `Clone`: one arm, one token, and [`Disarm`] owns it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct ArmToken {
+    id: u64,
+    claim: ClaimId,
+}
+
+impl ArmToken {
+    /// A token for `claim` that no other arm in this process was handed.
+    pub fn fresh(claim: &ClaimId) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            claim: claim.clone(),
+        }
+    }
+
+    /// What tells this arm apart from every other, for a wall to key on.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The claim the proof is for.
+    pub fn claim(&self) -> &ClaimId {
+        &self.claim
+    }
+}
+
 /// The wall verdict for a VM's probe, read from the root wall daemon.
 pub trait WallProof: Send + Sync {
     /// Called just before `probe` is sent for `claim`: what the verdict is
     /// later judged against. A verdict asked for without it is never `Held`.
-    fn arm(&self, slot: Slot, claim: &ClaimId) -> impl Future<Output = ()> + Send;
-    fn verdict(&self, slot: Slot, claim: &ClaimId) -> impl Future<Output = WallVerdict> + Send;
-    /// The proof for `claim` is over, whatever its answer: drop anything
-    /// [`Self::arm`] kept for it. Called on every exit from a proof, through
-    /// [`Disarm`].
-    fn disarm(&self, _claim: &ClaimId) {}
+    /// The token it hands back is what [`Self::verdict`] and [`Self::disarm`]
+    /// act on, so overlapping proofs for one claim never touch each other's.
+    fn arm(&self, slot: Slot, claim: &ClaimId) -> impl Future<Output = ArmToken> + Send;
+    fn verdict(&self, slot: Slot, token: &ArmToken) -> impl Future<Output = WallVerdict> + Send;
+    /// The proof `token` armed is over, whatever its answer: drop anything
+    /// [`Self::arm`] kept for it, and nothing it kept for another token.
+    /// Called on every exit from a proof, through [`Disarm`].
+    fn disarm(&self, _token: &ArmToken) {}
 }
 
-/// Disarms a claim's proof when dropped, so every way out of it — held,
-/// breached, failed at the deadline, cancelled, or the whole future dropped —
-/// leaves nothing armed behind.
+/// Disarms one proof when dropped, so every way out of it — held, breached,
+/// failed at the deadline, cancelled, or the whole future dropped — leaves
+/// nothing armed behind. It owns the proof's [`ArmToken`], so it disarms
+/// exactly what that arm armed.
 pub struct Disarm<'a, W: WallProof> {
     wall: &'a W,
-    claim: ClaimId,
+    token: ArmToken,
 }
 
 impl<'a, W: WallProof> Disarm<'a, W> {
-    pub fn new(wall: &'a W, claim: &ClaimId) -> Self {
-        Self {
-            wall,
-            claim: claim.clone(),
-        }
+    /// Arms a proof of `slot` for `claim`, guarded from the moment `arm`
+    /// returns. A wall's `arm` keeps nothing until it returns, so a future
+    /// dropped while it waits leaves nothing armed either.
+    pub async fn arm(wall: &'a W, slot: Slot, claim: &ClaimId) -> Self {
+        let token = wall.arm(slot, claim).await;
+        Self { wall, token }
+    }
+
+    /// The proof's token, for [`WallProof::verdict`].
+    pub fn token(&self) -> &ArmToken {
+        &self.token
     }
 }
 
 impl<W: WallProof> Drop for Disarm<'_, W> {
     fn drop(&mut self) {
-        self.wall.disarm(&self.claim);
+        self.wall.disarm(&self.token);
     }
 }
 
@@ -306,8 +348,10 @@ pub struct UnprovenWall;
 
 #[cfg(test)]
 impl WallProof for UnprovenWall {
-    async fn arm(&self, _: Slot, _: &ClaimId) {}
-    async fn verdict(&self, _: Slot, _: &ClaimId) -> WallVerdict {
+    async fn arm(&self, _: Slot, claim: &ClaimId) -> ArmToken {
+        ArmToken::fresh(claim)
+    }
+    async fn verdict(&self, _: Slot, _: &ArmToken) -> WallVerdict {
         WallVerdict::Unreadable
     }
 }
@@ -591,6 +635,10 @@ struct JobsInner {
     leased: u16,
     /// Slots whose VM faber could not confirm gone.
     quarantined: u16,
+    /// The tools disk each entry in `jobs` booted with, by claim. `None` for an
+    /// entry faber did not start (an adopted or held VM): its disk is unknown.
+    /// Removed with the entry, so a disk is "in use" exactly while a job holds it.
+    tools: BTreeMap<String, Option<ImageName>>,
     #[cfg(test)]
     trail: Vec<(String, VmStep)>,
 }
@@ -623,6 +671,12 @@ impl VmJobs {
     /// ([`RESERVED_SLOTS`]) and not in `skip` (bit per slot), recorded against
     /// `claim` in step [`VmStep::Cloning`].
     pub fn lease(&self, claim: &ClaimId, skip: u16) -> Option<Slot> {
+        self.lease_for(claim, skip, None)
+    }
+
+    /// [`Self::lease`], recording the tools disk the job boots with, so the
+    /// janitor never evicts it from under the job ([`Self::tools_in_use`]).
+    pub fn lease_for(&self, claim: &ClaimId, skip: u16, tools: Option<&ImageName>) -> Option<Slot> {
         let mut g = self.inner.lock().unwrap();
         let taken = g.leased | g.quarantined | skip | RESERVED_SLOTS;
         let n = (0..SLOTS).find(|n| taken & (1 << n) == 0)?;
@@ -634,6 +688,7 @@ impl VmJobs {
             step_since_ms: now_ms(),
         };
         g.jobs.insert(claim.as_str().to_string(), view);
+        g.tools.insert(claim.as_str().to_string(), tools.cloned());
         #[cfg(test)]
         g.trail.push((claim.as_str().to_string(), VmStep::Cloning));
         Some(Slot::try_from(n).expect("n < SLOTS"))
@@ -657,6 +712,7 @@ impl VmJobs {
         if let Some(v) = g.jobs.remove(claim.as_str()) {
             g.leased &= !(1 << v.slot);
         }
+        g.tools.remove(claim.as_str());
     }
 
     /// The VM could not be confirmed gone: keep the slot out of circulation and
@@ -762,6 +818,29 @@ impl VmJobs {
             g.quarantined &= !(1 << v.slot);
             g.leased &= !(1 << v.slot);
         }
+        g.tools.remove(claim.as_str());
+    }
+
+    /// The tools disks the live macOS VM jobs boot with (a quarantined VM may
+    /// still be running, so it counts), for the janitor's eviction. `None` when
+    /// the set cannot be named in full: boot adoption has yet to answer, or an
+    /// entry (an adopted or held VM) booted with a disk faber does not know. The
+    /// janitor evicts nothing on `None`.
+    pub fn tools_in_use(&self) -> Option<HashSet<ImageName>> {
+        if self.awaiting_adoption() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        let mut names = HashSet::new();
+        for claim in g.jobs.keys() {
+            match g.tools.get(claim) {
+                Some(Some(name)) => {
+                    names.insert(name.clone());
+                }
+                _ => return None,
+            }
+        }
+        Some(names)
     }
 
     /// Every job's step, ordered by slot, for `/api/state`.
@@ -1122,8 +1201,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         // is disarmed on every way out of this step.
         self.step(VmStep::ProvingWall);
         let env = self.env;
-        let disarm = Disarm::new(&env.wall, &self.claim);
-        self.env.wall.arm(self.slot, &self.claim).await;
+        let proof = Disarm::arm(&env.wall, self.slot, &self.claim).await;
         match self.env.supervisor.probe(&self.claim).await {
             Ok(r) if r.state == VmState::ProbeSent => {}
             Ok(r) => {
@@ -1136,7 +1214,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         }
         let deadline = Instant::now() + self.timeouts.probe;
         loop {
-            match self.env.wall.verdict(self.slot, &self.claim).await {
+            match self.env.wall.verdict(self.slot, proof.token()).await {
                 WallVerdict::Held => break,
                 WallVerdict::Breached => {
                     self.breached = true;
@@ -1159,7 +1237,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                 _ = sleep(left.min(self.timeouts.poll)) => {}
             }
         }
-        drop(disarm);
+        drop(proof);
         Ok(())
     }
 
@@ -1541,7 +1619,7 @@ async fn launch<'a, S: VmSupervisor, W: WallProof, M: JitMint>(
 ) -> anyhow::Result<Run<'a, S, W, M>> {
     let mut skip = 0u16;
     let (slot, request) = loop {
-        let Some(slot) = env.jobs.lease(&claim, skip) else {
+        let Some(slot) = env.jobs.lease_for(&claim, skip, Some(tools)) else {
             bail!("no free VM slot: every slot is held or set aside");
         };
         let request = Start {
@@ -2104,8 +2182,10 @@ mod tests {
 
     struct Wall(WallVerdict);
     impl WallProof for Wall {
-        async fn arm(&self, _: Slot, _: &ClaimId) {}
-        async fn verdict(&self, _: Slot, _: &ClaimId) -> WallVerdict {
+        async fn arm(&self, _: Slot, claim: &ClaimId) -> ArmToken {
+            ArmToken::fresh(claim)
+        }
+        async fn verdict(&self, _: Slot, _: &ArmToken) -> WallVerdict {
             self.0
         }
     }

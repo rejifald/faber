@@ -65,7 +65,11 @@ use crate::untrusted;
 
 /// Sweep once immediately, then every `interval`, forever. Spawned by the
 /// daemon alongside the reconcile loop when a Docker profile is configured.
-pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
+pub async fn run_loop(
+    orch: Arc<Orchestrator>,
+    interval: Duration,
+    tools_disk_idle: Option<Duration>,
+) {
     let tick = janitor_tick(interval);
     info!(
         "janitor: checking disk every {tick:?}, sweeping leaked docker resources \
@@ -91,12 +95,10 @@ pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
              (ADR-0055)"
         );
     }
-    if !cache::operator_set(cache_age, policy.cache_max_gib) {
-        info!(
-            "janitor: no cache limit set — cache entries are freed, least recently used \
-             first, only when the disk falls below its floor (ADR-0055)"
-        );
-    }
+    info!(
+        "janitor: {}",
+        cache::pressure_boot_line(cache_age, policy.cache_max_gib)
+    );
     // Start with a full interval of credit so the first pass sweeps immediately:
     // a previous process — or a Docker restart — may have leaked, and reclaiming
     // that is exactly what a startup sweep is for.
@@ -124,6 +126,9 @@ pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
             sweep_cache_volumes(&orch).await;
             tend_git_mirrors(&orch).await;
             evict_cold_variants(&orch).await;
+            if let Some(idle) = tools_disk_idle {
+                evict_idle_tools_disks(idle).await;
+            }
             since_sweep = Duration::ZERO;
         }
         tokio::time::sleep(tick).await;
@@ -604,11 +609,14 @@ fn cache_needed_mib(floor_gib: u64, free_mib: Option<u64>) -> u64 {
 /// pressure.
 ///
 /// A size-driven delete picks entries by recency alone, so it runs with admission
-/// paused and after the settle wait, as the pressure pass does: no job can mount
-/// the volume between the mount check and the delete. The scans and age-only
-/// deletes take no pause. This is the only entry point that pauses; the pressure pass
-/// already holds the pause and calls [`trim_cache_volumes`] directly, so the two
-/// never double-pause.
+/// paused and after the settle wait, as the pressure pass does (ADR-0055 §3). The
+/// scans, their mount checks and age-only deletes take no pause: [`cache::trim_plan`]
+/// already dropped the size-driven entries of a volume a running container mounts,
+/// so a volume a long-lived runner always mounts costs no pause and no settle wait.
+/// The pause keeps new claims out but cannot hold that check true, so
+/// [`cache::trim_execute`] asks again before every delete batch. This is the only
+/// entry point that pauses; the pressure pass already holds the pause and calls
+/// [`trim_cache_volumes`] directly, so the two never double-pause.
 async fn sweep_cache_volumes(orch: &Orchestrator) {
     let policy = orch.host_policy();
     let limits = cache::Limits::from_config(policy.cache_max_age_days, policy.cache_max_gib);
@@ -617,7 +625,8 @@ async fn sweep_cache_volumes(orch: &Orchestrator) {
     }
     let served = served_for_cache(orch).await;
     // The scans can take minutes on a big volume and change nothing, so they run
-    // with admission open; only a plan holding a size-driven delete pauses it.
+    // with admission open, and so do the mount checks; only a plan that still
+    // holds a size-driven delete after them pauses it.
     let plans = cache::trim_plan(limits, orch.probe_image(), &served).await;
     if plans.is_empty() {
         return;
@@ -729,6 +738,43 @@ async fn evict_cold_variants(orch: &Arc<Orchestrator>) {
             "janitor: evicted cold runner-image variants — {}",
             gone.join(", ")
         );
+    }
+}
+
+/// Evict the macOS VM tools disks no job has used for `idle` and none boots
+/// with. A disk is built from the runner release and the installed agent, so
+/// the next job that wants it rebuilds it; nothing here is irreplaceable. One
+/// info line, only when something went.
+async fn evict_idle_tools_disks(idle: Duration) {
+    let Some(cache) = crate::vm::tools_disk::process_cache() else {
+        return;
+    };
+    let gone = crate::vm::tools_disk::evict_idle(
+        cache,
+        crate::vm::job::global(),
+        std::time::SystemTime::now(),
+        idle,
+    )
+    .await;
+    if !gone.is_empty() {
+        let names: Vec<&str> = gone.iter().map(|n| n.as_str()).collect();
+        info!(
+            "janitor: evicted idle macOS VM tools disks — {}",
+            names.join(", ")
+        );
+    }
+}
+
+/// The tools-disk eviction on its own loop: once at start, then every
+/// [`janitor_tick`] of `interval`. It exists because [`run_loop`], which
+/// evicts them otherwise, is spawned only where a Docker profile exists, so a
+/// host that runs macOS VM jobs and nothing else would never evict. The daemon
+/// spawns exactly one of the two.
+pub async fn tools_disk_loop(interval: Duration, idle: Duration) {
+    let tick = janitor_tick(interval);
+    loop {
+        evict_idle_tools_disks(idle).await;
+        tokio::time::sleep(tick).await;
     }
 }
 

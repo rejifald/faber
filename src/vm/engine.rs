@@ -503,8 +503,7 @@ impl<S: VmSupervisor, W: WallProof, R: EngineSink> Engine<S, W, R> {
                 .await);
         }
         // Disarmed on every way out of the proof.
-        let disarm = Disarm::new(&self.wall, &claim);
-        self.wall.arm(slot(), &claim).await;
+        let proof = Disarm::arm(&self.wall, slot(), &claim).await;
         match self.supervisor.probe(&claim).await {
             Ok(r) if r.state == VmState::ProbeSent => {}
             Ok(r) => {
@@ -516,7 +515,7 @@ impl<S: VmSupervisor, W: WallProof, R: EngineSink> Engine<S, W, R> {
         }
         let deadline = Instant::now() + t.probe;
         loop {
-            match self.wall.verdict(slot(), &claim).await {
+            match self.wall.verdict(slot(), proof.token()).await {
                 WallVerdict::Held => break,
                 WallVerdict::Breached => {
                     return Err(self
@@ -538,7 +537,7 @@ impl<S: VmSupervisor, W: WallProof, R: EngineSink> Engine<S, W, R> {
             }
             sleep(left.min(t.poll)).await;
         }
-        drop(disarm);
+        drop(proof);
 
         // Step 4: bridge the Docker socket.
         match self.supervisor.begin(&claim, None).await {
@@ -934,6 +933,7 @@ pub async fn restart_this_host() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::job::ArmToken;
     use crate::vm::proto::{Adopted, JitConfig, UnixSecs};
     use std::sync::{Arc, Mutex};
 
@@ -1116,11 +1116,12 @@ mod tests {
 
     struct Wall(WallVerdict);
     impl WallProof for Wall {
-        async fn arm(&self, s: Slot, c: &ClaimId) {
+        async fn arm(&self, s: Slot, c: &ClaimId) -> ArmToken {
             assert_eq!((s.get(), c.as_str()), (LINUX_SLOT, ENGINE_CLAIM));
+            ArmToken::fresh(c)
         }
-        async fn verdict(&self, s: Slot, c: &ClaimId) -> WallVerdict {
-            assert_eq!((s.get(), c.as_str()), (LINUX_SLOT, ENGINE_CLAIM));
+        async fn verdict(&self, s: Slot, t: &ArmToken) -> WallVerdict {
+            assert_eq!((s.get(), t.claim().as_str()), (LINUX_SLOT, ENGINE_CLAIM));
             self.0
         }
     }

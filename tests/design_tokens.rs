@@ -527,6 +527,12 @@ const ON_FILLS: &[(&str, &str, f64, &str)] = &[
     ("green", "green-soft", TEXT, "running pill"),
     ("red", "red-soft", TEXT, "offline and refused badges"),
     ("amber", "amber-soft", TEXT, "paused and fault badges"),
+    (
+        "fg",
+        "amber-soft",
+        TEXT,
+        "captions on a flagged or warned row's amber wash",
+    ),
 ];
 
 #[test]
