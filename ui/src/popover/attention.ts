@@ -251,6 +251,20 @@ export function mirrorParts(r: MirrorRow): Part[] {
   return parts;
 }
 
+/**
+ * The expiring-token row's words, built from `expires_at_ms` so the fact is said once (the daemon's
+ * log sentence repeats "GitHub token" and carries markup the row cannot set). Without a date it
+ * falls back to the daemon's reason.
+ */
+function tokenExpiringParts(c: NonNullable<DaemonState['credential']>, now: number): Part[] {
+  if (typeof c.expires_at_ms !== 'number') {
+    return [{ strong: 'GitHub token expiring' }, ` — ${c.reason || 'The GitHub token expires soon.'}`];
+  }
+  const days = Math.ceil((c.expires_at_ms - now) / 86_400_000);
+  const head = days > 0 ? `GitHub token expires in ${plural(days, 'day')}` : 'GitHub token expired';
+  return [{ strong: head }, ' — use “Regenerate token” on its page on GitHub, then run ', { mono: 'sudo faber auth set' }, '.'];
+}
+
 /** The daemon's own issues, in today's priority order; `sortRows` then orders by severity. */
 export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
   const b = s.budget || {};
@@ -283,6 +297,15 @@ export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
     rows.push({ key: r.key, sev: r.severity, icon: 'alert', parts: mirrorParts(r) });
   }
   if (urgent.length) rows.push(retirementRow(urgent, 'bad'));
+  // ADR-0027: the token still claims, so this warns and does not block (Dismiss stays).
+  if (s.credential?.status === 'expiring') {
+    rows.push({
+      key: 'credential-expiring',
+      sev: 'warn',
+      icon: 'alert',
+      parts: tokenExpiringParts(s.credential, now),
+    });
+  }
   if (s.healthy === false) {
     const parts: Part[] = [{ strong: 'Can’t reach GitHub' }, ' — retrying each cycle.'];
     if (s.last_error) parts.push(' Last: ', { mono: s.last_error });
