@@ -201,6 +201,10 @@ export interface MachineView {
   swap_total_mib?: number | null;
   swap_rise_mib?: number;
   compressor_mib?: number | null;
+  /** MiB swapped out per minute over the last minute: observed, not gated on. */
+  swapout_rate_mib_per_min?: number | null;
+  /** Anonymous plus compressed pages, in MiB (macOS only). */
+  demand_mib?: number | null;
   /** `machine-pressure` or `swap` while the machine holds admission. */
   hold?: string | null;
   /** Docker VM larger than the machine's share (ADR-0021 § 2a): each line is the fix, as the daemon words it. */

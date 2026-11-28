@@ -1034,8 +1034,9 @@ func keepConsoleLog(_ kind: KeptConsoleLog, dirFD: Int32, dir: URL, slot: Int) {
 /// a fresh 0700 directory and `image`/disk.raw cloned into it by clonefile(2), never a full
 /// copy, made this account's and writable by it alone (0600). One that exists is booted as it
 /// is: never recreated, replaced or deleted, since it holds the only copy of the local-only
-/// runner image (AGENTS.md). On failure only the directory made here is removed. True when it
-/// was made now.
+/// runner image (AGENTS.md). The new directory is made and written through its descriptor
+/// (NewBundleDirectory, #14): one swapped in after it was made is refused, never written into
+/// or removed. On failure only what was made here is removed. True when it was made now.
 func prepareLinuxBundle(image: URL, bundle: URL) throws -> Bool {
     var st = stat()
     if lstat(bundle.path, &st) == 0 {
@@ -1045,18 +1046,12 @@ func prepareLinuxBundle(image: URL, bundle: URL) throws -> Bool {
     }
     let source = image.appendingPathComponent("disk.raw")
     _ = try regularFile(source)
-    guard mkdir(bundle.path, 0o700) == 0 else { throw Failure("\(bundle.path): mkdir: \(errnoText(errno))") }
-    let disk = bundle.appendingPathComponent("disk.raw")
-    do {
-        guard chmod(bundle.path, 0o700) == 0 else { throw Failure("\(bundle.path): chmod: \(errnoText(errno))") }
-        // The base is root's and 0444; the clone is this account's, and the VM writes it.
-        try cloneFile(source, disk, flags: CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)
-        guard chmod(disk.path, 0o600) == 0 else { throw Failure("\(disk.path): chmod: \(errnoText(errno))") }
-    } catch {
-        unlink(disk.path)
-        rmdir(bundle.path)
-        throw error
-    }
+    let dir = try NewBundleDirectory.make(bundle)
+    var finished = false
+    defer { if !finished { dir.discard() } }
+    // The base is root's and 0444; the clone is this account's, and the VM writes it.
+    try dir.cloneWritable(source, as: "disk.raw", flags: CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)
+    finished = true
     return true
 }
 
