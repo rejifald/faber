@@ -283,6 +283,15 @@ export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
     rows.push({ key: r.key, sev: r.severity, icon: 'alert', parts: mirrorParts(r) });
   }
   if (urgent.length) rows.push(retirementRow(urgent, 'bad'));
+  // ADR-0027: the token still claims, so this warns and does not block (Dismiss stays).
+  if (s.credential?.status === 'expiring') {
+    rows.push({
+      key: 'credential-expiring',
+      sev: 'warn',
+      icon: 'alert',
+      parts: [{ strong: 'GitHub token expiring' }, ` — ${s.credential.reason || 'The GitHub token expires soon.'}`],
+    });
+  }
   if (s.healthy === false) {
     const parts: Part[] = [{ strong: 'Can’t reach GitHub' }, ' — retrying each cycle.'];
     if (s.last_error) parts.push(' Last: ', { mono: s.last_error });

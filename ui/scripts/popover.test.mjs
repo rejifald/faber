@@ -735,6 +735,21 @@ test('macOS refusals and golden images block only while jobs wait; a retired run
   assert.equal(retire(2).blocking, false);
 });
 
+test('an expiring token is one dismissable warn row; no other credential state adds one', () => {
+  const rows = (credential) => attention.daemonRows({ credential }, fx.NOW).filter((r) => r.key === 'credential-expiring');
+  const reason = 'Expires in 5 days, on 2026-10-23.';
+  const [row, ...rest] = rows({ status: 'expiring', reason });
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.ok(row.parts.includes(` — ${reason}`));
+  assert.equal(attention.rowIdent(row), attention.rowIdent(rows({ status: 'expiring', reason: 'Expires in 4 days, on 2026-10-22.' })[0]));
+  for (const status of ['stored', 'missing', 'invalid']) assert.deepEqual(rows({ status, reason }), [], status);
+  assert.deepEqual(rows(undefined), []);
+  assert.equal(fx.tokenExpiring.state.credential.status, 'expiring');
+  assert.equal(attention.daemonRows(fx.tokenExpiring.state, fx.NOW).filter((r) => r.key === 'credential-expiring').length, 1);
+});
+
 test('a dismissal follows the row identity: moving figures keep it hidden, new words show it', () => {
   const row = (cores) => ({ key: 'warning:cpu:x', sev: 'warn', icon: 'alert', parts: [`x wants ${cores} cores, held at 4`] });
   assert.equal(attention.rowIdent(row('6')), 'x wants # cores, held at #');

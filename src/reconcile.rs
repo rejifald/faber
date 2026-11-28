@@ -3676,7 +3676,8 @@ impl Orchestrator {
             .collect();
         let runner_retirements = self.runner_retirements(now_ms());
         // A credential that claims nothing makes the host unhealthy, so the
-        // menu-bar app, which reads only `healthy` and `last_error`, shows it.
+        // menu-bar app shows it through `healthy` and `last_error`. An expiring
+        // token claims still, so the app reads `credential` for that (ADR-0027).
         let last_error = self
             .health
             .lock()
