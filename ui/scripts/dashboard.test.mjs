@@ -49,6 +49,11 @@ const text = (a) => a.parts.map((p) => (typeof p === 'string' ? p : (p.strong ??
 // --- (a) each trigger of the inline page, alone -------------------------------------------------
 
 const mm = (granted, opted) => ({ granted_not_opted_in: granted, opted_in_not_granted: opted });
+test('an expiring token is listed once, though the popover rows are composed in', () => {
+  const s = cred({ status: 'expiring', reason: 'expires in 5 days' });
+  assert.equal(keys(s).filter((k) => k === 'credential-expiring').length, 1);
+});
+
 const TRIGGERS = [
   ['credential missing', () => cred({ status: 'missing', reason: 'no token stored' }), 'credential-missing', 'bad'],
   ['credential invalid', () => cred({ status: 'invalid', reason: 'GitHub refused it' }), 'credential-invalid', 'bad'],

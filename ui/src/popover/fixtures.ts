@@ -211,6 +211,15 @@ export const attention = online({
   missing_images: [{ profile: 'gpu', image: 'ghcr.io/owner/my-runner:gpu' }],
 });
 
+/** The token expires in 5 days (ADR-0027): one amber row, still claiming, so the host is healthy. */
+export const tokenExpiring = online({
+  credential: {
+    status: 'expiring',
+    expires_at_ms: NOW + 5 * 86_400_000,
+    reason: 'The token expires in 5 days, on 2026-10-23. Rotate it: faber setup --rotate-token.',
+  },
+});
+
 /** The mirror down for ten minutes, with three jobs it affected and the probe's last error. */
 export const mirrorDown = online({
   mirror: {

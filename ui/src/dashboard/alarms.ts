@@ -50,9 +50,8 @@ function credentialAlarms(s: DaemonState): Alarm[] {
   const out: Alarm[] = [];
   if (c.status === 'missing' || c.status === 'invalid') {
     out.push(blocking(alarm(`credential-${c.status}`, 'bad', [{ strong: `GitHub token ${c.status}` }, ` — nothing new is claimed: ${c.reason || ''}`])));
-  } else if (c.status === 'expiring') {
-    out.push(alarm('credential-expiring', 'warn', [{ strong: 'GitHub token expiring' }, ` — ${c.reason || 'The GitHub token expires soon.'}`]));
   }
+  // `expiring` is worded once, in the popover's `daemonRows`, which the dashboard composes below.
   if (c.file_warning) out.push(alarm('credential-file', 'warn', [{ strong: 'GitHub token file' }, ` — ${c.file_warning}`]));
   for (const m of c.missing_permissions || []) {
     out.push(
