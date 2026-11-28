@@ -97,14 +97,14 @@ How many stories show each entry. Counted per story file.
 | VmSection | Blocks | 5 |
 | Activity | Screens | 7 |
 | Dashboard | Screens | 10 |
-| Jobs | Screens | 7 |
+| Jobs | Screens | 10 |
 | LimitsView | Screens | 10 |
 | Maintenance | Screens | 11 |
 | Memory | Screens | 9 |
 | Overview | Screens | 12 |
-| Popover | Screens | 46 |
-| PopoverFallback | Screens | 46 |
-| Settings | Screens | 56 |
+| Popover | Screens | 49 |
+| PopoverFallback | Screens | 49 |
+| Settings | Screens | 58 |
 
 ## Kit
 
@@ -1540,9 +1540,9 @@ The dashboard: the sidebar (brand, host card, the views, an update card) and the
 Jobs (/jobs, ADR-0056 § 5): one row per job class over a window, saying where its runs' time went (each phase's median, the job split into setup, steps and post steps), whether they waited or ran (the parked share and the gate that bound most often), and whether they were starved or idle (CPU used against reserved, time lost to throttling, bytes moved). A class under the profiling threshold is shown as profiling and sorts last. Anything not measured says so; it is never drawn as zero.
 
 - **Use when:** the dashboard's `/jobs` view, inside the Dashboard shell.
-- **States:** busy, loading, empty, failed, profiling class, macOS class, stale
+- **States:** busy, loading, empty, failed, profiling class, macOS class, stale, flagged repository, profiling repository, runs with no workflow run
 - **Source:** `src/screens/Jobs.tsx`
-- **Stories:** 7
+- **Stories:** 10
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1620,7 +1620,7 @@ The tray popover (popover.md, popover/anatomy.md): does faber need me? The heade
 - **Use when:** the Tauri popover window, through `ui/popover/main.tsx`, which feeds it snapshots.
 - **States:** loading, idle, idle with a VM up, idle with a stale peer, an issue and no jobs, running, waiting, finished, busy, busy overflow, folded into compact lines, folded past the compact lines, a folded group open, folded list open, attention list open, a gate open, a gate open while jobs wait, a gate open while idle, a VM open, paused and frozen, attention rows, dismissed rows, dismissed rows open, all dismissed, trust changes acknowledged, mirror down, mirror passing through, mirror image missing, macOS jobs held, macOS VM supervisor not running, action failed, two actions in flight, VMs stale, menu open, limits view, offline
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 46
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1647,7 +1647,7 @@ What the popover shows when a snapshot it cannot draw arrives: the header, one l
 - **Use when:** only as the popover entry's error fallback (`PopoverApp`).
 - **States:** default
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 46
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1660,7 +1660,7 @@ The Settings page (anatomy.md § 5, Settings): the nav, the selected section ren
 - **Use when:** the dashboard's /settings page. Its state is seeded by `initial` for stories and tests.
 - **States:** loading, loaded, saving, saved with restart pending, invalid, refused, stale, can't load, started with flags, no profiles, raw clean, raw changed, raw TOML error, raw refused, raw blocked by form changes, raw stale, session ended
 - **Source:** `src/screens/Settings.tsx`
-- **Stories:** 56
+- **Stories:** 58
 
 | Prop | Type | Description |
 | --- | --- | --- |

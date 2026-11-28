@@ -101,7 +101,7 @@ function rowOf(c: ClassView): DataTableRow {
             {c.samples}
             <SampleBars count={c.samples} />
           </span>
-          {c.lastRanAgeS !== null && <span className="text-caption font-normal text-faint">{fmtAgo(c.lastRanAgeS)} ago</span>}
+          {c.lastRanAgeS !== null && <span className={`text-caption font-normal ${c.warned ? 'text-fg' : 'text-faint'}`}>{fmtAgo(c.lastRanAgeS)} ago</span>}
         </span>
       ),
       status: c.statusLabel ? <StatusBadge tone={c.statusTone}>{c.statusLabel}</StatusBadge> : null,

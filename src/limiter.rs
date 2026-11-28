@@ -450,6 +450,11 @@ struct Inner {
     reserved_mcpu: u64,
     /// Count of admitted-and-running Docker jobs (for the hard ceiling + readout).
     docker_inflight: usize,
+    /// How many of `docker_inflight` were admitted as light extras beside a
+    /// machine hold's one job (ADR-0021, amendment of 2026-11-28). Under this
+    /// lock, beside the floor's count, so two claims arriving at once cannot
+    /// both take the last place.
+    light_extras: usize,
     /// Gate 2 freeze hysteresis: once available < headroom, stay frozen until it
     /// climbs back above headroom + band.
     frozen: bool,
@@ -504,6 +509,14 @@ struct VmLedger {
     wall_required: bool,
     /// macOS VM jobs holding a slot ([`VmRun`]).
     macos_running: usize,
+    /// What those jobs are charged against the share, MiB: the sum of each
+    /// [`VmRun`]'s own charge ([`admit::vm_charge_mib`]), not a count times one
+    /// figure (#21).
+    macos_charged_mib: u64,
+    /// The largest `macos-vm` profile's memory, MiB, read from the config at
+    /// boot; zero when there is none. Sizes the macOS allowance of the
+    /// encroachment warning.
+    largest_macos_profile_mib: u64,
     /// The long-lived Linux VM's memory, MiB, reserved inside the machine share.
     linux_vm_mib: u64,
     /// Whether a `macos-vm` profile is configured, so a macOS VM can start here
@@ -550,6 +563,8 @@ pub struct VmRun {
     /// This admission's entry in the disk ledger. `None` for an adopted VM, which
     /// is not an admission and adds nothing to the ramp (ADR-0024 §1).
     ramp: Option<u64>,
+    /// What this VM is charged against the share, MiB (#21); returned on drop.
+    charge_mib: u64,
 }
 
 impl VmRun {
@@ -574,6 +589,7 @@ impl Drop for VmRun {
         {
             let mut inner = self.limiter.inner.lock().unwrap();
             inner.vm.macos_running = inner.vm.macos_running.saturating_sub(1);
+            inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_sub(self.charge_mib);
             if let Some(ramp) = self.ramp {
                 inner.disk.release(ramp);
             }
@@ -821,6 +837,37 @@ pub fn learnable_under(mode: ReserveMode, report: &RunReport) -> Option<RunRepor
     (learned.oom_runner || learned.oom_dind).then_some(learned)
 }
 
+/// The most memory, MiB, a light extra's cap may set its container to: the
+/// claims a machine hold may admit beside its one job (ADR-0021, amendment of
+/// 2026-11-28). A constant, not a key, as that ADR's figures are.
+pub const LIGHT_EXTRA_MAX_MIB: u64 = 1024;
+
+/// How many light extras may run at once beside a machine hold's one job
+/// (ADR-0021, amendment of 2026-11-28).
+pub const LIGHT_EXTRAS_MAX: usize = 2;
+
+/// Whether a claim capped at `mib` may run as a light extra while a machine
+/// hold has `running` jobs in (Docker and macOS VM), `extras` of them extras
+/// already. It must be light, there must be a place left, and a job that is
+/// not an extra must still run: once only extras are left, the next claim
+/// waits for them and then takes the floor, so a heavy claim waits at most as
+/// long as the extras already running, never behind a stream of new ones.
+fn light_extra_fits(mib: u64, running: usize, extras: usize) -> bool {
+    mib <= LIGHT_EXTRA_MAX_MIB && extras < LIGHT_EXTRAS_MAX && running > extras
+}
+
+/// What [`Limiter::try_admit_charged`] hands back on a pass.
+struct Admitted {
+    /// The admission's entry in the disk ledger, which its guard gives back
+    /// when its job ends (#89, #161).
+    ramp: u64,
+    /// The reservation as debited: its `mib` is the p75 reservation while
+    /// `"p75"` is in force (ADR-0033 §1), the cap otherwise.
+    reservation: Reservation,
+    /// Admitted as a light extra beside a machine hold's one job.
+    extra: bool,
+}
+
 /// What the ledger debits for `res` (ADR-0033 §1): its cap, or its p75 shadow
 /// while `"p75"` is in force. A reservation with no p75 figure (`shadow_mib` 0)
 /// debits its cap.
@@ -882,6 +929,9 @@ pub struct Limiter {
     /// growing swap. A channel rather than a flag so that a wait can hear the
     /// hold lift ([`Limiter::machine_signal`]).
     machine_hold: watch::Sender<Option<MachineHold>>,
+    /// `[host] machine_hold_light_extras`: whether a machine hold admits light
+    /// extras beside its one job ([`light_extra_fits`]). Off unless stated.
+    light_extras_on: AtomicBool,
     /// Where the co-tenant window is kept across restarts (ADR-0021 §3). `None`
     /// until [`Limiter::restore_cotenant`] names it, which only `main`'s path
     /// does: a test never writes the operator's file.
@@ -913,6 +963,9 @@ pub struct Limiter {
     /// Fallback trips and re-arms the probe loop saw, waiting for the memory
     /// freeze loop to audit them.
     reserve_events: Mutex<Vec<reserve::Event>>,
+    /// Changes of the machine's pressure level and swap holds, waiting to be
+    /// audited as `machine` lines.
+    machine_events: Mutex<Vec<crate::machine::MachineEvent>>,
     /// Every memory-tick reading, for the memory freeze to decide on (§3).
     readings: watch::Sender<MemReading>,
 }
@@ -958,6 +1011,10 @@ pub struct AdmissionGuard {
     /// The ticket this admission queued on. `None` for an adoption, which never
     /// queued.
     ticket: Option<u64>,
+    /// Admitted as a light extra beside a machine hold's one job, so it leaves
+    /// [`Inner::light_extras`] as well as the inflight count. Never for an
+    /// adoption, which counts as a job of its own.
+    extra: bool,
 }
 
 impl AdmissionGuard {
@@ -984,6 +1041,9 @@ impl Drop for AdmissionGuard {
                 .saturating_sub(self.reservation.shadow_mib);
             inner.reserved_mcpu = inner.reserved_mcpu.saturating_sub(self.reservation.mcpu);
             inner.docker_inflight = inner.docker_inflight.saturating_sub(1);
+            if self.extra {
+                inner.light_extras = inner.light_extras.saturating_sub(1);
+            }
             if let Some(id) = self.ramp {
                 inner.disk.release(id);
             }
@@ -1055,6 +1115,7 @@ impl Limiter {
             pause: watch::Sender::new(None),
             machine: Mutex::new(MachineState::default()),
             machine_hold: watch::Sender::new(None),
+            light_extras_on: AtomicBool::new(false),
             cotenant_path: Mutex::new(None),
             reserve_logged: AtomicU64::new(0),
             gates: Arc::default(),
@@ -1067,6 +1128,7 @@ impl Limiter {
             wake: tokio::sync::Notify::new(),
             fallback: Mutex::new(Fallback::default()),
             reserve_events: Mutex::new(Vec::new()),
+            machine_events: Mutex::new(Vec::new()),
             readings: watch::Sender::new(MemReading::default()),
         })
     }
@@ -1125,6 +1187,12 @@ impl Limiter {
     /// caller to audit.
     pub fn take_reserve_events(&self) -> Vec<reserve::Event> {
         std::mem::take(&mut *self.reserve_events.lock().unwrap())
+    }
+
+    /// The `machine` events the machine loop saw since the last call, for the
+    /// caller to audit.
+    pub fn take_machine_events(&self) -> Vec<crate::machine::MachineEvent> {
+        std::mem::take(&mut *self.machine_events.lock().unwrap())
     }
 
     /// Every memory reading as it is taken, for the memory freeze.
@@ -1363,12 +1431,13 @@ impl Limiter {
         let ticket = self.take_ticket_ranked(reservation, rank);
         loop {
             match self.try_admit_charged(ticket.id, reservation) {
-                Ok((ramp, debited)) => {
+                Ok(admitted) => {
                     return AdmissionGuard {
                         limiter: self.clone(),
-                        reservation: debited,
-                        ramp: Some(ramp),
+                        reservation: admitted.reservation,
+                        ramp: Some(admitted.ramp),
                         ticket: Some(ticket.id),
+                        extra: admitted.extra,
                     }
                 }
                 Err(wait) => on_wait(&wait),
@@ -1530,6 +1599,7 @@ impl Limiter {
             reservation,
             ramp: None,
             ticket: None,
+            extra: false,
         }
     }
 
@@ -1690,6 +1760,15 @@ impl Limiter {
     pub fn set_machine_share(&self, share: MachineShare) {
         self.machine.lock().unwrap().set_share(share);
         self.recompute_budget();
+        self.wake.notify_waiters();
+    }
+
+    /// Whether a machine hold admits light extras beside its one job, from
+    /// `[host] machine_hold_light_extras` (ADR-0021, amendment of 2026-11-28).
+    /// Called once at startup, beside [`Self::set_machine_share`].
+    pub fn set_light_extras(&self, on: bool) {
+        self.light_extras_on.store(on, Ordering::SeqCst);
+        self.machine.lock().unwrap().set_light_extras(on);
         self.wake.notify_waiters();
     }
 
@@ -1980,6 +2059,13 @@ impl Limiter {
         self.inner.lock().unwrap().vm.runs_macos_vms = runs;
     }
 
+    /// Record the largest `macos-vm` profile's memory (MiB), read from the config
+    /// at boot, so the share's allowance for macOS VMs charges the VM it may be
+    /// asked to start, not only the layout's figure (#21).
+    pub fn set_largest_macos_profile_mib(&self, mib: u64) {
+        self.inner.lock().unwrap().vm.largest_macos_profile_mib = mib;
+    }
+
     /// What a switched-off Linux VM still waits for, as the notice to show, or
     /// `None` once it waits for nothing (ADR-0051).
     pub fn set_linux_vm_waiting(&self, notice: Option<String>) {
@@ -2010,15 +2096,48 @@ impl Limiter {
     /// run, which takes a macOS place like a job but is how an image becomes
     /// verified.
     pub fn vm_begin(self: &Arc<Self>, image: Option<&str>) -> Result<VmRun, Wait> {
-        self.vm_begin_with_held(crate::vm::job::global().quarantined().len(), image)
+        self.vm_begin_sized(image, None)
     }
 
-    /// [`Self::vm_begin`] given the VMs faber holds without running a job in
-    /// them ([`MacosInput::macos_held`]).
-    fn vm_begin_with_held(
+    /// [`Self::vm_begin`] for a VM of `profile_mib` MiB (the profile's
+    /// `memory_mib`), charged the larger of that and the layout's figure
+    /// ([`admit::vm_charge_mib`]); `None` is charged the layout's figure.
+    pub fn vm_begin_sized(
         self: &Arc<Self>,
-        macos_held: usize,
         image: Option<&str>,
+        profile_mib: Option<u64>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(
+            || crate::vm::job::global().quarantined().len(),
+            image,
+            profile_mib,
+        )
+    }
+
+    /// [`Self::vm_begin`] given how to count the VMs faber holds without running
+    /// a job in them ([`MacosInput::macos_held`]). `held` is called with `inner`
+    /// taken, so it and `macos_running` are one snapshot (#20): a VM is
+    /// quarantined before its [`VmRun`] drops, so one read after the lock sees it
+    /// in the quarantine or still running, never in neither.
+    ///
+    /// Lock order is `inner` then the quarantine's own mutex. No `VmJobs` method
+    /// takes the limiter's lock, and no `VmRun` drops inside one, so the reverse
+    /// order never happens.
+    #[cfg(test)]
+    fn vm_begin_reading(
+        self: &Arc<Self>,
+        held: impl FnOnce() -> usize,
+        image: Option<&str>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(held, image, None)
+    }
+
+    /// [`Self::vm_begin_reading`] for a VM of `profile_mib` (#21).
+    fn vm_begin_charging(
+        self: &Arc<Self>,
+        held: impl FnOnce() -> usize,
+        image: Option<&str>,
+        profile_mib: Option<u64>,
     ) -> Result<VmRun, Wait> {
         if let Some(reason) = self.current_hold() {
             return Err(Wait::Held {
@@ -2054,6 +2173,8 @@ impl Limiter {
             ramp_held.saturating_add(MACOS_VM_DISK_CHARGE_MIB),
             now,
         );
+        let macos_held = held();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
         let unknown = Standing::Unknown;
         let gated = image
             .filter(|_| inner.vm.golden_required)
@@ -2068,15 +2189,18 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
             linux_vm_mib: inner.vm.linux_vm_mib,
-            vm_mib: inner.vm.layout.macos_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
+            vm_mib: charge_mib,
         })
         .map_err(Wait::Vm)?;
         inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         let baseline = inner.disk.reading;
         let ramp = inner.disk.admitted(now, MACOS_VM_DISK_CHARGE_MIB, baseline);
         Ok(VmRun {
             limiter: self.clone(),
             ramp: Some(ramp),
+            charge_mib,
         })
     }
 
@@ -2089,13 +2213,14 @@ impl Limiter {
     pub async fn vm_admit(
         self: &Arc<Self>,
         image: Option<&str>,
+        profile_mib: Option<u64>,
         mut on_wait: impl FnMut(&Wait),
     ) -> VmRun {
         loop {
             // Taken before the check, so a release between the check and the
             // wait still wakes this claim.
             let woken = self.wake.notified();
-            match self.vm_begin(image) {
+            match self.vm_begin_sized(image, profile_mib) {
                 Ok(run) => return run,
                 Err(wait) => on_wait(&wait),
             }
@@ -2108,17 +2233,33 @@ impl Limiter {
     /// the ledger says and refusing here would free nothing. No disk charge: an
     /// adoption is not an admission. Released when the guard drops.
     pub fn vm_adopt(self: &Arc<Self>) -> VmRun {
-        self.inner.lock().unwrap().vm.macos_running += 1;
+        self.vm_adopt_sized(None)
+    }
+
+    /// [`Self::vm_adopt`] charging the adopted VM its profile's figure,
+    /// `profile_mib`, when the profile is known, and the layout's when it is not
+    /// (#21).
+    pub fn vm_adopt_sized(self: &Arc<Self>, profile_mib: Option<u64>) -> VmRun {
+        let mut inner = self.inner.lock().unwrap();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
+        inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         VmRun {
             limiter: self.clone(),
             ramp: None,
+            charge_mib,
         }
     }
 
     /// The VM half of `/api/state`: the wall as its own state, apart from the
     /// holds a Docker claim parks behind, and the macOS class.
     fn vm_view(&self) -> VmView {
-        let macos_held = crate::vm::job::global().quarantined().len();
+        self.vm_view_reading(|| crate::vm::job::global().quarantined().len())
+    }
+
+    /// [`Self::vm_view`] counting the held VMs with `held`, read under `inner`
+    /// as admission reads it (#20), so the refusal shown is the one given.
+    fn vm_view_reading(&self, held: impl FnOnce() -> usize) -> VmView {
         let share_left = {
             let machine = self.machine.lock().unwrap();
             machine
@@ -2126,6 +2267,7 @@ impl Limiter {
                 .and_then(|size| machine.share().memory_left_mib(size))
         };
         let inner = self.inner.lock().unwrap();
+        let macos_held = held();
         let now = now_ms();
         let (_, ramp_held) = inner.disk.held_against(now, inner.disk.reading);
         let disk = host::short_of_room(
@@ -2145,6 +2287,7 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
             linux_vm_mib: inner.vm.linux_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: inner.vm.layout.macos_vm_mib,
         })
         .err();
@@ -2157,6 +2300,7 @@ impl Limiter {
             macos_running: inner.vm.macos_running,
             macos_cap: inner.vm.layout.macos_vms,
             macos_vm_mib: inner.vm.layout.macos_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
             linux_vm_mib: inner.vm.linux_vm_mib,
             refusal: refusal.map(|r| {
                 let (gate, detail) = r.describe();
@@ -2201,6 +2345,7 @@ impl Limiter {
                     level,
                     vm_mib,
                     left_mib,
+                    light_extras: self.light_extras_on.load(Ordering::SeqCst),
                 };
             }
         }
@@ -2255,7 +2400,11 @@ impl Limiter {
     fn macos_allowance_mib(&self) -> u64 {
         let vm = &self.inner.lock().unwrap().vm;
         if vm.linux_vm_mib > 0 && vm.runs_macos_vms {
-            vm.layout.macos_vms as u64 * vm.layout.macos_vm_mib
+            let per_vm = admit::vm_charge_mib(
+                vm.layout.macos_vm_mib,
+                Some(vm.largest_macos_profile_mib).filter(|m| *m > 0),
+            );
+            vm.layout.macos_vms as u64 * per_vm
         } else {
             0
         }
@@ -2266,11 +2415,15 @@ impl Limiter {
     /// change of gate is logged, so a swap figure that moves every tick does not
     /// repeat itself.
     fn observe_machine(&self, reading: Option<MachineReading>, at_ms: u64) {
-        let hold = {
+        let (hold, events) = {
             let mut machine = self.machine.lock().unwrap();
             machine.observe(reading, at_ms);
-            machine.hold(at_ms)
+            let hold = machine.hold(at_ms);
+            (hold, machine.take_events(at_ms, hold))
         };
+        if !events.is_empty() {
+            self.machine_events.lock().unwrap().extend(events);
+        }
         let was = self.current_machine_hold();
         self.machine_hold.send_if_modified(|h| {
             let changed = *h != hold;
@@ -2334,7 +2487,11 @@ impl Limiter {
         };
         self.reserve_logged.store(reserve, Ordering::SeqCst);
         if reserve > floor {
-            warn!("autolimiter: {}", reserve_line(reserve, floor));
+            if reserve_is_worth_a_warning(reserve, floor) {
+                warn!("autolimiter: {}", reserve_line(reserve, floor));
+            } else {
+                info!("autolimiter: {}", reserve_line(reserve, floor));
+            }
         }
         self.recompute_budget();
     }
@@ -2547,6 +2704,23 @@ impl Limiter {
         self.try_admit_charged(ticket, reservation).map(|_| ())
     }
 
+    /// [`Self::try_admit_charged`] with the guard [`Self::admit`] would hand
+    /// out, for a test that must end the job it admitted.
+    #[cfg(test)]
+    fn try_admit_guard(
+        self: &Arc<Self>,
+        reservation: impl Into<Reservation>,
+    ) -> Result<AdmissionGuard, Wait> {
+        self.try_admit_charged(NO_TICKET, reservation)
+            .map(|admitted| AdmissionGuard {
+                limiter: self.clone(),
+                reservation: admitted.reservation,
+                ramp: Some(admitted.ramp),
+                ticket: None,
+                extra: admitted.extra,
+            })
+    }
+
     /// The serialized admission critical section: check every gate and, on pass,
     /// debit the ledger. Sync (no await while the lock is held) so it can't race.
     ///
@@ -2558,15 +2732,13 @@ impl Limiter {
     /// then the host itself — a live daemon, then room on its disk — before any of
     /// the ledgers.
     ///
-    /// On a pass, returns the admission's entry in the disk ledger, which its
-    /// guard gives back when its job ends (#89, #161), and the reservation as
-    /// debited: its `mib` is the p75 reservation while `"p75"` is in force
-    /// (ADR-0033 §1), the cap otherwise.
+    /// On a pass, returns what [`Admitted`] holds: the disk-ledger entry, the
+    /// reservation as debited, and whether it came in as a light extra.
     fn try_admit_charged(
         &self,
         ticket: u64,
         reservation: impl Into<Reservation>,
-    ) -> Result<(u64, Reservation), Wait> {
+    ) -> Result<Admitted, Wait> {
         let res = reservation.into();
         // Decided once, before any other lock: what the ledger debits. Gate 1 and
         // the head set-aside read it; Gate 2 still asks for room for the cap.
@@ -2607,10 +2779,20 @@ impl Limiter {
         // keeps the same floor (ADR-0021, amendment of 2026-11-27): on a machine
         // with other tenants it kept growing with no CI job running, so stopping
         // CI did not clear it.
+        //
+        // With `[host] machine_hold_light_extras` on, a light claim may also run
+        // beside that job (ADR-0021, amendment of 2026-11-28): judged on its cap,
+        // `res.mib`, never the p75 debit, so what the machine pays is known
+        // whatever `reserve` is in force. Every gate below still binds it.
+        let mut extra = false;
         if let Some(hold) = self.current_machine_hold() {
-            let floor = inner.docker_inflight + inner.vm.macos_running == 0;
-            if !floor {
-                return Err(self.machine_wait(hold));
+            let running = inner.docker_inflight + inner.vm.macos_running;
+            if running > 0 {
+                extra = self.light_extras_on.load(Ordering::SeqCst)
+                    && light_extra_fits(res.mib, running, inner.light_extras);
+                if !extra {
+                    return Err(self.machine_wait(hold));
+                }
             }
         }
         let budget = self.budget_mib.load(Ordering::SeqCst);
@@ -2769,13 +2951,15 @@ impl Limiter {
         inner.shadow_reserved_mib += res.shadow_mib;
         inner.reserved_mcpu += res.mcpu;
         inner.docker_inflight += 1;
-        Ok((
-            {
-                let baseline = inner.disk.docker_reading(now);
-                inner.disk.admitted(now, res.disk_mib, baseline)
-            },
-            Reservation { mib: need, ..res },
-        ))
+        if extra {
+            inner.light_extras += 1;
+        }
+        let baseline = inner.disk.docker_reading(now);
+        Ok(Admitted {
+            ramp: inner.disk.admitted(now, res.disk_mib, baseline),
+            reservation: Reservation { mib: need, ..res },
+            extra,
+        })
     }
 
     /// The runner `--cpus` quota (cores) for a CPU share of `mcpu`.
@@ -3650,14 +3834,20 @@ impl Limiter {
     }
 }
 
+/// Whether a restored co-tenant peak above `reserve_mib` is a warning at boot:
+/// only when it is [`RESERVE_LOG_STEP_MIB`] or more over, the step the running
+/// loop already treats as worth a line. A smaller excess is information.
+fn reserve_is_worth_a_warning(reserve: u64, floor: u64) -> bool {
+    reserve.saturating_sub(floor) >= RESERVE_LOG_STEP_MIB
+}
+
 /// The co-tenant reserve in force, as the log says it (ADR-0021 §3).
 fn reserve_line(reserve: u64, floor: u64) -> String {
     if reserve > floor {
+        let (reserve, floor) = host::fmt_gib_pair(reserve, floor);
         format!(
-            "Gate 1 holds back {} GiB, the peak the Docker VM's other tenants used in the \
-             last 24 h, rather than reserve_mib's {} GiB (ADR-0021 §3)",
-            host::fmt_gib(reserve),
-            host::fmt_gib(floor)
+            "Gate 1 holds back {reserve}, the peak the Docker VM's other tenants used in the \
+             last 24 h, rather than reserve_mib's {floor} (ADR-0021 §3)"
         )
     } else {
         format!(
@@ -4312,8 +4502,12 @@ pub struct VmView {
     pub session_detail: Option<String>,
     pub macos_running: usize,
     pub macos_cap: usize,
-    /// What one macOS VM is planned at (MiB).
+    /// What one macOS VM is planned at (MiB): the layout's figure, the least a
+    /// VM is charged. A VM whose profile is larger is charged that instead.
     pub macos_vm_mib: u64,
+    /// The total charged to the macOS VMs running now against the share (MiB):
+    /// each one's own charge (#21).
+    pub macos_charged_mib: u64,
     /// The Linux VM's memory reserved inside the share (MiB).
     pub linux_vm_mib: u64,
     /// The gate refusing a macOS VM job right now, if one does.
@@ -4636,6 +4830,8 @@ pub enum Wait {
         level: PressureLevel,
         vm_mib: u64,
         left_mib: u64,
+        /// `[host] machine_hold_light_extras` is on: light jobs run beside the one.
+        light_extras: bool,
     },
     /// Gate 0: the availability probe has missed enough times in a row that
     /// Docker counts as down.
@@ -4712,17 +4908,20 @@ impl Wait {
                 level,
                 vm_mib,
                 left_mib,
-            } => (
-                "machine-pressure",
+                light_extras,
+            } => ("machine-pressure", {
+                let (vm, left) = crate::host::fmt_gib_pair(*vm_mib, *left_mib);
+                let pace = if *light_extras {
+                    "one job at a time, plus up to 2 light ones"
+                } else {
+                    "one job at a time"
+                };
                 format!(
-                    "macOS memory pressure is {} and the Docker VM ({} GiB) is larger than the \
-                     machine share leaves for CI ({} GiB): resize the VM — running one job at a \
-                     time",
-                    level.as_str(),
-                    crate::host::fmt_gib(*vm_mib),
-                    crate::host::fmt_gib(*left_mib)
-                ),
-            ),
+                    "macOS memory pressure is {} and the Docker VM ({vm}) is larger than the \
+                         machine share leaves for CI ({left}): resize the VM — running {pace}",
+                    level.as_str()
+                )
+            }),
             Wait::DockerUnreachable => ("docker", "Docker is not answering".to_string()),
             Wait::Disk {
                 free_mib,
@@ -4871,6 +5070,31 @@ impl WaitView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reserve_line_never_shows_one_figure_on_both_sides() {
+        let line = super::reserve_line(4128, 4096);
+        assert!(
+            line.contains("4128 MiB") && line.contains("4096 MiB"),
+            "{line}"
+        );
+        let line = super::reserve_line(5 * 1024, 4 * 1024);
+        assert!(line.contains("5 GiB") && line.contains("4 GiB"), "{line}");
+    }
+
+    #[test]
+    fn the_boot_reserve_is_a_warning_only_from_one_log_step_over() {
+        let floor = 4096;
+        assert!(!super::reserve_is_worth_a_warning(floor + 32, floor));
+        assert!(!super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB - 1,
+            floor
+        ));
+        assert!(super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB,
+            floor
+        ));
+    }
+
     use super::*;
     use crate::machine::PressureLevel;
 
@@ -7147,6 +7371,41 @@ mod tests {
     }
 
     #[test]
+    fn the_limiter_queues_a_machine_event_per_change_and_none_per_tick() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_machine_share(example_share());
+        let t0 = 1_000_000;
+        let read = |level, swap_mib| MachineReading {
+            swap_used_mib: Some(swap_mib),
+            swapouts_pages: Some(0),
+            anon_pages: Some(1_000),
+            compressed_pages: Some(1_000),
+            page_bytes: Some(4_096),
+            ..machine(Some(level))
+        };
+        let at = |i: u64, level, swap_mib| {
+            lim.set_machine_for_test(Some(read(level, swap_mib)), t0 + i * 60_000);
+            lim.take_machine_events()
+                .into_iter()
+                .map(|e| (e.action, e.reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(0, PressureLevel::Normal, 0), [("pressure", "normal")]);
+        assert!(at(1, PressureLevel::Normal, 0).is_empty());
+        // Swap grows past its threshold: the hold starts.
+        assert_eq!(at(2, PressureLevel::Normal, 2_048), [("swap", "started")]);
+        assert!(at(3, PressureLevel::Normal, 2_048).is_empty());
+        // Pressure is named first, so the swap hold ends as the level moves.
+        assert_eq!(
+            at(4, PressureLevel::Warn, 2_048),
+            [("pressure", "warn"), ("swap", "ended")]
+        );
+        // A failed reading changes nothing.
+        lim.set_machine_for_test(None, t0 + 5 * 60_000);
+        assert!(lim.take_machine_events().is_empty());
+    }
+
+    #[test]
     fn the_budgets_are_planned_within_the_machines_share() {
         let lim = cpu_limiter(CpuMode::Auto, 10);
         lim.set_vm_total_for_test(24 * 1024);
@@ -7206,6 +7465,20 @@ mod tests {
             .machine_warnings()
             .iter()
             .any(|w| w.contains("for macOS VMs")));
+    }
+
+    /// #21: the allowance charges the largest `macos-vm` profile, not only the
+    /// layout's figure.
+    #[test]
+    fn the_macos_allowance_charges_the_largest_profile() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_linux_vm_mib(8 * 1024);
+        lim.set_runs_macos_vms(true);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(4 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(32 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 64 * 1024);
     }
 
     #[test]
@@ -7344,6 +7617,158 @@ mod tests {
         ));
     }
 
+    // --- light extras beside the floor (ADR-0021, amendment of 2026-11-28) ------
+
+    /// A limiter under a machine hold, `swap` growing or memory pressure
+    /// critical, with `[host] machine_hold_light_extras` on.
+    fn held_with_extras(c: AutoLimitConfig, swap: bool) -> Arc<Limiter> {
+        let lim = Limiter::new(c, &HashMap::new());
+        lim.set_vm_total_for_test(1 << 20);
+        lim.set_machine_share(example_share());
+        lim.set_light_extras(true);
+        let t0 = now_ms();
+        if swap {
+            let grow = |mib| MachineReading {
+                swap_used_mib: Some(mib),
+                ..machine(Some(PressureLevel::Normal))
+            };
+            lim.set_machine_for_test(Some(grow(3_000)), t0);
+            lim.set_machine_for_test(Some(grow(5_000)), t0 + 1);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Swap { .. })
+            ));
+        } else {
+            lim.set_machine_for_test(Some(machine(Some(PressureLevel::Critical))), t0);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Pressure(_))
+            ));
+        }
+        lim
+    }
+
+    /// Parked behind the machine hold, in either of its wordings.
+    fn machine_parked(w: Result<(), Wait>) -> bool {
+        matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }))
+    }
+
+    #[test]
+    fn a_hold_admits_two_light_extras_beside_a_heavy_job_under_pressure_and_swap() {
+        for swap in [false, true] {
+            let lim = held_with_extras(cfg(), swap);
+            // Nothing running: the floor takes a claim of any size, as before.
+            let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+            // A claim over 1 GiB is not light: it parks behind the hold.
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB + 1)),
+                "swap={swap}"
+            );
+            // Two at exactly 1 GiB run beside it; a third parks.
+            let _a = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("first extra");
+            let _b = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("second extra");
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB)),
+                "swap={swap}"
+            );
+            assert_eq!(lim.snapshot().docker_inflight, 3, "swap={swap}");
+        }
+    }
+
+    #[test]
+    fn light_extras_stay_off_while_the_key_is_unset() {
+        let lim = held_with_extras(cfg(), false);
+        lim.set_light_extras(false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 100)));
+    }
+
+    #[test]
+    fn a_light_extra_is_judged_on_its_cap_not_its_p75_debit() {
+        let mut c = cfg();
+        c.reserve = crate::config::ReserveSetting::P75;
+        let lim = held_with_extras(c, false);
+        assert!(lim.reserving_p75(now_ms()), "p75 is in force");
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let capped = |mib, shadow_mib| Reservation {
+            mib,
+            mcpu: 0,
+            disk_mib: DISK_CHARGE_MIB,
+            shadow_mib,
+        };
+        // Its p75 figure is under 1 GiB, but its container may take 2 GiB.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, capped(2048, 512))));
+        // Capped at 1 GiB it is an extra, and the ledger debits its p75 figure.
+        let extra = lim
+            .try_admit_guard(capped(LIGHT_EXTRA_MAX_MIB, 512))
+            .expect("capped at 1 GiB");
+        assert_eq!(extra.reservation().mib, 512);
+    }
+
+    #[test]
+    fn once_only_extras_run_the_next_claim_waits_for_them_and_takes_the_floor() {
+        let lim = held_with_extras(cfg(), false);
+        let heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let a = lim.try_admit_guard(512).expect("an extra");
+        let b = lim.try_admit_guard(512).expect("an extra");
+        drop(heavy);
+        // Only extras are left: a light claim does not join them, and a heavy
+        // one does not take the floor yet.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 8 * 1024)));
+        drop(a);
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        drop(b);
+        // The extras have finished: the next claim takes the floor, whatever its
+        // size, and light ones may run beside it again.
+        let _next = lim.try_admit_guard(8 * 1024).expect("the floor again");
+        let _c = lim.try_admit_guard(512).expect("an extra beside it");
+        assert_eq!(lim.snapshot().docker_inflight, 2);
+    }
+
+    #[test]
+    fn an_adopted_job_is_a_floor_job_that_extras_may_run_beside() {
+        let lim = held_with_extras(cfg(), false);
+        let _adopted = lim.adopt(8192.into());
+        let _a = lim.try_admit_guard(512).expect("beside the adopted job");
+        let _b = lim.try_admit_guard(512).expect("beside the adopted job");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
+    #[test]
+    fn a_light_extra_still_meets_the_disk_gate_and_the_hard_ceiling() {
+        // The hard ceiling: one slot, taken by the floor's job.
+        let mut c = cfg();
+        c.hard_ceiling = HardCeiling::Fixed(1);
+        let lim = held_with_extras(c, false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert_eq!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Ceiling {
+                inflight: 1,
+                max: 1
+            })
+        );
+        // The disk gate: room for the floor's job and nothing after it.
+        let lim = held_with_extras(cfg(), false);
+        lim.set_disk_admission(DiskAdmission::Floor(10));
+        lim.set_disk_free_for_test(Some(13 * 1024), now_ms());
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(matches!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Disk { .. })
+        ));
+        // A refused extra takes no place: with room again it is admitted.
+        lim.set_disk_free_for_test(Some(64 * 1024), now_ms());
+        let _a = lim.try_admit_guard(512).expect("room again");
+        let _b = lim.try_admit_guard(512).expect("the second place");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
     #[test]
     fn under_pressure_growing_swap_is_reported_as_pressure_and_keeps_the_floor() {
         let lim = Limiter::new(cfg(), &HashMap::new());
@@ -7384,6 +7809,15 @@ mod tests {
                  machine share leaves for CI (16 GiB): resize the VM — running one job at a time"
             )
         );
+        // With light extras on, the wording says they may join.
+        lim.set_light_extras(true);
+        assert!(lim
+            .try_admit(NO_TICKET, 2000)
+            .unwrap_err()
+            .view()
+            .detail
+            .ends_with("running one job at a time, plus up to 2 light ones"));
+        lim.set_light_extras(false);
         // A VM that fits the share gets the plain wording.
         lim.set_vm_total_for_test(12 * 1024);
         assert_eq!(
@@ -9032,6 +9466,62 @@ mod vm_admission_tests {
         assert_eq!(gate_of(l.vm_begin(None)), "macos_cap");
     }
 
+    /// #21: with no `[macos_vm] memory_mib`, a 32 GiB profile is charged 32 GiB.
+    #[test]
+    fn a_profile_larger_than_the_layout_is_charged_its_own_size() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        // A 64 GiB share (an 80 GiB machine keeping 16) beside a 16 GiB Linux VM.
+        l.set_machine_share(MachineShare {
+            keep_memory_gib: Some(16),
+            keep_cpus: Some(2),
+        });
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 80 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Normal),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        l.set_linux_vm_mib(16 * 1024);
+        let a = l
+            .vm_begin_sized(None, Some(32 * 1024))
+            .expect("32 GiB fits beside the Linux VM");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        assert_eq!(l.vm_view().macos_charged_mib, 32 * 1024);
+        // 16 + 32 held leaves 16: a second 32 GiB VM is refused on memory ...
+        assert_eq!(
+            gate_of(l.vm_begin_sized(None, Some(32 * 1024))),
+            "vm_memory"
+        );
+        // ... and a profile at or below the layout's figure is charged exactly it.
+        let b = l.vm_begin_sized(None, Some(4 * 1024)).expect("8 GiB fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(a);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(b);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
+        // No profile (a verification run): the layout's figure.
+        let _c = l.vm_begin(None).expect("fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+    }
+
+    #[test]
+    fn an_adopted_vm_is_charged_its_profile_and_released_on_drop() {
+        let l = lim();
+        let known = l.vm_adopt_sized(Some(32 * 1024));
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        let unknown = l.vm_adopt_sized(None);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(known);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(unknown);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
+    }
+
     #[test]
     fn an_adopted_vm_counts_against_the_cap_whatever_the_gates_say() {
         let l = lim();
@@ -9051,12 +9541,57 @@ mod vm_admission_tests {
         l.observe_wall(Judgement::Green);
         // One VM adoption holds (stopping, unmanaged or pre-instance): it is no
         // running job, but Apple's licence counts it.
-        let a = l.vm_begin_with_held(1, None).expect("one slot is left");
+        let a = l.vm_begin_reading(|| 1, None).expect("one slot is left");
         assert_eq!(l.snapshot().vm.macos_running, 1);
-        assert_eq!(gate_of(l.vm_begin_with_held(1, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 1, None)), "macos_cap");
         // The held VM stopped: its slot is back.
-        let _b = l.vm_begin_with_held(0, None).expect("the hold is gone");
+        let _b = l.vm_begin_reading(|| 0, None).expect("the hold is gone");
         drop(a);
+    }
+
+    #[test]
+    fn a_vm_moving_from_running_to_quarantined_is_never_counted_in_neither() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let quarantined = AtomicUsize::new(0);
+        let a = l.vm_begin(None).expect("first");
+        let _b = l.vm_begin(None).expect("second");
+        // The job's stop is unconfirmed: quarantined first, its run drops after.
+        quarantined.store(1, Ordering::SeqCst);
+        drop(a);
+        // The count is read with the limiter's lock held, so it cannot predate
+        // the drop it is combined with.
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            quarantined.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            gate_of(l.vm_begin_reading(read_under_lock, None)),
+            "macos_cap",
+            "one running and one quarantined fill the cap of two"
+        );
+        assert_eq!(l.snapshot().vm.macos_running, 1);
+    }
+
+    #[test]
+    fn the_vm_view_counts_held_vms_as_admission_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let _a = l.vm_begin(None).expect("first");
+        let held = AtomicUsize::new(1);
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            held.load(Ordering::SeqCst)
+        };
+        let view = l.vm_view_reading(read_under_lock);
+        assert_eq!(view.refusal.map(|w| w.gate), Some("macos_cap".into()));
+        held.store(0, Ordering::SeqCst);
+        assert!(l
+            .vm_view_reading(|| held.load(Ordering::SeqCst))
+            .refusal
+            .is_none());
     }
 
     #[test]
@@ -9064,7 +9599,7 @@ mod vm_admission_tests {
         let l = lim();
         l.observe_wall(Judgement::Green);
         l.set_linux_vm_mib(8 * 1024);
-        assert_eq!(gate_of(l.vm_begin_with_held(2, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 2, None)), "macos_cap");
     }
 
     #[test]
@@ -9658,6 +10193,32 @@ mod vm_admission_tests {
         // The floor of one job in total: the first runs, the second parks.
         let _a = l.vm_begin(None).expect("floor of one");
         assert!(matches!(l.vm_begin(None), Err(Wait::Machine(_))));
+    }
+
+    #[test]
+    fn a_macos_vm_job_still_parks_while_a_light_extra_runs() {
+        // ADR-0021, amendment of 2026-11-28: extras are Docker-only, and a VM
+        // still needs nothing running, extras included.
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_vm_total_for_test(1 << 20);
+        l.set_light_extras(true);
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 32 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Critical),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        let heavy = l.try_admit_guard(8 * 1024).expect("the floor");
+        let _extra = l.try_admit_guard(512).expect("an extra");
+        let parked = |w| matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }));
+        assert!(parked(l.vm_begin(None)));
+        drop(heavy);
+        assert!(parked(l.vm_begin(None)));
     }
 
     #[test]

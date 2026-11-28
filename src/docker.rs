@@ -592,6 +592,14 @@ pub struct RunReport {
     pub dind_mem_events: Option<MemEvents>,
     pub runner_peak_mib: Option<u64>,
     pub dind_peak_mib: Option<u64>,
+    /// The cgroup's own `memory.peak` high-water mark, latched across the run
+    /// (rejifald/faber#57), or `None` when the file was never readable (cgroup v1,
+    /// kernel < 5.19). Measurement only: it counts page cache, which `docker stats`
+    /// leaves out, so it is recorded on the `outcome` line beside the sampled peak
+    /// and read by nothing else. The learner, admission and ADR-0053's proof stay
+    /// on `*_peak_mib`.
+    pub runner_cgroup_peak_mib: Option<u64>,
+    pub dind_cgroup_peak_mib: Option<u64>,
     /// CPU the runner / dind container used (ADR-0019). `None` when never read.
     pub runner_cpu: Option<CpuUsage>,
     pub dind_cpu: Option<CpuUsage>,
@@ -2505,6 +2513,8 @@ async fn watch_to_completion(
         dind_mem_events: usage.dind_events,
         runner_peak_mib: usage.runner_peak_mib,
         dind_peak_mib: usage.dind_peak_mib,
+        runner_cgroup_peak_mib: usage.runner_cgroup_peak_mib,
+        dind_cgroup_peak_mib: usage.dind_cgroup_peak_mib,
         timed_out,
         reclaimed,
         // The sandbox ran; any setup/launch failure returned `Err` earlier (the
@@ -2541,6 +2551,11 @@ async fn watch_to_completion(
 struct Usage {
     runner_peak_mib: Option<u64>,
     dind_peak_mib: Option<u64>,
+    /// Highest `memory.peak` each container's cgroup reported ([`cgroup_peak`]).
+    /// Unlike the two sampled peaks above it is itself a high-water mark, so a
+    /// spike between polls is in it. Recorded only; see [`RunReport`].
+    runner_cgroup_peak_mib: Option<u64>,
+    dind_cgroup_peak_mib: Option<u64>,
     /// Highest [`dind_counters`] ever read from the dind container. Latched
     /// during the run because the cgroup it comes from is destroyed with the
     /// container — see that function for why this cannot be read post-mortem the
@@ -2572,11 +2587,16 @@ fn latch_io(slot: &mut Option<IoBytes>, reading: IoBytes) {
 
 /// Fold a fresh reading into a high-water mark, seeding it on the first one.
 ///
-/// Every quantity latched here is monotonically non-decreasing over a run (a
-/// memory peak by construction, the cgroup OOM counters because the kernel only
-/// ever increments them), so the maximum across a sparse sample set is the same
-/// answer a continuous observer would have reached — the property that lets the
-/// sampler miss polls without losing the signal.
+/// Only a quantity that is itself monotonic over a run may be latched and read
+/// as the run's peak: the cgroup OOM counters (the kernel only ever increments
+/// them) and `memory.peak` ([`cgroup_peak`]), so the maximum across a sparse
+/// sample set is the answer a continuous observer would have reached. A
+/// `docker stats` memory reading is not one: it is the *current* usage, so the
+/// maximum of the readings is a lower bound on the run's peak and a spike between
+/// two polls is never seen. That is still what `runner_peak_mib` / `dind_peak_mib`
+/// hold, because it excludes inactive page cache, which `memory.peak` does not
+/// (rejifald/faber#57). The co-tenant reserve's peak (`CoTenantPeak::observe` in
+/// `cotenant.rs`) is the same kind of sampled maximum.
 ///
 /// CPU (ADR-0019) is measured differently even though `cpu.stat`'s own
 /// `usage_usec` is just as monotonic a counter: what a [`RunReport`] wants out
@@ -2671,6 +2691,9 @@ impl UsageProbe for DockerProbe {
         if let Some(e) = mem_events(runner).await {
             latch_events(&mut usage.runner_events, e);
         }
+        if let Some(m) = cgroup_peak(runner).await {
+            latch(&mut usage.runner_cgroup_peak_mib, m);
+        }
         if let Some((at_us, stat)) = read_cpu_stat(runner).await {
             usage.runner_cpu.observe(at_us, stat);
         }
@@ -2692,6 +2715,9 @@ impl UsageProbe for DockerProbe {
             }
             if let Some(e) = events {
                 latch_events(&mut usage.dind_events, e);
+            }
+            if let Some(m) = cgroup_peak(dind).await {
+                latch(&mut usage.dind_cgroup_peak_mib, m);
             }
             if let Some((at_us, stat)) = read_cpu_stat(dind).await {
                 usage.dind_cpu.observe(at_us, stat);
@@ -2907,6 +2933,28 @@ async fn mem_events(name: &str) -> Option<MemEvents> {
         .ok()
         .filter(|o| o.status.success())?;
     parse_mem_events(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The container's own cgroup v2 high-water mark of `memory.current`.
+const MEMORY_PEAK: &str = "/sys/fs/cgroup/memory.peak";
+
+/// A container's `memory.peak` in MiB, or `None` when it could not be read: the
+/// file is absent (cgroup v1, kernel < 5.19), the container is gone, or the text
+/// does not parse. Through `docker exec`, like [`mem_events`].
+async fn cgroup_peak(name: &str) -> Option<u64> {
+    let out = docker_output(&["exec", name, "cat", MEMORY_PEAK], CLI_TIMEOUT)
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_memory_peak(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse `memory.peak` (one byte count) into MiB, past the ceiling counting as the
+/// ceiling like [`parse_mem_usage_mib`]. `None` for empty or non-numeric text,
+/// never a zero.
+fn parse_memory_peak(text: &str) -> Option<u64> {
+    let bytes = untrusted::number(text.trim())?;
+    Some((bytes >> 20).min(untrusted::MAX_MEM_MIB))
 }
 
 /// Parse `memory.events` into its `oom` and `oom_kill` counters. `None` unless both
@@ -6229,6 +6277,49 @@ mod tests {
         let usage = super::sample_until(&probe, done_rx, Duration::ZERO).await;
         assert_eq!(usage.runner_peak_mib, None);
         assert_eq!(*seen.borrow(), 0);
+    }
+
+    // --- rejifald/faber#57: memory.peak beside the sampled peak -------------
+
+    /// A probe whose `docker stats` samples top out at 5000 MiB while the cgroup's
+    /// own `memory.peak` saw an 8 GiB spike between two polls.
+    struct SpikeProbe;
+
+    impl super::UsageProbe for SpikeProbe {
+        async fn round(&self, usage: &mut super::Usage) {
+            super::latch(&mut usage.runner_peak_mib, 5_000);
+            let peak = super::parse_memory_peak("8589934592\n").unwrap();
+            super::latch(&mut usage.runner_cgroup_peak_mib, peak);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spike_between_polls_shows_in_memory_peak_not_the_sampled_peak() {
+        let mut usage = super::Usage::default();
+        super::UsageProbe::round(&SpikeProbe, &mut usage).await;
+        assert_eq!(
+            usage.runner_peak_mib,
+            Some(5_000),
+            "the sampled peak is as read"
+        );
+        assert_eq!(usage.runner_cgroup_peak_mib, Some(8_192));
+        assert_eq!(usage.dind_cgroup_peak_mib, None, "no dind, no reading");
+    }
+
+    #[test]
+    fn memory_peak_parses_to_mib_and_never_to_a_false_zero() {
+        use super::parse_memory_peak as p;
+        assert_eq!(p("1073741824\n"), Some(1024));
+        assert_eq!(p("0\n"), Some(0), "a real zero reading is a reading");
+        assert_eq!(p(""), None);
+        assert_eq!(p("\n"), None);
+        assert_eq!(p("max\n"), None);
+        assert_eq!(p("12 junk"), None);
+        assert_eq!(p("-5"), None);
+        assert_eq!(
+            p("18446744073709551615"),
+            Some(crate::untrusted::MAX_MEM_MIB)
+        );
     }
 
     // --- #63: a profile image's presence -----------------------------------

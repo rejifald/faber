@@ -5,7 +5,7 @@
 import type { Budget, ClassCap, DaemonState, Inflight, Outcome, SpeedHint } from '../popover/types';
 import { rowIdent } from '../popover/attention';
 import { dashboardAlarms } from './alarms';
-import type { JobClass, JobsView, PhaseId, PhaseSpread, RunFootprint, Spread } from './jobs';
+import type { JobClass, JobsRepo, JobsView, PhaseId, PhaseSpread, RunFootprint, Spread } from './jobs';
 
 /** The moment every fixture is read at. */
 export const NOW = Date.UTC(2026, 9, 28, 12, 0, 0);
@@ -89,8 +89,11 @@ const healthyBudget: Budget = {
     swap_total_mib: 4096,
     swap_rise_mib: 0,
     compressor_mib: 1024,
+    swapout_rate_mib_per_min: 0,
+    demand_mib: 6144,
     hold: null,
     encroaches: [],
+    light_extras: false,
   },
   cotenant: { mode: 'measured', floor_mib: 3072, latest_mib: 2048, latest_age_s: 10, peak_mib: 3400, history_s: 86400, reserve_mib: 3072, peak_binds: false },
   warnings: [],
@@ -110,6 +113,7 @@ const healthyBudget: Budget = {
     macos_cap: 2,
     macos_running: 0,
     macos_vm_mib: 8192,
+    macos_charged_mib: 0,
     linux_vm_mib: 20480,
     vms: [],
   },
@@ -247,7 +251,11 @@ export const full: DaemonState = {
     { profile: 'linux', image: 'registry.example/acme/runner:2.330.0', since_ms: ago(1800), cause: 'pull access denied' },
     { profile: 'macos', image: 'registry.example/acme/runner-mac:1', since_ms: ago(900), cause: 'manifest unknown' },
   ],
-  unqualified_images: [{ profile: 'linux', image: 'runner:latest', message: 'Profile linux pulls runner:latest from a Docker Hub user namespace because pull_unqualified_images is unstated' }],
+  unqualified_images: [
+    { profile: 'linux', field: 'image', image: 'owner/runner:latest', message: 'Profile linux pulls owner/runner:latest from a Docker Hub user namespace because pull_unqualified_images is unstated' },
+    { profile: 'linux', field: 'dind_image', image: 'owner/dind:27', message: 'profile linux: dind_image owner/dind:27 names no registry host, so Docker pulls it from Docker Hub' },
+    { profile: '', field: 'probe_image', image: 'owner/busybox', message: 'the autolimit probes and cache scans: [autolimit] probe_image owner/busybox names no registry host, so Docker pulls it from Docker Hub' },
+  ],
   runner_retirements: [
     { profile: 'linux', days_remaining: 2, urgent: true, runner_version: '2.330.0', cutoff: '2026-10-30', image: 'registry.example/acme/runner:2.330.0', job_id: 9001, seen_ms: ago(3600), message: 'actions/runner 2.330.0 stops on 2026-10-30 (2 days) for linux' },
     { profile: 'macos', days_remaining: 20, urgent: false, runner_version: '2.331.0', cutoff: '2026-11-17', image: null, job_id: 9002, seen_ms: ago(3600), message: 'actions/runner 2.331.0 stops on 2026-11-17 (20 days) for macos' },
@@ -352,6 +360,7 @@ export const full: DaemonState = {
       macos_cap: 2,
       macos_running: 2,
       macos_vm_mib: 8192,
+      macos_charged_mib: 16384,
       linux_vm_mib: 20480,
       vms: [{ kind: 'macos', slot: 1, state: 'in_service', stop_reason: null }, { kind: 'linux', slot: 0, state: 'stopped', stop_reason: 'guest_shutdown' }],
     },
@@ -517,6 +526,58 @@ const profilingClass: JobClass = {
   io_bytes: spread(80_000_000, 120_000_000, 4),
 };
 
+/** A repo whose jobs wait longer than they run: the flagged row. */
+const flaggedRepo: JobsRepo = {
+  repo: 'acme/api',
+  runs: 138,
+  profiling: false,
+  wait: spread(412_000, 1_680_000, 138),
+  run_time: spread(96_000, 240_000, 131),
+  jobs_per_run: spread(4, 7, 36),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'memory', ms: 41_000_000, share: 0.72 },
+  flagged: true,
+};
+
+/** A repo that runs longer than it waits: no flag, no word. */
+const calmRepo: JobsRepo = {
+  repo: 'acme/web',
+  runs: 212,
+  profiling: false,
+  wait: spread(8_000, 31_000, 212),
+  run_time: spread(280_000, 410_000, 212),
+  jobs_per_run: spread(2, 3, 104),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'cpu', ms: 2_300_000, share: 0.54 },
+  flagged: false,
+};
+
+/** A macOS repo whose older runs name no workflow run: those are counted, and its jobs per run is left out. */
+const unnamedRunsRepo: JobsRepo = {
+  repo: 'acme/mobile',
+  runs: 31,
+  profiling: false,
+  wait: spread(60_000, 420_000, 31),
+  run_time: spread(1_340_000, 1_620_000, 29),
+  jobs_per_run: spread(null, null, 0),
+  unnamed_runs: 31,
+  binding_gate: null,
+  flagged: false,
+};
+
+/** Too few runs to flag: its numbers show, though it waits longer than it runs. */
+const profilingRepo: JobsRepo = {
+  repo: 'owner/demo',
+  runs: 4,
+  profiling: true,
+  wait: spread(190_000, 240_000, 4),
+  run_time: spread(31_000, 44_000, 4),
+  jobs_per_run: spread(1, 1, 4),
+  unnamed_runs: 0,
+  binding_gate: { gate: 'memory', ms: 760_000, share: 1 },
+  flagged: false,
+};
+
 /** A week of four classes: one parked, one throttled, a macOS one and one still profiling. */
 export const jobsWeek: JobsView = {
   window_days: 7,
@@ -524,10 +585,11 @@ export const jobsWeek: JobsView = {
   to_ms: NOW,
   profiling_runs: 20,
   classes: [parkedClass, throttledClass, macosClass, profilingClass],
+  repos: [flaggedRepo, calmRepo, unnamedRunsRepo, profilingRepo],
 };
 
 /** A host with no recorded run in the window. */
-export const jobsEmpty: JobsView = { ...jobsWeek, classes: [] };
+export const jobsEmpty: JobsView = { ...jobsWeek, classes: [], repos: [] };
 
 /** One Docker run, every phase measured, with its steps. */
 export const runFootprint: RunFootprint = {

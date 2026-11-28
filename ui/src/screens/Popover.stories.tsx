@@ -131,8 +131,17 @@ export const MacosHeld: Story = { args: { snap: fx.macosHeld } };
 /** The session account is logged in and its VM supervisor agent is gone (#95): its own heading and the command that brings it back. */
 export const MacosAgentDown: Story = { args: { snap: fx.macosAgentDown } };
 
+/** The GitHub token is within 14 days of expiring (ADR-0027): one amber, dismissable row; the token still claims. */
+export const TokenExpiring: Story = { args: { snap: fx.tokenExpiring } };
+
 /** A class OOM-killed at the most faber grants unasked (ADR-0053): one red row naming it, the other counted. */
 export const OomHeld: Story = { args: { snap: fx.oomHeld } };
+
+/** The machine holds admission under memory pressure: the row says a job starts only when none is running. */
+export const MachineHeld: Story = { args: { snap: fx.machineHeld } };
+
+/** The same hold with `[host] machine_hold_light_extras` on: the row adds "(light jobs may join it)". */
+export const MachineHeldLightExtras: Story = { args: { snap: fx.machineHeldLight } };
 
 /** Pause pressed and refused: the reason shows in a status note beside it, until the next interaction. */
 export const ActionFailed: Story = {

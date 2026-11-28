@@ -157,14 +157,25 @@ func testBundlesAndLocks(_ t: Harness, _ scratch: Scratch) {
         }
         t.check("a refused clone leaves no destination", !pathExists(scratch.url.appendingPathComponent("never")))
 
-        // clonefile itself, on the temporary volume (APFS on every supported Mac).
+        // clonefile itself, on the temporary volume (APFS on every supported Mac), relative to
+        // the destination directory's descriptor.
         let src = try scratch.write(scratch.url.appendingPathComponent("clone-src"), Data("faber".utf8))
         let dst = scratch.url.appendingPathComponent("clone-dst")
+        let scratchFD = try openDirectory(scratch.url)
+        defer { close(scratchFD) }
         t.accepts("clonefile copies a file") {
-            try cloneFile(src, dst)
+            try cloneFile(src, into: scratchFD, name: "clone-dst", displayPath: dst.path)
             guard try Data(contentsOf: dst) == Data("faber".utf8) else { throw Failure("content differs") }
         }
-        t.refuses("clonefile refuses an existing destination", containing: "refusing to fall back") { try cloneFile(src, dst) }
+        t.refuses("clonefile refuses an existing destination", containing: "refusing to fall back") {
+            try cloneFile(src, into: scratchFD, name: "clone-dst", displayPath: dst.path)
+        }
+        let dangling = scratch.url.appendingPathComponent("clone-dangling")
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: scratch.url.appendingPathComponent("clone-nowhere"))
+        t.refuses("clonefile refuses a symlink at the destination", containing: "refusing to fall back") {
+            try cloneFile(src, into: scratchFD, name: "clone-dangling", displayPath: dangling.path)
+        }
+        t.check("... and does not write through it", !pathExists(scratch.url.appendingPathComponent("clone-nowhere")))
 
         // A golden image in the store is read-only (root:wheel 444); its per-job clone must be
         // writable by this account, or Virtualization cannot open the disk and aux storage.
@@ -172,7 +183,7 @@ func testBundlesAndLocks(_ t: Harness, _ scratch: Scratch) {
         _ = chmod(golden.path, 0o444)
         let jobCopy = scratch.url.appendingPathComponent("job-aux")
         t.accepts("a clone of a read-only file is this account's to write") {
-            try cloneWritable(golden, jobCopy)
+            try cloneWritable(golden, into: scratchFD, name: "job-aux", displayPath: jobCopy.path)
             var st = stat()
             guard lstat(jobCopy.path, &st) == 0 else { throw Failure("no clone") }
             guard st.st_mode & 0o777 == 0o600, st.st_uid == geteuid() else {
@@ -182,7 +193,11 @@ func testBundlesAndLocks(_ t: Harness, _ scratch: Scratch) {
         }
         var goldenSt = stat()
         t.check("the source stays read-only", lstat(golden.path, &goldenSt) == 0 && goldenSt.st_mode & 0o777 == 0o444)
-        t.refuses("cloneWritable refuses an existing destination", containing: "refusing to fall back") { try cloneWritable(golden, jobCopy) }
+        t.refuses("cloneWritable refuses an existing destination", containing: "refusing to fall back") {
+            try cloneWritable(golden, into: scratchFD, name: "job-aux", displayPath: jobCopy.path)
+        }
+
+        testCloneWrites(t, scratch, golden: golden)
 
         // Bundle files must be regular files, never symlinks.
         let linked = try scratch.dir("linked")
@@ -222,6 +237,139 @@ func testBundlesAndLocks(_ t: Harness, _ scratch: Scratch) {
         }
     } catch {
         t.check("bundle fixtures", false, "\(error)")
+    }
+}
+
+/// clone's writes and the check on the directory it writes into (#14). A real
+/// VZMacHardwareModel cannot be made on a CI runner, so the write step gets its bytes passed in;
+/// clone itself keeps loadHardwareModel as its precondition. `golden` is a read-only (0444) file.
+@MainActor
+private func testCloneWrites(_ t: Harness, _ scratch: Scratch, golden: URL) {
+    func names(_ url: URL) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).sorted() }
+    func mode(_ url: URL) -> mode_t? {
+        var st = stat()
+        return lstat(url.path, &st) == 0 ? st.st_mode : nil
+    }
+    do {
+        let root = try scratch.dir("clone-writes")
+        chmod(root.path, 0o700)
+        let srcDisk = try scratch.write(root.appendingPathComponent("src-disk"), Data("disk".utf8))
+        let hardwareModel = Data("hardware model".utf8)
+        let identifier = Data("identifier".utf8)
+
+        // A clone that succeeds.
+        let made = VMBundle(url: root.appendingPathComponent("made"))
+        t.accepts("a clone is written") {
+            try writeClone(made, disk: srcDisk, aux: golden, hardwareModel: hardwareModel, identifier: identifier)
+        }
+        var st = stat()
+        t.check("a clone's directory is this account's and 0700", lstat(made.url.path, &st) == 0
+            && st.st_mode & S_IFMT == S_IFDIR && st.st_mode & 0o7777 == 0o700 && st.st_uid == geteuid())
+        t.check("a clone holds the marker, disk, vz-aux, vz-hwmodel and vz-identifier and nothing else",
+                names(made.url) == ["disk", cloneMarkerName, "vz-aux", "vz-hwmodel", "vz-identifier"].sorted(),
+                names(made.url).joined(separator: ","))
+        t.check("a clone carries faber's marker", made.isMarkedClone)
+        t.check("the clone's disk is the source's", (try? Data(contentsOf: made.disk)) == Data("disk".utf8))
+        t.check("the clone's vz-aux is the source's", (try? Data(contentsOf: made.aux)) == Data("aux".utf8))
+        for file in [made.disk, made.aux] {
+            t.check("the clone's \(file.lastPathComponent) is a regular file, this account's, 0600",
+                    lstat(file.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o7777 == 0o600
+                        && st.st_uid == geteuid())
+        }
+        t.check("the clone's vz-hwmodel holds the bytes given", (try? Data(contentsOf: made.hardwareModelFile)) == hardwareModel)
+        t.check("the clone's vz-identifier holds the bytes given", (try? Data(contentsOf: made.identifierFile)) == identifier)
+        t.check("the source's aux stays read-only", mode(golden).map { $0 & 0o777 } == 0o444)
+
+        // An existing destination is refused and left as it was, a symlink included.
+        let existing = try scratch.dir("clone-writes/existing")
+        try scratch.write(existing.appendingPathComponent("keep"), Data("keep".utf8))
+        t.refuses("a clone into an existing directory is refused", containing: "already exists") {
+            try writeClone(VMBundle(url: existing), disk: srcDisk, aux: golden, hardwareModel: hardwareModel, identifier: identifier)
+        }
+        t.check("... and the directory is left as it was", names(existing) == ["keep"])
+        let linkDst = root.appendingPathComponent("link-dst")
+        try FileManager.default.createSymbolicLink(at: linkDst, withDestinationURL: existing)
+        t.refuses("a clone onto a symlink is refused", containing: "already exists") {
+            try writeClone(VMBundle(url: linkDst), disk: srcDisk, aux: golden, hardwareModel: hardwareModel, identifier: identifier)
+        }
+        t.check("... and the link and its target are left as they were",
+                mode(linkDst).map { $0 & S_IFMT } == S_IFLNK && names(existing) == ["keep"])
+
+        // The marker is written first; a later write that fails takes it and the directory away.
+        let cut = VMBundle(url: root.appendingPathComponent("cut"))
+        var order: [String] = []
+        var thereAtDisk: [String] = []
+        t.refuses("a clone whose later write fails is refused", containing: "cut short") {
+            try writeClone(cut, disk: srcDisk, aux: golden, hardwareModel: hardwareModel, identifier: identifier) { file in
+                order.append(file)
+                guard file == "disk" else { return }
+                thereAtDisk = names(cut.url)
+                throw Failure("cut short")
+            }
+        }
+        t.check("the marker is the first file written", order == [cloneMarkerName, "disk"], order.joined(separator: ","))
+        t.check("... and the only one there when the disk is cloned", thereAtDisk == [cloneMarkerName],
+                thereAtDisk.joined(separator: ","))
+        t.check("a clone cut short leaves no directory", !pathExists(cut.url))
+
+        let noAux = VMBundle(url: root.appendingPathComponent("no-aux"))
+        t.refuses("a clone whose vz-aux cannot be cloned is refused", containing: "refusing to fall back") {
+            try writeClone(noAux, disk: srcDisk, aux: root.appendingPathComponent("absent-aux"),
+                           hardwareModel: hardwareModel, identifier: identifier)
+        }
+        t.check("... and leaves no directory", !pathExists(noAux.url))
+        t.check("... and the source disk is untouched", (try? Data(contentsOf: srcDisk)) == Data("disk".utf8))
+
+        // The check on the directory written into, on its own, so a swap needs no race: what is
+        // refused is neither written into nor removed.
+        let rootFD = try openDirectory(root)
+        defer { close(rootFD) }
+        let target = try scratch.dir("clone-writes/target")
+        chmod(target.path, 0o700)
+        try scratch.write(target.appendingPathComponent("sentinel"))
+        let swapped = root.appendingPathComponent("swapped-link")
+        try FileManager.default.createSymbolicLink(at: swapped, withDestinationURL: target)
+        t.refuses("a symlink in the new bundle's place is refused", containing: "symlink") {
+            _ = try openNewBundleDirectory(in: rootFD, name: "swapped-link", displayPath: swapped.path)
+        }
+        t.check("... and it and its target are left as they were",
+                mode(swapped).map { $0 & S_IFMT } == S_IFLNK && names(target) == ["sentinel"])
+        let open = try scratch.dir("clone-writes/open")
+        chmod(open.path, 0o755)
+        try scratch.write(open.appendingPathComponent("sentinel"))
+        t.refuses("a new bundle directory with mode 755 is refused", containing: "expected 700") {
+            _ = try openNewBundleDirectory(in: rootFD, name: "open", displayPath: open.path)
+        }
+        t.check("... and left as it was", names(open) == ["sentinel"] && mode(open).map { $0 & 0o7777 } == 0o755)
+        t.accepts("a new bundle directory of this account's, 0700, is accepted") {
+            close(try openNewBundleDirectory(in: rootFD, name: "target", displayPath: target.path))
+        }
+        var other = stat()
+        other.st_mode = S_IFDIR | 0o700
+        other.st_uid = geteuid() &+ 1
+        t.refuses("a new bundle directory with another owner is refused", containing: "owned by uid") {
+            try checkNewBundleDirectory(other, euid: geteuid(), path: "/b")
+        }
+        other.st_uid = geteuid()
+        other.st_mode = S_IFLNK | 0o700
+        t.refuses("a symlink is not a new bundle directory", containing: "not a directory") {
+            try checkNewBundleDirectory(other, euid: geteuid(), path: "/b")
+        }
+        other.st_mode = S_IFDIR | 0o1700
+        t.refuses("a new bundle directory with extra mode bits is refused", containing: "expected 700") {
+            try checkNewBundleDirectory(other, euid: geteuid(), path: "/b")
+        }
+
+        // The identifier a clone gets: the source's when kept, else a fresh one.
+        let idSource = VMBundle(url: try scratch.dir("clone-writes/id-source"))
+        let original = VZMacMachineIdentifier().dataRepresentation
+        try scratch.write(idSource.identifierFile, original)
+        t.check("keepIdentifier keeps the source's identifier", (try? cloneIdentifier(idSource, keep: true)) == original)
+        let fresh = try cloneIdentifier(idSource, keep: false)
+        t.check("a clone gets a fresh identifier otherwise",
+                fresh != original && VZMacMachineIdentifier(dataRepresentation: fresh) != nil)
+    } catch {
+        t.check("clone write fixtures", false, "\(error)")
     }
 }
 

@@ -49,6 +49,11 @@ const text = (a) => a.parts.map((p) => (typeof p === 'string' ? p : (p.strong ??
 // --- (a) each trigger of the inline page, alone -------------------------------------------------
 
 const mm = (granted, opted) => ({ granted_not_opted_in: granted, opted_in_not_granted: opted });
+test('an expiring token is listed once, though the popover rows are composed in', () => {
+  const s = cred({ status: 'expiring', reason: 'expires in 5 days' });
+  assert.equal(keys(s).filter((k) => k === 'credential-expiring').length, 1);
+});
+
 const TRIGGERS = [
   ['credential missing', () => cred({ status: 'missing', reason: 'no token stored' }), 'credential-missing', 'bad'],
   ['credential invalid', () => cred({ status: 'invalid', reason: 'GitHub refused it' }), 'credential-invalid', 'bad'],
@@ -74,6 +79,8 @@ const TRIGGERS = [
   ['dind label rule off', () => with_({ dind_label_rule: 'off' }), 'dind-rule', 'warn'],
   ['dind label rule unstated', () => with_({ dind_label_rule: 'unstated' }), 'dind-rule', 'warn'],
   ['unqualified image', () => with_({ unqualified_images: [{ profile: 'linux', image: 'runner:latest', message: 'pulls from a user namespace' }] }), 'unqualified:linux', 'warn'],
+  ['unqualified dind image', () => with_({ unqualified_images: [{ profile: 'linux', field: 'dind_image', image: 'owner/dind:27', message: 'pulls from a user namespace' }] }), 'unqualified:linux:dind_image', 'warn'],
+  ['unqualified probe image', () => with_({ unqualified_images: [{ profile: '', field: 'probe_image', image: 'owner/busybox', message: 'pulls from a user namespace' }] }), 'unqualified::probe_image', 'warn'],
   [
     'git mirror blocked',
     () => with_({ git_mirrors: [{ repo: 'acme/api', blocked: 'is held by an unlabelled volume' }] }),
@@ -110,6 +117,19 @@ for (const [name, make, key, sev] of TRIGGERS) {
     assert.deepEqual(only(make()), [[key, sev]]);
   });
 }
+
+test('a profile whose image and dind image are both unqualified gets two distinct notes', () => {
+  const s = with_({
+    unqualified_images: [
+      { profile: 'linux', field: 'image', image: 'owner/runner:1', message: 'm' },
+      { profile: 'linux', field: 'dind_image', image: 'owner/dind:27', message: 'm' },
+    ],
+  });
+  assert.deepEqual(keys(s), ['unqualified:linux', 'unqualified:linux:dind_image']);
+  const [img, dind] = run(s);
+  assert.notEqual(text(img), text(dind));
+  assert.match(text(dind), /dind image: linux/);
+});
 
 // The same shape, through the popover's producers: still alarms, with the popover's keys and tones.
 const PASS_THROUGH = [
@@ -263,6 +283,8 @@ test('the full fixture raises every dashboard alarm once, worst first', () => {
     'missing:linux:registry.example/acme/runner:2.330.0',
     'missing:macos:registry.example/acme/runner-mac:1',
     'unqualified:linux',
+    'unqualified:linux:dind_image',
+    'unqualified::probe_image',
     'git-mirror:acme/web',
     'git-mirror:acme/api',
     'mirror-down',
