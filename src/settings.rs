@@ -2251,7 +2251,11 @@ mod tests {
         let baseline = cfg();
         let mut off = baseline.clone();
         off.macos_vm.count = Some(0);
-        assert_eq!(off.validate(), baseline.validate(), "count = 0 adds no error");
+        assert_eq!(
+            off.validate(),
+            baseline.validate(),
+            "count = 0 adds no error"
+        );
         assert_eq!(pending_restart(&baseline, &off), vec!["macos_vm"]);
         let mut linux = baseline.clone();
         linux.linux_vm.enabled = Some(false);
