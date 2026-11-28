@@ -371,7 +371,12 @@ sooner each, since resuming waited 5 flat minutes and now waits 2.
 - **Removing the swap gate.** It is the only machine signal on Linux, and under
   `normal` it still sees a machine paging before the kernel's level moves.
 - **A different signal now.** Swap *used* is a weak signal on macOS, which
-  rarely gives swap files back. Gating on the rate of pageouts and swapouts, with
-  `kern.memorystatus_level`, needs a new probe; it is tracked as its own issue.
+  rarely gives swap files back. The signal that tracks the cost is the rate of
+  swap-outs. It is being observed: the machine reading carries the swap-out
+  counter, `/api/state` shows the rate beside the swap gate, and a `machine` audit
+  line records it at each change of pressure level and swap hold, so a host's own
+  log can choose thresholds. Nothing gates on it yet; the gate and its thresholds
+  are a later amendment. `kern.memorystatus_level` is dropped: it is not
+  available memory.
 
 Absent or `0` `keep_*` keys still build no gate, so they behave as before.
