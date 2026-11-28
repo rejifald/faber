@@ -6,7 +6,9 @@ import { Pipe } from '../blocks/Pipe';
 import { Panel } from '../blocks/Panel';
 import {
   classSegments,
+  coverage,
   fmtBytes,
+  fmtCount,
   fmtCores,
   fmtMs,
   fmtShare,
@@ -16,6 +18,7 @@ import {
   PHASE_LABEL,
   WINDOWS,
   type JobClass,
+  type JobsRepo,
   type JobsView,
   type WindowDays,
 } from '../dashboard/jobs';
@@ -53,6 +56,15 @@ const COLUMNS: DataTableColumn[] = [
   { key: 'io', header: 'Bytes moved', width: 'tight', align: 'end', mono: true },
 ];
 
+const REPO_COLUMNS: DataTableColumn[] = [
+  { key: 'repo', header: 'Repository' },
+  { key: 'runs', header: 'Runs', width: 'tight', align: 'end', mono: true },
+  { key: 'wait', header: 'Admission wait', width: 'tight', align: 'end', mono: true },
+  { key: 'runTime', header: 'Run time', width: 'tight', align: 'end', mono: true },
+  { key: 'jobsPerRun', header: 'Jobs per run', width: 'tight', align: 'end', mono: true },
+  { key: 'gate', header: 'Binding gate', width: 'tight', align: 'end' },
+];
+
 const faint = (text: string) => <span className="text-faint">{text}</span>;
 
 /** A lower bound from the last sample: "≥ 1.2 GB", or "not measured". A zero is exactly zero. */
@@ -75,6 +87,52 @@ function parkedText(c: JobClass) {
       {c.top_gate && <span className="text-caption font-sans text-faint">{gateName(c.top_gate.gate)}</span>}
     </span>
   );
+}
+
+/** A figure with, under it, how many of the repo's runs it covers when that is not all of them. */
+function measured(text: string, note: string | null, unmeasured: boolean) {
+  return (
+    <span className="flex flex-col items-end">
+      <span className={unmeasured ? 'text-faint' : undefined}>{text}</span>
+      {note && <span className="text-caption font-sans text-faint">{note}</span>}
+    </span>
+  );
+}
+
+function repoRowOf(r: JobsRepo, threshold: number): DataTableRow {
+  return {
+    key: r.repo,
+    // Amber is the flag and nothing else: an unflagged repo carries no tone and no word.
+    tone: r.flagged ? 'amber' : undefined,
+    cells: {
+      repo: (
+        <span className="flex min-w-0 flex-col">
+          <span className="flex min-w-0 items-center gap-sm">
+            <span className="truncate font-mono text-fg">{r.repo}</span>
+            {r.profiling && <StatusBadge tone="neutral">Profiling</StatusBadge>}
+          </span>
+          {r.flagged && <span className="text-caption text-amber">Its jobs wait longer than they run. Folding them into fewer jobs is the lever.</span>}
+          {r.profiling && <span className="text-caption text-faint">fewer than {threshold} runs: not flagged</span>}
+        </span>
+      ),
+      runs: r.runs,
+      wait: measured(fmtSpread(r.wait, fmtMs), coverage(r.wait, r.runs), r.wait.median === null),
+      runTime: measured(fmtSpread(r.run_time, fmtMs), coverage(r.run_time, r.runs), r.run_time.median === null),
+      jobsPerRun: measured(
+        fmtCount(r.jobs_per_run),
+        r.unnamed_runs > 0 ? `${r.unnamed_runs} of ${r.runs} runs name no workflow run` : null,
+        r.jobs_per_run.median === null,
+      ),
+      gate: r.binding_gate ? (
+        <span className="flex flex-col items-end">
+          <span>{gateName(r.binding_gate.gate)}</span>
+          <span className="text-caption text-faint">{fmtShare(r.binding_gate.share)} of the wait</span>
+        </span>
+      ) : (
+        faint('no wait recorded')
+      ),
+    },
+  };
 }
 
 function detailItems(c: JobClass): KeyValueItem[] {
@@ -151,7 +209,7 @@ function rowOf(c: JobClass, threshold: number): DataTableRow {
  * shown as profiling and sorts last. Anything not measured says so; it is never drawn as zero.
  *
  * @useWhen the dashboard's `/jobs` view, inside the Dashboard shell.
- * @states busy, loading, empty, failed, profiling class, macOS class, stale
+ * @states busy, loading, empty, failed, profiling class, macOS class, stale, flagged repository, profiling repository, runs with no workflow run
  */
 export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsProps) {
   const [days, setDays] = useState<WindowDays>(initialDays);
@@ -193,6 +251,25 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
         Ranked by total wall time. Open a class for each phase’s p90 and its resources. Throttled time and bytes are lower bounds: the last
         sample is taken before a container exits.
       </p>
+      {view && view.repos.length > 0 && (
+        <section aria-labelledby="jobs-repositories" className="flex flex-col gap-sm">
+          <h2 id="jobs-repositories" className="text-small font-medium text-fg">
+            Repositories
+          </h2>
+          <p className="text-small text-muted">
+            What each repository’s jobs waited for admission, beside how long they ran. A repository is flagged when its median wait is more than its median
+            run time, from {view.profiling_runs} runs.
+          </p>
+          <div className="overflow-x-auto rounded-lg border border-border bg-surface py-md">
+            <DataTable
+              caption="Repositories by admission wait and run time"
+              columns={REPO_COLUMNS}
+              rows={view.repos.map((r) => repoRowOf(r, view.profiling_runs))}
+              empty={`No run finished in the last ${view.window_days} days.`}
+            />
+          </div>
+        </section>
+      )}
       <section className="overflow-x-auto rounded-lg border border-border bg-surface py-md">
         {read.status === 'loading' ? (
           <p role="status" className="px-lg py-md text-small text-muted">
