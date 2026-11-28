@@ -39,7 +39,10 @@
 //! record stands in for a judgement, as far as it holds under the mode in
 //! force and only until there is one ([`Act::Stands`]). With no record and no
 //! hook in sight, the watch did not see the job start, and under an allow
-//! outcome it cannot say the hook never ran ([`Act::NotWatched`]).
+//! outcome it cannot say the hook never ran ([`Act::NotWatched`]). A watch
+//! begun at the mint that could not read its container for a hook deadline
+//! while the job may have started did not see it start either
+//! ([`Act::Unreadable`]).
 
 use std::time::Duration;
 
@@ -507,11 +510,20 @@ pub enum Act {
     /// it stands for now ([`Passed::holds`]). The job runs on, and the watch
     /// goes on looking for a judgement ([`LATE_SEARCH_EVERY`]).
     Stands(Passed),
-    /// Record that the job on an adopted runner started while faber was not
-    /// watching: no hook was seen and nothing says one let the job through,
-    /// under an allow outcome on a host that records. It runs unverified. Not
-    /// a hook fault: faber cannot show that its hook never ran.
+    /// Record that the job started while faber was not watching: on a runner
+    /// adopted mid-job, or one whose container faber could not read for a hook
+    /// deadline before it saw a hook ([`Act::Unreadable`]). No hook was seen
+    /// and nothing says one let the job through, under an allow outcome on a
+    /// host that records. It runs unverified. Not a hook fault: faber cannot
+    /// show that its hook never ran.
     NotWatched,
+    /// Record that faber could not read the runner's container for this long,
+    /// at least one hook deadline: from the last pass that read it to the
+    /// pass that read it again. Said once per such stretch, when it ends, so
+    /// a failing `docker top` stays visible. A stretch before the watch first
+    /// saw a hook, while the job may have started, makes the watch one that
+    /// did not watch the job start ([`Act::NotWatched`]).
+    Unreadable(Duration),
     /// Record that a job faber let run without a fresh judgement
     /// ([`Act::Stands`], [`Act::NotWatched`]) has been judged after all, and
     /// the gate allows it.
@@ -652,6 +664,17 @@ pub struct Watch {
     /// Whether the watch was begun on a runner found running
     /// ([`Self::adopted`]): it did not see the job start.
     adopted: bool,
+    /// The last pass that could read the container, and, while passes cannot
+    /// ([`Seen::Unknown`]), when the stretch they make began: the last pass
+    /// that read it, or the first that could not where none did.
+    last_read: Option<u64>,
+    unread_since: Option<u64>,
+    /// Whether the container could not be read for at least one hook
+    /// deadline before this watch first saw a hook, with no pass since that
+    /// showed the worker not yet running. The job may have started, and its
+    /// hook waited and left, while faber could not see: the watch did not see
+    /// the job start ([`Self::unwatched`]).
+    blind_at_start: bool,
     /// The latest pass, before this watch first saw a hook waiting, in which
     /// the runner had none: its container was not running yet, or ran with
     /// no hook waiting. A hook seen later started after it, which is the one
@@ -697,6 +720,9 @@ impl Watch {
             started: false,
             passed: None,
             adopted: false,
+            last_read: None,
+            unread_since: None,
+            blind_at_start: false,
             hook_absent_at: None,
             late: false,
         }
@@ -830,6 +856,44 @@ impl Watch {
         if self.ended {
             return Vec::new();
         }
+        let mut acts = self.note_read(now, seen, deadlines);
+        acts.extend(self.decide(now, seen, deadlines, on_bypass));
+        acts
+    }
+
+    /// Keep track of the passes that could not read the container. A pass
+    /// that can ends their stretch, and a stretch of at least one hook
+    /// deadline is said ([`Act::Unreadable`]).
+    fn note_read(&mut self, now: u64, seen: Seen, deadlines: &JobStartDeadlines) -> Vec<Act> {
+        if seen == Seen::Unknown {
+            let from = self.last_read.unwrap_or(now);
+            self.unread_since.get_or_insert(from);
+            return Vec::new();
+        }
+        self.last_read = Some(now);
+        let Some(since) = self.unread_since.take() else {
+            return Vec::new();
+        };
+        let unread = Duration::from_millis(now.saturating_sub(since));
+        if unread < deadlines.hook {
+            return Vec::new();
+        }
+        if self.hook_since.is_none() {
+            // A hook that started after the last pass that read the
+            // container could have waited out its deadline and left unseen.
+            self.blind_at_start = true;
+        }
+        vec![Act::Unreadable(unread)]
+    }
+
+    /// [`Self::step`], once what this pass could read is noted.
+    fn decide(
+        &mut self,
+        now: u64,
+        seen: Seen,
+        deadlines: &JobStartDeadlines,
+        on_bypass: OnBypass,
+    ) -> Vec<Act> {
         let top = match seen {
             Seen::Gone => {
                 // Before its container first ran, absent is not yet started.
@@ -837,8 +901,9 @@ impl Watch {
                 if self.started || self.kill {
                     self.ended = true;
                 } else {
-                    // No container yet, so no hook either.
+                    // No container yet, so no hook either, and no job.
                     self.note_no_hook(now);
+                    self.blind_at_start = false;
                 }
                 return Vec::new();
             }
@@ -860,8 +925,10 @@ impl Watch {
 
         if !top.worker {
             if self.worker_since.is_none() {
-                // Not assigned yet: nothing to do.
+                // Not assigned yet: nothing to do. A job that starts after
+                // this pass starts where faber can see it.
                 self.note_no_hook(now);
+                self.blind_at_start = false;
                 return acts;
             }
             // The worker went. Either the job ran to its end after an allow, or
@@ -1141,8 +1208,12 @@ impl Watch {
     /// at its deadline. faber can then show no hook fault: the hook may have
     /// waited and left while nobody watched. Under a refuse outcome the hook
     /// would have stopped the job, so a job still running there is one.
+    ///
+    /// A watch did not see its job start when it was begun on a running
+    /// runner, or could not read its container for a hook deadline before
+    /// it saw any hook ([`Self::blind_at_start`]).
     fn unwatched(&self) -> bool {
-        self.adopted
+        (self.adopted || self.blind_at_start)
             && self.hook_since.is_none()
             && self.passed.is_none()
             && self.outcome == DeadlineOutcome::Allow
@@ -2033,6 +2104,162 @@ mod tests {
                     why: NEVER_SEEN
                 }
             ]
+        );
+    }
+
+    /// A watch begun at the mint that could not read its container for a
+    /// whole hook deadline, before it saw any hook, did not see its job start:
+    /// the hook may have waited and let the job run while faber could not
+    /// see. It is then an unwatched job exactly as an adopted one is. The
+    /// stretch it could not read is said once, when it ends. A shorter one
+    /// changes nothing, and so does one after which faber saw the worker not
+    /// yet running: the job started where faber could see it.
+    #[test]
+    fn a_watch_blind_for_a_hook_deadline_did_not_watch_its_job_start() {
+        let d = deadlines();
+        let refuse = StartDecision::Refuse(Reason::Author);
+        let fault = |stop| Act::HookFault {
+            stop,
+            why: NEVER_SEEN,
+        };
+        // Read at 0 before its container runs, unreadable until `back`, and
+        // from then on the worker with no hook. Its search deadline is a
+        // minute after `back`, when the worker is first seen.
+        let blind_until = |w: &mut Watch, back: u64, verdict, mode| -> Vec<Act> {
+            let mut acts = w.step(0, Seen::Gone, &d, mode);
+            for now in (2_000..back).step_by(2_000) {
+                acts.extend(w.step(now, Seen::Unknown, &d, mode));
+            }
+            acts.extend(w.step(back, top(true, false), &d, mode));
+            if let Some(decision) = verdict {
+                w.judge(judged(decision));
+            }
+            for now in [back + 2_000, back + 60_000, back + 62_000] {
+                acts.extend(w.step(now, top(true, false), &d, mode));
+            }
+            acts
+        };
+        let unread = Act::Unreadable(Duration::from_secs(90));
+
+        // Under `record` with an allow outcome: not watched, no hook fault.
+        let mut w = watch(DeadlineOutcome::Allow);
+        assert_eq!(
+            blind_until(&mut w, 90_000, Some(StartDecision::Allow), OnBypass::Record),
+            vec![unread.clone(), Act::Search { wide: false }, Act::NotWatched]
+        );
+        assert!(w.ended());
+
+        // Not judged by the search deadline: it runs on and is looked at
+        // again, then ends as an adopted one does.
+        let mut w = watch(DeadlineOutcome::Allow);
+        assert_eq!(
+            blind_until(&mut w, 90_000, None, OnBypass::Record),
+            vec![unread.clone(), Act::Search { wide: false }, Act::NotWatched]
+        );
+        assert!(w.late() && !w.ended());
+        let mut allowed = w.clone();
+        allowed.judge(judged(StartDecision::Allow));
+        assert_eq!(
+            allowed.step(154_000, top(true, false), &d, OnBypass::Record),
+            vec![Act::Recovered]
+        );
+        assert!(allowed.ended());
+        w.judge(judged(refuse));
+        assert_eq!(
+            w.step(154_000, top(true, false), &d, OnBypass::Record),
+            vec![Act::StoppedAfterStart(StopWhy::NotWatched), Act::Kill]
+        );
+
+        // Under `enforce` with an allow outcome: stopped at the search
+        // deadline as not watched, whatever faber makes of the job.
+        for verdict in [None, Some(StartDecision::Allow), Some(refuse)] {
+            let mut w = watch(DeadlineOutcome::Allow);
+            assert_eq!(
+                blind_until(&mut w, 90_000, verdict, OnBypass::Enforce),
+                vec![
+                    unread.clone(),
+                    Act::Search { wide: false },
+                    Act::StoppedAfterStart(StopWhy::NotWatched),
+                    Act::Kill,
+                    Act::Kill,
+                ],
+                "{verdict:?}"
+            );
+        }
+
+        // Under a refuse outcome the hook would have stopped the job: a hook
+        // fault, as before, in either mode.
+        for mode in [OnBypass::Record, OnBypass::Enforce] {
+            let mut w = watch(DeadlineOutcome::Refuse);
+            let acts = blind_until(&mut w, 90_000, Some(StartDecision::Allow), mode);
+            assert_eq!(acts[0], unread, "{mode:?}");
+            assert!(acts.contains(&fault(mode == OnBypass::Enforce)), "{acts:?}");
+        }
+
+        // Blind for less than a hook deadline: nothing said of it, and the
+        // watch saw the job start.
+        let mut w = watch(DeadlineOutcome::Allow);
+        assert_eq!(
+            blind_until(&mut w, 88_000, Some(StartDecision::Allow), OnBypass::Record),
+            vec![Act::Search { wide: false }, fault(false)]
+        );
+
+        // Blind for a hook deadline, then the container runs with no worker
+        // yet: the job starts after that, where faber can see it.
+        let mut w = watch(DeadlineOutcome::Allow);
+        let mut acts = w.step(0, Seen::Gone, &d, OnBypass::Record);
+        for now in (2_000..90_000).step_by(2_000) {
+            acts.extend(w.step(now, Seen::Unknown, &d, OnBypass::Record));
+        }
+        acts.extend(w.step(90_000, top(false, false), &d, OnBypass::Record));
+        acts.extend(w.step(92_000, top(true, false), &d, OnBypass::Record));
+        w.judge(judged(StartDecision::Allow));
+        for now in [94_000, 152_000, 154_000] {
+            acts.extend(w.step(now, top(true, false), &d, OnBypass::Record));
+        }
+        assert_eq!(
+            acts.into_iter()
+                .filter(|a| !matches!(a, Act::Search { .. }))
+                .collect::<Vec<_>>(),
+            vec![unread.clone(), fault(false)]
+        );
+
+        // A hook first seen after the stretch is served, and one that then
+        // leaves is R1's: faber saw the runner without one more than a hook
+        // deadline before, so it cannot place the hook's start. A pass it
+        // could not read is no sight of "no hook".
+        let mut w = watch(DeadlineOutcome::Allow);
+        w.step(0, Seen::Gone, &d, OnBypass::Record);
+        for now in (2_000..100_000).step_by(2_000) {
+            w.step(now, Seen::Unknown, &d, OnBypass::Record);
+        }
+        assert_eq!(
+            w.step(100_000, top(true, true), &d, OnBypass::Record),
+            vec![
+                Act::Unreadable(Duration::from_secs(100)),
+                Act::Search { wide: false }
+            ]
+        );
+        assert_eq!(
+            w.step(150_000, top(true, false), &d, OnBypass::Record)
+                .into_iter()
+                .filter(|a| !matches!(a, Act::Search { .. }))
+                .collect::<Vec<_>>(),
+            vec![Act::RanUnverified]
+        );
+
+        // A stretch after the hook was seen is said, and changes nothing.
+        let mut w = watch(DeadlineOutcome::Allow);
+        w.step(0, top(true, true), &d, OnBypass::Record);
+        for now in (2_000..96_000).step_by(2_000) {
+            w.step(now, Seen::Unknown, &d, OnBypass::Record);
+        }
+        assert_eq!(
+            w.step(96_000, top(true, false), &d, OnBypass::Record)
+                .into_iter()
+                .filter(|a| !matches!(a, Act::Search { .. } | Act::Unverified))
+                .collect::<Vec<_>>(),
+            vec![Act::Unreadable(Duration::from_secs(96)), Act::RanUnverified]
         );
     }
 
