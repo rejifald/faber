@@ -4072,6 +4072,8 @@ impl Orchestrator {
             label: run.label.map(str::to_string),
             mem_peak_runner_mib: report.runner_peak_mib,
             mem_peak_dind_mib: report.dind_peak_mib,
+            mem_cgroup_peak_runner_mib: report.runner_cgroup_peak_mib,
+            mem_cgroup_peak_dind_mib: report.dind_cgroup_peak_mib,
             // `oom` stays the collapsed either-container boolean that replay and
             // every historical line depend on; the two below say *which*, which is
             // what makes a peak/OOM pair readable after the fact.

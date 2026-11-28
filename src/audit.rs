@@ -90,6 +90,15 @@ pub struct Record {
     /// Observed dind-container memory peak (MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_peak_dind_mib: Option<u64>,
+    /// The runner cgroup's own `memory.peak` (MiB), page cache included
+    /// (`outcome` records only; rejifald/faber#57). Measurement beside
+    /// `mem_peak_runner_mib`, which stays the sampled `docker stats` peak the
+    /// learner reads. Omitted when the file was never readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_runner_mib: Option<u64>,
+    /// The dind cgroup's `memory.peak` (MiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_dind_mib: Option<u64>,
     /// Whether *either* container was OOM-killed (a censored peak → force-bump).
     ///
     /// Kept as-is now that `oom_runner`/`oom_dind` record the two separately: it is
@@ -337,6 +346,8 @@ impl Record {
             label: None,
             mem_peak_runner_mib: None,
             mem_peak_dind_mib: None,
+            mem_cgroup_peak_runner_mib: None,
+            mem_cgroup_peak_dind_mib: None,
             oom: None,
             oom_runner: None,
             oom_dind: None,
@@ -1461,6 +1472,43 @@ mod tests {
         assert_eq!(replayed.len(), 1, "only the learned outcome is replayed");
         assert_eq!(replayed[0].class, "o/r::1::build");
         assert_eq!(replayed[0].mem_peak_runner_mib, Some(900));
+    }
+
+    #[tokio::test]
+    async fn the_cgroup_peak_rides_the_outcome_line_and_old_lines_replay() {
+        let dir = TempDir::new();
+        let audit = Audit::at(dir.path.join("audit.jsonl"));
+        let read = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            mem_cgroup_peak_runner_mib: Some(1_400),
+            mem_cgroup_peak_dind_mib: Some(60),
+            ..rec(1)
+        };
+        // Neither file readable: the keys are absent, not null or zero.
+        let unread = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            ..rec(2)
+        };
+        for r in [&read, &unread] {
+            audit.append(r).await.expect("append");
+        }
+        let text = std::fs::read_to_string(&audit.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("\"mem_cgroup_peak_runner_mib\":1400"));
+        assert!(lines[0].contains("\"mem_cgroup_peak_dind_mib\":60"));
+        assert!(!lines[1].contains("mem_cgroup_peak"));
+
+        // A line written before the fields existed still replays, learner fields intact.
+        let old = r#"{"ts_ms":1,"kind":"outcome","job_id":3,"class":"o/r::1::build","mem_peak_runner_mib":700}"#;
+        std::fs::write(&audit.path, format!("{old}\n{}\n", lines[0])).unwrap();
+        let replayed = audit.replay_outcomes();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].mem_peak_runner_mib, Some(700));
+        assert_eq!(replayed[1].mem_peak_runner_mib, Some(900));
     }
 
     #[tokio::test]
