@@ -3123,6 +3123,7 @@ impl Orchestrator {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: now_ms().saturating_sub(started_ms),
+                    own: None,
                 },
                 &report,
             )
@@ -3938,6 +3939,12 @@ impl Orchestrator {
             }
         };
         let job = job.unwrap_or_default();
+        // What admission would debit for the class the sample went to, now that
+        // the run's own sample is learned (ADR-0066 §1).
+        let taken = run
+            .class
+            .zip(run.own)
+            .map(|(class, own)| own.taken(&self.limiter, class));
         let mut footprint = Footprint {
             queued_ms: job.queued_ms,
             seen_ms: timeline.seen_ms,
@@ -3949,6 +3956,12 @@ impl Orchestrator {
             skewed: None,
             steps: job.steps,
             cpu_reserved_mcpu: timeline.reserved_mcpu,
+            mem_reserved_mib: timeline.reserved_mib,
+            mem_limit_runner_mib: (report.applied_runner_mib > 0)
+                .then_some(report.applied_runner_mib),
+            mem_limit_dind_mib: (report.applied_dind_mib > 0).then_some(report.applied_dind_mib),
+            mem_taken_mib: taken.map(|t| t.mib),
+            cpu_taken_mcpu: taken.map(|t| t.mcpu),
             cpu_throttled_runner_usec: report.runner_throttled_usec,
             cpu_throttled_dind_usec: report.dind_throttled_usec,
             io_runner: report.runner_io,
@@ -6248,6 +6261,7 @@ fn spawn_adopted(
                 // Measured from the container's start, not from adoption, so the
                 // record says how long the job actually took.
                 duration_ms: now_ms().saturating_sub(a.started_ms.min(start)),
+                own: None,
             },
             &report,
         )
@@ -6352,6 +6366,7 @@ fn spawn_provision(
         let mut label;
         // The job GitHub actually dispatched to this runner, when it wasn't ours.
         let mut executed = None;
+        let mut own = None;
         if matches!(backend, Backend::Docker(_)) {
             let profile_name = orch.cfg.profiles[profile_idx].name.clone();
             // ADR-0026 §Consequences: a daemon only for a job that asks for
@@ -6591,6 +6606,7 @@ fn spawn_provision(
             // per-container worst case, while the reservation is aggregate and
             // dispatch is a permutation over the cohort — see `Limiter::sizing_for`.
             let reservation = with_services(orch.limiter.reservation_for(&key, dind), &backend);
+            own = OwnLaunch::of(&backend);
             // Admission can block a long time under budget pressure. If the claim is
             // reclaimed while we wait here — still parked, no container — bail before
             // spending a reservation or spawning a doomed runner. Dropping the
@@ -6730,7 +6746,7 @@ fn spawn_provision(
             {
                 let mut f = footprint.lock().unwrap();
                 f.admitted_ms = Some(start + wait_ms);
-                f.reserved_mcpu = Some(reservation.mcpu);
+                f.note_reservation(&reservation);
             }
             // Won admission at the very instant drain began: bail before spawning a
             // container. Still parked here — no runner to orphan — so release
@@ -7016,6 +7032,7 @@ fn spawn_provision(
                 wait_ms,
                 parked: &parked,
                 duration_ms: now_ms().saturating_sub(start),
+                own,
             },
             &report,
         )
@@ -9131,6 +9148,37 @@ struct Finished<'a> {
     parked: &'a Parked,
     /// Claim → finish, `wait_ms` included.
     duration_ms: u64,
+    /// What the runner was launched with, for the debit a taken class would
+    /// carry. `None` for a run this process did not start (an adoption) and for
+    /// a macOS VM, whose line then omits the taken figures.
+    own: Option<OwnLaunch>,
+}
+
+/// What a runner was launched with that a class's debit depends on: its dind
+/// grant and the memory its own per-job services hold (ADR-0066 §1).
+#[derive(Debug, Clone, Copy)]
+struct OwnLaunch {
+    dind: bool,
+    services_mib: u64,
+}
+
+impl OwnLaunch {
+    fn of(backend: &Backend) -> Option<Self> {
+        match backend {
+            Backend::Docker(d) => Some(Self {
+                dind: d.dind.granted(),
+                services_mib: services_of(backend).per_job_mib(),
+            }),
+            Backend::MacosVm(_) => None,
+        }
+    }
+
+    /// What admission would debit for `class` for this runner as it was launched.
+    fn taken(self, limiter: &Limiter, class: &str) -> Reservation {
+        let mut r = limiter.reservation_for(class, self.dind);
+        r.mib = r.mib.saturating_add(self.services_mib);
+        r
+    }
 }
 
 /// The human label for a job: `repo · workflow · job`. One shape, one function,
@@ -15380,6 +15428,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -15419,6 +15468,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -15455,6 +15505,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -15510,6 +15561,7 @@ pub(crate) mod tests {
             wait_ms: 10_000,
             parked: &NOT_PARKED,
             duration_ms: 90_000,
+            own: None,
         }
     }
 
@@ -15542,6 +15594,7 @@ pub(crate) mod tests {
                 prepared_ms: Some(t0 + 21_000),
                 admitted_ms: Some(t0 + 31_000),
                 reserved_mcpu: Some(2_000),
+                reserved_mib: Some(3_072),
                 job: Some(JobTimes::of(&job)),
             }),
         );
@@ -15569,6 +15622,7 @@ pub(crate) mod tests {
         assert_eq!(rec["job_started_ms"], t0 + 40_000);
         assert_eq!(rec["job_completed_ms"], t0 + 100_000);
         assert_eq!(rec["cpu_reserved_mcpu"], 2_000);
+        assert_eq!(rec["mem_reserved_mib"], 3_072);
         assert_eq!(rec["cpu_throttled_runner_usec"], 1_500_000);
         assert_eq!(rec["io_runner"]["net_sent"], 4_000);
         assert!(
@@ -15822,6 +15876,7 @@ pub(crate) mod tests {
                     by_gate: [("image".to_string(), 500), ("memory".to_string(), 3_500)].into(),
                 },
                 duration_ms: 31_000,
+                own: None,
             },
             &report,
         )
@@ -15879,6 +15934,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 90_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -15968,6 +16024,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 40_000,
+                own: None,
             },
             &report,
         )
@@ -16026,6 +16083,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -16065,6 +16123,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -16100,6 +16159,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             // A genuine non-zero exit: the runner ran, the job's step failed.
             &RunReport::default(),
@@ -16176,6 +16236,7 @@ pub(crate) mod tests {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: 1_000,
+                    own: None,
                 },
                 &report,
             )
@@ -16231,6 +16292,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -16254,6 +16316,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -16708,6 +16771,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         }
     }
 
@@ -16741,6 +16805,81 @@ pub(crate) mod tests {
         );
         let silent = lines[1].as_object().unwrap();
         assert!(silent.keys().all(|k| !k.starts_with("cpu_")), "{silent:?}");
+    }
+
+    #[tokio::test]
+    async fn an_outcome_records_the_memory_limits_it_ran_under() {
+        let (orch, tmp) = test_orch();
+        let with_dind = RunReport {
+            applied_runner_mib: 4096,
+            applied_dind_mib: 2048,
+            ..Default::default()
+        };
+        let without = RunReport {
+            applied_runner_mib: 4096,
+            ..Default::default()
+        };
+        orch.record_outcome(finished(7, None), &with_dind).await;
+        orch.record_outcome(finished(8, None), &without).await;
+        orch.record_outcome(finished(9, None), &RunReport::default())
+            .await;
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_limit_runner_mib"], 4096);
+        assert_eq!(lines[0]["mem_limit_dind_mib"], 2048);
+        assert_eq!(lines[1]["mem_limit_runner_mib"], 4096);
+        assert!(lines[1].get("mem_limit_dind_mib").is_none());
+        let silent = lines[2].as_object().unwrap();
+        assert!(
+            silent.keys().all(|k| !k.starts_with("mem_limit_")
+                && !k.starts_with("mem_reserved")
+                && !k.ends_with("_taken_mib")
+                && !k.ends_with("_taken_mcpu")),
+            "{silent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_with_a_class_records_what_its_class_would_debit() {
+        let (orch, tmp) = test_orch();
+        let own = Some(OwnLaunch {
+            dind: true,
+            services_mib: 512,
+        });
+        let taken_class = "owner/demo::900::e2e";
+        // Minted for another class: the claim's own debit is what it was minted
+        // with, the taken figures are the class that ran.
+        orch.inflight.lock().await.insert(
+            7,
+            footprint_claim(Timeline {
+                reserved_mcpu: Some(1_000),
+                reserved_mib: Some(1_111),
+                ..Default::default()
+            }),
+        );
+        let run = Finished {
+            own,
+            ..finished(7, Some(taken_class))
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // No class: neither taken figure.
+        let run = Finished {
+            own,
+            ..finished(8, None)
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // A class but nothing known of the launch (an adoption): omitted too.
+        orch.record_outcome(finished(9, Some(taken_class)), &RunReport::default())
+            .await;
+
+        let want = orch.limiter.reservation_for(taken_class, true);
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_reserved_mib"], 1_111);
+        assert_eq!(lines[0]["mem_taken_mib"], want.mib + 512);
+        assert_eq!(lines[0]["cpu_taken_mcpu"], want.mcpu);
+        for l in &lines[1..] {
+            assert!(l.get("mem_taken_mib").is_none(), "{l:?}");
+            assert!(l.get("cpu_taken_mcpu").is_none(), "{l:?}");
+        }
     }
 
     #[tokio::test]
@@ -20226,6 +20365,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         };
         let broken = RunReport {
             infra_error: true,
@@ -20321,6 +20461,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         }
     }
 
