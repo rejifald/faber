@@ -738,12 +738,22 @@ test('macOS refusals and golden images block only while jobs wait; a retired run
 test('an expiring token is one dismissable warn row; no other credential state adds one', () => {
   const rows = (credential) => attention.daemonRows({ credential }, fx.NOW).filter((r) => r.key === 'credential-expiring');
   const reason = 'Expires in 5 days, on 2026-10-23.';
-  const [row, ...rest] = rows({ status: 'expiring', reason });
+  const day = 86_400_000;
+  const [row, ...rest] = rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 5 * day });
   assert.deepEqual(rest, []);
   assert.equal(row.sev, 'warn');
   assert.ok(!row.blocking && attention.canDismiss(row));
-  assert.ok(row.parts.includes(` — ${reason}`));
-  assert.equal(attention.rowIdent(row), attention.rowIdent(rows({ status: 'expiring', reason: 'Expires in 4 days, on 2026-10-22.' })[0]));
+  assert.deepEqual(row.parts, [
+    { strong: 'GitHub token expires in 5 days' },
+    ' — use “Regenerate token” on its page on GitHub, then run ',
+    { mono: 'sudo faber auth set' },
+    '.',
+  ]);
+  assert.equal(attention.rowIdent(row), attention.rowIdent(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 4 * day })[0]));
+  assert.equal(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 1000 })[0].parts[0].strong, 'GitHub token expires in 1 day');
+  assert.equal(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW - day })[0].parts[0].strong, 'GitHub token expired');
+  // Without a date the daemon's reason is all there is.
+  assert.ok(rows({ status: 'expiring', reason })[0].parts.includes(` — ${reason}`));
   for (const status of ['stored', 'missing', 'invalid']) assert.deepEqual(rows({ status, reason }), [], status);
   assert.deepEqual(rows(undefined), []);
   assert.equal(fx.tokenExpiring.state.credential.status, 'expiring');

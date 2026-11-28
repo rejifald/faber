@@ -216,7 +216,7 @@ export const tokenExpiring = online({
   credential: {
     status: 'expiring',
     expires_at_ms: NOW + 5 * 86_400_000,
-    reason: 'The token expires in 5 days, on 2026-10-23. Rotate it: faber setup --rotate-token.',
+    reason: 'the GitHub token expires in 5 days (2026-10-23): use "Regenerate token" on its page on GitHub, then run `sudo faber auth set`',
   },
 });
 

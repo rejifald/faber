@@ -146,7 +146,7 @@ update notices that need the operator:
 | bad | Mirror down, with how many jobs it affected ("Mirror down, 3 jobs affected"), since-when and the last error in mono. The runner names are the dashboard's, never the popover's ([mirrors](../mirrors.md)) | — |
 | warn | Mirror passing through, with the reason ([mirrors](../mirrors.md)) | — |
 | bad | Runner retiring, 3 days or fewer (#64) | — |
-| warn | GitHub token expiring (ADR-0027), with the daemon's reason as text; the token still claims, so it is not blocking and carries Dismiss. The tooltip gains ` · token expires in Nd`; the glyph does not change | **Dismiss** |
+| warn | GitHub token expires in N days (ADR-0027), worded from `expires_at_ms` with the command in mono (the daemon's reason only when the date is missing); the token still claims, so it is not blocking and carries Dismiss. The tooltip gains ` · token expires in Nd`; the glyph does not change | **Dismiss** |
 | bad | Can't reach GitHub | — |
 | warn | Paused (ADR-0023) | Resume, in the actions row |
 | warn | Docker admission held (#66) | **Release** |
