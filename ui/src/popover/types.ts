@@ -95,6 +95,8 @@ export interface VmView {
   /** Whether a red wall also stops Docker jobs (`[host] wall_required`). */
   wall_required?: boolean;
   macos_vm_mib?: number;
+  /** Total charged to the running macOS VMs against the share (MiB): each VM's own charge, the larger of its profile's memory and `macos_vm_mib`. */
+  macos_charged_mib?: number;
   linux_vm_mib?: number;
   images?: { linux?: string; macos?: string };
   runner_image?: string;

@@ -504,6 +504,14 @@ struct VmLedger {
     wall_required: bool,
     /// macOS VM jobs holding a slot ([`VmRun`]).
     macos_running: usize,
+    /// What those jobs are charged against the share, MiB: the sum of each
+    /// [`VmRun`]'s own charge ([`admit::vm_charge_mib`]), not a count times one
+    /// figure (#21).
+    macos_charged_mib: u64,
+    /// The largest `macos-vm` profile's memory, MiB, read from the config at
+    /// boot; zero when there is none. Sizes the macOS allowance of the
+    /// encroachment warning.
+    largest_macos_profile_mib: u64,
     /// The long-lived Linux VM's memory, MiB, reserved inside the machine share.
     linux_vm_mib: u64,
     /// Whether a `macos-vm` profile is configured, so a macOS VM can start here
@@ -550,6 +558,8 @@ pub struct VmRun {
     /// This admission's entry in the disk ledger. `None` for an adopted VM, which
     /// is not an admission and adds nothing to the ramp (ADR-0024 §1).
     ramp: Option<u64>,
+    /// What this VM is charged against the share, MiB (#21); returned on drop.
+    charge_mib: u64,
 }
 
 impl VmRun {
@@ -574,6 +584,7 @@ impl Drop for VmRun {
         {
             let mut inner = self.limiter.inner.lock().unwrap();
             inner.vm.macos_running = inner.vm.macos_running.saturating_sub(1);
+            inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_sub(self.charge_mib);
             if let Some(ramp) = self.ramp {
                 inner.disk.release(ramp);
             }
@@ -1980,6 +1991,13 @@ impl Limiter {
         self.inner.lock().unwrap().vm.runs_macos_vms = runs;
     }
 
+    /// Record the largest `macos-vm` profile's memory (MiB), read from the config
+    /// at boot, so the share's allowance for macOS VMs charges the VM it may be
+    /// asked to start, not only the layout's figure (#21).
+    pub fn set_largest_macos_profile_mib(&self, mib: u64) {
+        self.inner.lock().unwrap().vm.largest_macos_profile_mib = mib;
+    }
+
     /// What a switched-off Linux VM still waits for, as the notice to show, or
     /// `None` once it waits for nothing (ADR-0051).
     pub fn set_linux_vm_waiting(&self, notice: Option<String>) {
@@ -2010,7 +2028,22 @@ impl Limiter {
     /// run, which takes a macOS place like a job but is how an image becomes
     /// verified.
     pub fn vm_begin(self: &Arc<Self>, image: Option<&str>) -> Result<VmRun, Wait> {
-        self.vm_begin_reading(|| crate::vm::job::global().quarantined().len(), image)
+        self.vm_begin_sized(image, None)
+    }
+
+    /// [`Self::vm_begin`] for a VM of `profile_mib` MiB (the profile's
+    /// `memory_mib`), charged the larger of that and the layout's figure
+    /// ([`admit::vm_charge_mib`]); `None` is charged the layout's figure.
+    pub fn vm_begin_sized(
+        self: &Arc<Self>,
+        image: Option<&str>,
+        profile_mib: Option<u64>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(
+            || crate::vm::job::global().quarantined().len(),
+            image,
+            profile_mib,
+        )
     }
 
     /// [`Self::vm_begin`] given how to count the VMs faber holds without running
@@ -2022,10 +2055,21 @@ impl Limiter {
     /// Lock order is `inner` then the quarantine's own mutex. No `VmJobs` method
     /// takes the limiter's lock, and no `VmRun` drops inside one, so the reverse
     /// order never happens.
+    #[cfg(test)]
     fn vm_begin_reading(
         self: &Arc<Self>,
         held: impl FnOnce() -> usize,
         image: Option<&str>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(held, image, None)
+    }
+
+    /// [`Self::vm_begin_reading`] for a VM of `profile_mib` (#21).
+    fn vm_begin_charging(
+        self: &Arc<Self>,
+        held: impl FnOnce() -> usize,
+        image: Option<&str>,
+        profile_mib: Option<u64>,
     ) -> Result<VmRun, Wait> {
         if let Some(reason) = self.current_hold() {
             return Err(Wait::Held {
@@ -2062,6 +2106,7 @@ impl Limiter {
             now,
         );
         let macos_held = held();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
         let unknown = Standing::Unknown;
         let gated = image
             .filter(|_| inner.vm.golden_required)
@@ -2076,15 +2121,18 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
             linux_vm_mib: inner.vm.linux_vm_mib,
-            vm_mib: inner.vm.layout.macos_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
+            vm_mib: charge_mib,
         })
         .map_err(Wait::Vm)?;
         inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         let baseline = inner.disk.reading;
         let ramp = inner.disk.admitted(now, MACOS_VM_DISK_CHARGE_MIB, baseline);
         Ok(VmRun {
             limiter: self.clone(),
             ramp: Some(ramp),
+            charge_mib,
         })
     }
 
@@ -2097,13 +2145,14 @@ impl Limiter {
     pub async fn vm_admit(
         self: &Arc<Self>,
         image: Option<&str>,
+        profile_mib: Option<u64>,
         mut on_wait: impl FnMut(&Wait),
     ) -> VmRun {
         loop {
             // Taken before the check, so a release between the check and the
             // wait still wakes this claim.
             let woken = self.wake.notified();
-            match self.vm_begin(image) {
+            match self.vm_begin_sized(image, profile_mib) {
                 Ok(run) => return run,
                 Err(wait) => on_wait(&wait),
             }
@@ -2116,10 +2165,21 @@ impl Limiter {
     /// the ledger says and refusing here would free nothing. No disk charge: an
     /// adoption is not an admission. Released when the guard drops.
     pub fn vm_adopt(self: &Arc<Self>) -> VmRun {
-        self.inner.lock().unwrap().vm.macos_running += 1;
+        self.vm_adopt_sized(None)
+    }
+
+    /// [`Self::vm_adopt`] charging the adopted VM its profile's figure,
+    /// `profile_mib`, when the profile is known, and the layout's when it is not
+    /// (#21).
+    pub fn vm_adopt_sized(self: &Arc<Self>, profile_mib: Option<u64>) -> VmRun {
+        let mut inner = self.inner.lock().unwrap();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
+        inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         VmRun {
             limiter: self.clone(),
             ramp: None,
+            charge_mib,
         }
     }
 
@@ -2159,6 +2219,7 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
             linux_vm_mib: inner.vm.linux_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: inner.vm.layout.macos_vm_mib,
         })
         .err();
@@ -2171,6 +2232,7 @@ impl Limiter {
             macos_running: inner.vm.macos_running,
             macos_cap: inner.vm.layout.macos_vms,
             macos_vm_mib: inner.vm.layout.macos_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
             linux_vm_mib: inner.vm.linux_vm_mib,
             refusal: refusal.map(|r| {
                 let (gate, detail) = r.describe();
@@ -2269,7 +2331,11 @@ impl Limiter {
     fn macos_allowance_mib(&self) -> u64 {
         let vm = &self.inner.lock().unwrap().vm;
         if vm.linux_vm_mib > 0 && vm.runs_macos_vms {
-            vm.layout.macos_vms as u64 * vm.layout.macos_vm_mib
+            let per_vm = admit::vm_charge_mib(
+                vm.layout.macos_vm_mib,
+                Some(vm.largest_macos_profile_mib).filter(|m| *m > 0),
+            );
+            vm.layout.macos_vms as u64 * per_vm
         } else {
             0
         }
@@ -4326,8 +4392,12 @@ pub struct VmView {
     pub session_detail: Option<String>,
     pub macos_running: usize,
     pub macos_cap: usize,
-    /// What one macOS VM is planned at (MiB).
+    /// What one macOS VM is planned at (MiB): the layout's figure, the least a
+    /// VM is charged. A VM whose profile is larger is charged that instead.
     pub macos_vm_mib: u64,
+    /// The total charged to the macOS VMs running now against the share (MiB):
+    /// each one's own charge (#21).
+    pub macos_charged_mib: u64,
     /// The Linux VM's memory reserved inside the share (MiB).
     pub linux_vm_mib: u64,
     /// The gate refusing a macOS VM job right now, if one does.
@@ -7222,6 +7292,20 @@ mod tests {
             .any(|w| w.contains("for macOS VMs")));
     }
 
+    /// #21: the allowance charges the largest `macos-vm` profile, not only the
+    /// layout's figure.
+    #[test]
+    fn the_macos_allowance_charges_the_largest_profile() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_linux_vm_mib(8 * 1024);
+        lim.set_runs_macos_vms(true);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(4 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(32 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 64 * 1024);
+    }
+
     #[test]
     fn gate1_holds_back_the_co_tenant_peak_once_the_share_is_declared() {
         let lim = Limiter::new(cfg(), &HashMap::new());
@@ -9044,6 +9128,62 @@ mod vm_admission_tests {
             ..Default::default()
         });
         assert_eq!(gate_of(l.vm_begin(None)), "macos_cap");
+    }
+
+    /// #21: with no `[macos_vm] memory_mib`, a 32 GiB profile is charged 32 GiB.
+    #[test]
+    fn a_profile_larger_than_the_layout_is_charged_its_own_size() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        // A 64 GiB share (an 80 GiB machine keeping 16) beside a 16 GiB Linux VM.
+        l.set_machine_share(MachineShare {
+            keep_memory_gib: Some(16),
+            keep_cpus: Some(2),
+        });
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 80 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Normal),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        l.set_linux_vm_mib(16 * 1024);
+        let a = l
+            .vm_begin_sized(None, Some(32 * 1024))
+            .expect("32 GiB fits beside the Linux VM");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        assert_eq!(l.vm_view().macos_charged_mib, 32 * 1024);
+        // 16 + 32 held leaves 16: a second 32 GiB VM is refused on memory ...
+        assert_eq!(
+            gate_of(l.vm_begin_sized(None, Some(32 * 1024))),
+            "vm_memory"
+        );
+        // ... and a profile at or below the layout's figure is charged exactly it.
+        let b = l.vm_begin_sized(None, Some(4 * 1024)).expect("8 GiB fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(a);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(b);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
+        // No profile (a verification run): the layout's figure.
+        let _c = l.vm_begin(None).expect("fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+    }
+
+    #[test]
+    fn an_adopted_vm_is_charged_its_profile_and_released_on_drop() {
+        let l = lim();
+        let known = l.vm_adopt_sized(Some(32 * 1024));
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        let unknown = l.vm_adopt_sized(None);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(known);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(unknown);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
     }
 
     #[test]
