@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use super::job::VmJobs;
 use super::proto::{ImageName, MAX_NAME_LEN};
 use crate::github::{Github, GithubError};
 use crate::runner::{asset_url, transport_detail, PLATFORM};
@@ -987,6 +988,22 @@ impl ToolsDiskCache {
     }
 }
 
+/// The janitor's pass over `cache`: [`ToolsDiskCache::evict`] every disk idle for
+/// `max_idle` that no live macOS VM job in `jobs` boots with. Evicts nothing, and
+/// says so with an empty list, when `jobs` cannot name every live job's disk
+/// ([`VmJobs::tools_in_use`]): a disk a job is about to boot from must never go.
+pub async fn evict_idle(
+    cache: &ToolsDiskCache,
+    jobs: &VmJobs,
+    now: SystemTime,
+    max_idle: Duration,
+) -> Vec<ImageName> {
+    let Some(in_use) = jobs.tools_in_use() else {
+        return Vec::new();
+    };
+    cache.evict(&in_use, now, max_idle).await
+}
+
 // ---------------------------------------------------------------------------
 // One job's disk
 // ---------------------------------------------------------------------------
@@ -1079,6 +1096,8 @@ fn reap_stale_staging(staging_root: &Path, now: SystemTime) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::job::VmStep;
+    use super::super::proto::{ClaimId, Slot};
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -1841,5 +1860,67 @@ mod tests {
             )
             .await;
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_janitor_pass_keeps_what_a_live_job_names_and_evicts_the_rest() {
+        let tmp = TempDir::new();
+        let cache = ToolsDiskCache::new(tmp.path().join("tools-disks"));
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let a = tmp.path();
+        let old = cache
+            .ensure(&src, &builder, &v("2.330.0"), &agent(a, "0.4.0", b"old"))
+            .await
+            .unwrap();
+        let live = cache
+            .ensure(&src, &builder, &v("2.330.0"), &agent(a, "0.4.0", b"live"))
+            .await
+            .unwrap();
+        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        let idle = Duration::from_secs(3600);
+
+        let jobs = VmJobs::default();
+        let claim = ClaimId::try_from("faber-1-2").unwrap();
+        jobs.lease_for(&claim, 0, Some(&live)).unwrap();
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![old]);
+        assert!(cache.image_path(live.as_str()).exists());
+
+        // The job ends: its disk is no longer named, so the next pass takes it.
+        jobs.settle(&claim);
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![live]);
+    }
+
+    #[tokio::test]
+    async fn the_janitor_pass_evicts_nothing_it_cannot_account_for() {
+        let tmp = TempDir::new();
+        let cache = ToolsDiskCache::new(tmp.path().join("tools-disks"));
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let disk = cache
+            .ensure(
+                &src,
+                &builder,
+                &v("2.330.0"),
+                &agent(tmp.path(), "0.4.0", b"x"),
+            )
+            .await
+            .unwrap();
+        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        let idle = Duration::from_secs(3600);
+
+        // Adoption has not answered: the VMs it will find are unnamed.
+        let jobs = VmJobs::default();
+        jobs.hold_for_adoption();
+        assert!(evict_idle(&cache, &jobs, later, idle).await.is_empty());
+
+        // Adopted: a job faber did not start boots with a disk it cannot name.
+        jobs.adoption_settled();
+        let claim = ClaimId::try_from("faber-1-3").unwrap();
+        assert!(jobs.adopt_live(&claim, Slot::try_from(0).unwrap(), VmStep::Running));
+        assert!(evict_idle(&cache, &jobs, later, idle).await.is_empty());
+        assert!(cache.image_path(disk.as_str()).exists());
+
+        // Once it is gone the set is known again and the idle disk goes.
+        jobs.settle(&claim);
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![disk]);
     }
 }

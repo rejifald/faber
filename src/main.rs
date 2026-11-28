@@ -879,6 +879,8 @@ async fn cli() -> anyhow::Result<()> {
             }
             // ADR-0061 §7: the mirror's cache volume counts at its limit.
             let mirror_gib = boot.mirror.as_ref().map(|m| u64::from(m.max_size_gib));
+            // The janitor's tools-disk window ([macos_vm] tools_disk_idle_ttl_hours).
+            let tools_disk_idle = boot.macos_vm.tools_disk_idle();
             let update_policy = boot.update.clone();
             let update_config_path = config_path.clone();
             let settings = Arc::new(faber::settings::SettingsStore::new(
@@ -1253,6 +1255,7 @@ async fn cli() -> anyhow::Result<()> {
                     tokio::spawn(faber::sweep::run_loop(
                         janitor,
                         Duration::from_secs(sweep_secs),
+                        tools_disk_idle,
                     ));
                 }
                 // The VM sweep (ADR-0026): stops VMs of this host's own that no job

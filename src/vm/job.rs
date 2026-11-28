@@ -591,6 +591,10 @@ struct JobsInner {
     leased: u16,
     /// Slots whose VM faber could not confirm gone.
     quarantined: u16,
+    /// The tools disk each entry in `jobs` booted with, by claim. `None` for an
+    /// entry faber did not start (an adopted or held VM): its disk is unknown.
+    /// Removed with the entry, so a disk is "in use" exactly while a job holds it.
+    tools: BTreeMap<String, Option<ImageName>>,
     #[cfg(test)]
     trail: Vec<(String, VmStep)>,
 }
@@ -623,6 +627,12 @@ impl VmJobs {
     /// ([`RESERVED_SLOTS`]) and not in `skip` (bit per slot), recorded against
     /// `claim` in step [`VmStep::Cloning`].
     pub fn lease(&self, claim: &ClaimId, skip: u16) -> Option<Slot> {
+        self.lease_for(claim, skip, None)
+    }
+
+    /// [`Self::lease`], recording the tools disk the job boots with, so the
+    /// janitor never evicts it from under the job ([`Self::tools_in_use`]).
+    pub fn lease_for(&self, claim: &ClaimId, skip: u16, tools: Option<&ImageName>) -> Option<Slot> {
         let mut g = self.inner.lock().unwrap();
         let taken = g.leased | g.quarantined | skip | RESERVED_SLOTS;
         let n = (0..SLOTS).find(|n| taken & (1 << n) == 0)?;
@@ -634,6 +644,7 @@ impl VmJobs {
             step_since_ms: now_ms(),
         };
         g.jobs.insert(claim.as_str().to_string(), view);
+        g.tools.insert(claim.as_str().to_string(), tools.cloned());
         #[cfg(test)]
         g.trail.push((claim.as_str().to_string(), VmStep::Cloning));
         Some(Slot::try_from(n).expect("n < SLOTS"))
@@ -657,6 +668,7 @@ impl VmJobs {
         if let Some(v) = g.jobs.remove(claim.as_str()) {
             g.leased &= !(1 << v.slot);
         }
+        g.tools.remove(claim.as_str());
     }
 
     /// The VM could not be confirmed gone: keep the slot out of circulation and
@@ -762,6 +774,29 @@ impl VmJobs {
             g.quarantined &= !(1 << v.slot);
             g.leased &= !(1 << v.slot);
         }
+        g.tools.remove(claim.as_str());
+    }
+
+    /// The tools disks the live macOS VM jobs boot with (a quarantined VM may
+    /// still be running, so it counts), for the janitor's eviction. `None` when
+    /// the set cannot be named in full: boot adoption has yet to answer, or an
+    /// entry (an adopted or held VM) booted with a disk faber does not know. The
+    /// janitor evicts nothing on `None`.
+    pub fn tools_in_use(&self) -> Option<HashSet<ImageName>> {
+        if self.awaiting_adoption() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        let mut names = HashSet::new();
+        for claim in g.jobs.keys() {
+            match g.tools.get(claim) {
+                Some(Some(name)) => {
+                    names.insert(name.clone());
+                }
+                _ => return None,
+            }
+        }
+        Some(names)
     }
 
     /// Every job's step, ordered by slot, for `/api/state`.
@@ -1541,7 +1576,7 @@ async fn launch<'a, S: VmSupervisor, W: WallProof, M: JitMint>(
 ) -> anyhow::Result<Run<'a, S, W, M>> {
     let mut skip = 0u16;
     let (slot, request) = loop {
-        let Some(slot) = env.jobs.lease(&claim, skip) else {
+        let Some(slot) = env.jobs.lease_for(&claim, skip, Some(tools)) else {
             bail!("no free VM slot: every slot is held or set aside");
         };
         let request = Start {
