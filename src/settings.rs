@@ -812,7 +812,7 @@ const LINUX_VM_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Whether faber runs the Linux VM that serves its Docker. Off keeps it stopped, \
              docker profiles get no runner, and jobs already running finish. Its disk stays. \
-             Blank = on. Needs a restart.",
+             Blank = on.",
         ),
         ..f("linux_vm.enabled", "Linux VM", "bool")
     },
@@ -853,7 +853,7 @@ const MACOS_VM_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "How many macOS VMs may run at once, 0 to 2, Apple's limit. 0 turns them off: \
              macos-vm profiles get no runner, and jobs already running finish. More than 0 \
-             needs the session account that sudo faber setup creates. Blank = 2. Needs a restart.",
+             needs the session account that sudo faber setup creates. Blank = 2.",
         ),
         ..f("macos_vm.count", "macOS VM count", "int")
     },
@@ -863,7 +863,7 @@ const MACOS_VM_FIELDS: &[FieldSpec] = &[
         optional: true,
         hint: Some(
             "What each macOS VM is charged against the machine share, at least. Once set, no \
-             macos-vm profile may give its VM more. Blank = 8192. Needs a restart.",
+             macos-vm profile may give its VM more. Blank = 8192.",
         ),
         ..f("macos_vm.memory_mib", "macOS VM memory", "int")
     },
