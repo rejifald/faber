@@ -224,6 +224,16 @@ enum Command {
         #[arg(long)]
         for_update: bool,
     },
+    /// Drop the tuning sized for the old VM (`reserve_mib`, `headroom_mib`)
+    /// from an overrides file (#33). `sudo faber setup` runs it as `_faber` on
+    /// the `overrides.json` it migrated, because root never parses what it
+    /// copies.
+    #[command(hide = true)]
+    DropVmTuning {
+        /// The overrides file to rewrite in place.
+        #[arg(long)]
+        overrides: std::path::PathBuf,
+    },
     /// Read the audit log back: what faber did, what failed, and why.
     ///
     /// Works on a stopped daemon — the log outlives the process, which is the
@@ -386,12 +396,14 @@ async fn cli() -> anyhow::Result<()> {
     // ADR-0034: a CLI older than its daemon says so, once, on stderr. Not for
     // `run` (it is the daemon), `check-config` (the updater runs it on staged
     // binaries), `upgrade-cli` (it is the fix), `wall` (a root checker with
-    // no daemon to ask), `grant` (root's files only; it asks no daemon) or `golden` (the build
-    // runs with the daemon stopped or absent).
+    // no daemon to ask), `grant` (root's files only; it asks no daemon), `golden` (the build
+    // runs with the daemon stopped or absent) or `drop-vm-tuning` (setup runs it, with the
+    // daemon stopped).
     if !matches!(
         cli.command,
         Command::Run { .. }
             | Command::CheckConfig { .. }
+            | Command::DropVmTuning { .. }
             | Command::UpgradeCli { .. }
             | Command::Wall { .. }
             | Command::WallDaemon
@@ -1477,6 +1489,22 @@ async fn cli() -> anyhow::Result<()> {
                 }
             }
         }
+        Command::DropVmTuning { overrides } => {
+            // The file is `_faber`'s to write, so neither its path nor what it
+            // held reaches the terminal as it is ([`faber::term`]).
+            let path = overrides.display().to_string();
+            let shown = faber::term::sanitize(&path);
+            match faber::config::drop_vm_sized_tuning_at(&overrides) {
+                Ok(done) => {
+                    let done = done.to_string();
+                    println!("{shown}: {}", faber::term::sanitize(&done));
+                }
+                Err(e) => {
+                    eprintln!("faber: {}", faber::term::sanitize(&format!("{e:#}")));
+                    std::process::exit(1);
+                }
+            }
+        }
         Command::Status {
             since,
             repo,
@@ -1704,6 +1732,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// `sudo faber setup` runs the CLI copy with exactly
+    /// `faber::config::drop_vm_tuning_args` as `_faber` (#33), so that argv
+    /// must parse here, as the hidden rewrite of the file it names.
+    #[test]
+    fn setups_drop_vm_tuning_argv_parses() {
+        let path = std::path::Path::new("/srv/faber/overrides.json");
+        let argv = std::iter::once(std::ffi::OsString::from("faber"))
+            .chain(faber::config::drop_vm_tuning_args(path));
+        match Cli::try_parse_from(argv)
+            .expect("setup's argv parses")
+            .command
+        {
+            Command::DropVmTuning { overrides } => assert_eq!(overrides, path),
+            _ => panic!("parsed as another command"),
+        }
+        assert!(Cli::try_parse_from(["faber", "drop-vm-tuning"]).is_err());
     }
 
     /// `--color` is global (ADR-0050): before or after any subcommand, `auto`

@@ -58,6 +58,14 @@ pub struct VerdictFile {
 }
 
 /// What the root checker publishes of pf's counters, for the probe proof.
+///
+/// The parse is strict on purpose (`deny_unknown_fields`): a reader that
+/// meets a field it does not know reads the whole verdict as red, and no
+/// probe is proven. So a new field here needs the checker and the daemon on
+/// the same release, which they are, since both ship in one binary; until a
+/// host runs one release for both, admission stops, which fails closed. Do
+/// not soften the parse for version skew: a counter the reader cannot judge
+/// must never count towards `Held`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CounterReport {
