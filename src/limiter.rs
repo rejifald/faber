@@ -7823,6 +7823,7 @@ mod tests {
             mcpu: 0,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib,
+            shadow_p90_mib: shadow_mib,
         };
         // Its p75 figure is under 1 GiB, but its container may take 2 GiB.
         assert!(machine_parked(lim.try_admit(NO_TICKET, capped(2048, 512))));
