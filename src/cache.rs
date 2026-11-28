@@ -27,7 +27,9 @@
 //! 1. **Off unless asked, or pressed.** With no limit in force [`trim`] returns before
 //!    any Docker call, and an age of `1` is treated as off ([`max_age_days`]). Size
 //!    and pressure deletes never touch a volume a running container mounts
-//!    ([`volume_in_use`]), nor an entry stamped in the last [`SIZE_GRACE_SECS`].
+//!    ([`volume_in_use`]), asked before the sweep pauses admission and again
+//!    before every delete batch ([`delete_volume`]), nor an entry stamped in the
+//!    last [`SIZE_GRACE_SECS`].
 //! 2. **Only faber's caches.** Volumes labelled `org.faber.kind=cache`, plus the
 //!    exact name faber mounts for each repo it serves, for volumes created before
 //!    labels existed — exact equality, never a prefix ([`target_volumes`]).
@@ -55,8 +57,18 @@
 //!
 //! ONE RACE REMAINS, and ADR-0024 accepts it: an entry unused for the whole window,
 //! looked up in the instant between the re-check and the rename, is a miss.
+//!
+//! A size or pressure delete has a wider one, which ADR-0055 §3 names: nothing
+//! holds a mount check true while the batch after it runs. Admission is paused and
+//! given a settle wait first, but a claim admitted just before the pause that
+//! takes longer than the wait to start its container can start it mid-batch. Its
+//! job sees each entry whole or absent, and an entry it wrote to before the
+//! re-check reached it is kept; one it began reading after the check and before
+//! that entry's rename disappears under it. The next batch's check sees the mount
+//! and stops the size and pressure deletes there.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -336,6 +348,28 @@ pub fn operator_set(age_days: Option<u64>, max_gib: Option<u64>) -> bool {
     age_days.is_some() || max_gib.is_some()
 }
 
+/// What boot says about disk-pressure relief for the two cache keys as configured
+/// (ADR-0055 §2). Setting either key hands the policy to the operator, pressure
+/// relief included, which is easy to miss when only the age was meant: it is said
+/// here, and so is a key set to a value that imposes no limit at all.
+pub fn pressure_boot_line(age_days: Option<u64>, max_gib: Option<u64>) -> String {
+    if !operator_set(age_days, max_gib) {
+        return "no cache limit set — cache entries are freed, least recently used first, only \
+                when the disk falls below its floor (ADR-0055)"
+            .to_string();
+    }
+    if Limits::from_config(age_days, max_gib).any() {
+        "a cache key is set, so disk-pressure relief applies only the operator's limits and \
+         frees no other cache entry (ADR-0055)"
+            .to_string()
+    } else {
+        "a cache key is set but imposes no limit, so disk-pressure relief frees no cache entry \
+         at all; remove both keys to let faber free the least recently used entries under \
+         pressure (ADR-0055)"
+            .to_string()
+    }
+}
+
 /// Entries chosen from one volume, and the cutoff that guards them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pick {
@@ -550,20 +584,33 @@ fn parse_delete(text: &str) -> Deleted {
 /// not be measured — an unreadable directory, a file that vanished mid-walk, a
 /// missing tool. `find` fails for all of those, and the `echo fail` it then adds
 /// is a line the checks reject, so a partial walk can never pass for a complete
-/// one with an older answer. Size is `st_blocks` (512-byte units), which is what
-/// `du` counts.
+/// one with an older answer.
+///
+/// Size is the space allocated (`st_blocks`, 512-byte units), not the length of
+/// the files, and a file with hard links counts once: each of its `n` names
+/// carries `1/n` of its blocks (`%h`; a directory's link count is its
+/// subdirectories, so a directory always counts whole). Summed per name instead,
+/// a hardlinked store would look several times its size, and a size pick could
+/// delete from a volume that is really under its cap. So the entries of one
+/// volume sum to what the volume holds even when a file is linked from two of
+/// them, as one `du` over the whole volume counts it — but an entry's share of a
+/// file it shares with another entry is space that deleting it alone does not
+/// free, so the size and pressure picks can only under-delete for it, never
+/// over-delete.
 macro_rules! measure_sh {
     () => {
         r#"tab=$(printf '\t')
 nl='
 '
 measure() {
-  { find "$1" -exec stat -c '%X %Y %Z %b' {} + 2>/dev/null || echo fail; } | awk '
+  { find "$1" -exec stat -c '%X %Y %Z %b %h %f' {} + 2>/dev/null || echo fail; } | awk '
     BEGIN { m = 0; k = 0; bad = 0 }
-    NF != 4 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { bad = 1; next }
+    NF != 6 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ || $6 !~ /^[0-9a-f]+$/ { bad = 1; next }
     {
       for (i = 1; i <= 3; i++) if ($i + 0 > m) m = $i + 0
-      k += $4
+      n = $5 + 0
+      if (n < 2 || $6 ~ /^4[0-9a-f][0-9a-f][0-9a-f]$/) n = 1
+      k += $4 / n
     }
     END {
       if (bad || NR == 0) printf "-\t-\n"
@@ -793,15 +840,73 @@ impl Aged {
     }
 }
 
-/// Every cache volume faber may trim, from one listing. A failure is logged and
-/// yields none.
-async fn list_targets(served: &[String]) -> Vec<String> {
-    match docker::docker_stdout(&volume_ls_args(), CLI_TIMEOUT, untrusted::OUTPUT_CAP).await {
-        Ok(text) => target_volumes(&text, served),
-        Err(e) => {
-            warn!("cache: listing volumes: {e} — trimming nothing this pass");
-            Vec::new()
+/// The four Docker calls a pass makes. A trait only so the order of the checks
+/// around a delete can be tested without a daemon; [`Docker`] is the one real
+/// implementation. Every decision stays outside it: an implementation only
+/// lists, runs a container, or answers a `docker ps`.
+trait CacheDocker: Sync {
+    /// Every cache volume faber may trim ([`target_volumes`]). A failed listing
+    /// is logged and yields none.
+    fn targets(&self, served: &[String]) -> impl Future<Output = Vec<String>> + Send;
+
+    /// The raw output of one volume's scan container ([`SCAN_SCRIPT`]).
+    fn scan(&self, volume: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
+
+    /// Whether any RUNNING container mounts `volume`. An error is read as
+    /// "mounted" by [`volume_in_use`], never here.
+    fn mounted(&self, volume: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+
+    /// The raw report of one delete container ([`DELETE_SCRIPT`]) over `names`,
+    /// behind `cutoff`.
+    fn delete(
+        &self,
+        volume: &str,
+        cutoff: u64,
+        names: &[&str],
+    ) -> impl Future<Output = anyhow::Result<String>> + Send;
+}
+
+/// faber's own Docker, with `probe_image` running the throwaway containers.
+struct Docker<'a> {
+    probe_image: &'a str,
+}
+
+impl CacheDocker for Docker<'_> {
+    async fn targets(&self, served: &[String]) -> Vec<String> {
+        match docker::docker_stdout(&volume_ls_args(), CLI_TIMEOUT, untrusted::OUTPUT_CAP).await {
+            Ok(text) => target_volumes(&text, served),
+            Err(e) => {
+                warn!("cache: listing volumes: {e} — trimming nothing this pass");
+                Vec::new()
+            }
         }
+    }
+
+    async fn scan(&self, volume: &str) -> anyhow::Result<String> {
+        let scanner = container_name("scan");
+        run_throwaway(
+            &scanner,
+            &scan_args(volume, self.probe_image, &scanner),
+            SCAN_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn mounted(&self, volume: &str) -> anyhow::Result<bool> {
+        let args: Vec<String> = vec![
+            "ps".into(),
+            "-q".into(),
+            "--filter".into(),
+            format!("volume={volume}"),
+        ];
+        let out = docker::docker_stdout(&args, CLI_TIMEOUT, untrusted::OUTPUT_CAP).await?;
+        Ok(!out.trim().is_empty())
+    }
+
+    async fn delete(&self, volume: &str, cutoff: u64, names: &[&str]) -> anyhow::Result<String> {
+        let deleter = container_name("rm");
+        let args = delete_args(volume, self.probe_image, &deleter, cutoff, names);
+        run_throwaway(&deleter, &args, DELETE_TIMEOUT).await
     }
 }
 
@@ -825,69 +930,95 @@ pub struct VolumePlan {
     cutoff: u64,
 }
 
+/// Whether `plan` holds a delete for size or pressure: one that needs the mount
+/// check, and the admission pause, before it runs (ADR-0055 §3). The age rule's
+/// deletes need neither.
+fn size_driven(plan: &[(String, Reason)]) -> bool {
+    plan.iter().any(|(_, r)| *r != Reason::Expired)
+}
+
 /// Whether executing `plans` includes a size-driven delete, which needs admission
-/// paused so no job mounts the volume after the mount check. Age-only plans do not.
+/// paused so no new claim starts a job while it runs. Age-only plans do not, and
+/// neither does a volume [`trim_plan`] found mounted: it was planned without its
+/// size-driven entries.
 pub fn needs_pause(plans: &[VolumePlan]) -> bool {
-    plans
-        .iter()
-        .any(|p| p.plan.iter().any(|(_, r)| *r == Reason::OverSize))
+    plans.iter().any(|p| size_driven(&p.plan))
 }
 
 /// Phase one of [`trim`]: scan every target volume and plan its deletes. Read-only
 /// and slow on a big volume, so it runs without any admission pause. Volumes with
 /// nothing to delete are left out.
+///
+/// A plan holding a size-driven entry is checked against the volume's mounts here,
+/// before the caller decides to pause, and a mounted volume is planned without
+/// them: a volume a long-lived runner always mounts would otherwise cost every
+/// sweep the admission pause and the settle wait, and then delete nothing for size.
+/// [`trim_execute`] checks again before every delete batch, since a job may mount
+/// the volume in between.
 pub async fn trim_plan(limits: Limits, probe_image: &str, served: &[String]) -> Vec<VolumePlan> {
+    trim_plan_on(&Docker { probe_image }, limits, served).await
+}
+
+async fn trim_plan_on(
+    docker: &impl CacheDocker,
+    limits: Limits,
+    served: &[String],
+) -> Vec<VolumePlan> {
     let mut plans = Vec::new();
     if !limits.any() {
         return plans;
     }
-    for volume in list_targets(served).await {
-        match scan_volume(&volume, probe_image).await {
-            Ok(scan) => {
-                let (plan, cutoff) = plan(&scan, limits, true);
-                if plan.is_empty() {
-                    debug!(
-                        "cache: {volume}: nothing breaks a limit among {} entries",
-                        scan.entries.len()
-                    );
-                } else {
-                    plans.push(VolumePlan {
-                        volume,
-                        scan,
-                        plan,
-                        cutoff,
-                    });
-                }
+    for volume in docker.targets(served).await {
+        let scan = match scan_volume(docker, &volume).await {
+            Ok(scan) => scan,
+            Err(e) => {
+                warn!("cache: {volume}: {e}");
+                continue;
             }
-            Err(e) => warn!("cache: {volume}: {e}"),
+        };
+        let (mut chosen, mut cutoff) = plan(&scan, limits, true);
+        if size_driven(&chosen) && volume_in_use(docker, &volume).await {
+            (chosen, cutoff) = plan(&scan, limits, false);
         }
+        if chosen.is_empty() {
+            debug!(
+                "cache: {volume}: nothing breaks a limit among {} entries",
+                scan.entries.len()
+            );
+            continue;
+        }
+        plans.push(VolumePlan {
+            volume,
+            scan,
+            plan: chosen,
+            cutoff,
+        });
     }
     plans
 }
 
-/// Phase two of [`trim`]: delete what `plans` chose. Per volume, the mount check
-/// runs only when the plan holds a size-driven entry; a mounted volume is re-planned
-/// without them. The delete script re-checks every entry against the cutoff, so
-/// anything touched since the scan stays.
+/// Phase two of [`trim`]: delete what `plans` chose. The delete script re-checks
+/// every entry against the cutoff, so anything touched since the scan stays, and
+/// [`delete_volume`] re-checks the volume's mounts before every batch that holds a
+/// size-driven entry.
 pub async fn trim_execute(plans: Vec<VolumePlan>, limits: Limits, probe_image: &str) -> Aged {
+    trim_execute_on(&Docker { probe_image }, plans, limits).await
+}
+
+async fn trim_execute_on(
+    docker: &impl CacheDocker,
+    plans: Vec<VolumePlan>,
+    limits: Limits,
+) -> Aged {
     let mut total = Aged::default();
     for VolumePlan {
         volume,
         scan,
-        mut plan,
-        mut cutoff,
+        plan,
+        cutoff,
     } in plans
     {
-        if plan.iter().any(|(_, r)| *r == Reason::OverSize) && volume_in_use(&volume).await {
-            (plan, cutoff) = self::plan(&scan, limits, false);
-        }
-        if plan.is_empty() {
-            continue;
-        }
-        match delete_volume(&volume, probe_image, &scan, &plan, cutoff, limits).await {
-            Ok(done) => total.absorb(done),
-            Err(e) => warn!("cache: {volume}: {e}"),
-        }
+        total.absorb(delete_volume(docker, &volume, &scan, &plan, cutoff, limits).await);
     }
     total
 }
@@ -896,16 +1027,24 @@ pub async fn trim_execute(plans: Vec<VolumePlan>, limits: Limits, probe_image: &
 /// across all of them (ADR-0055 §2). For a host whose operator set no limit, from
 /// the janitor's pressure pass. Stops at what the scans' sizes say reaches the
 /// amount; an entry used in the last [`SIZE_GRACE_SECS`] is never chosen.
+///
+/// A volume found mounted right after its scan is left out of the pick, so the
+/// amount is sought in the others. [`delete_volume`] checks again before each of
+/// its batches, the first one included, since the scans took time.
 pub async fn relieve(needed_kib: u64, probe_image: &str, served: &[String]) -> Aged {
+    relieve_on(&Docker { probe_image }, needed_kib, served).await
+}
+
+async fn relieve_on(docker: &impl CacheDocker, needed_kib: u64, served: &[String]) -> Aged {
     let mut total = Aged::default();
     if needed_kib == 0 {
         return total;
     }
     let mut scans: Vec<(String, Scan)> = Vec::new();
-    for volume in list_targets(served).await {
-        match scan_volume(&volume, probe_image).await {
+    for volume in docker.targets(served).await {
+        match scan_volume(docker, &volume).await {
             Ok(scan) => {
-                if volume_in_use(&volume).await {
+                if volume_in_use(docker, &volume).await {
                     continue;
                 }
                 scans.push((volume, scan));
@@ -917,48 +1056,30 @@ pub async fn relieve(needed_kib: u64, probe_image: &str, served: &[String]) -> A
         let Some((_, scan)) = scans.iter().find(|(v, _)| *v == volume) else {
             continue;
         };
-        // Again, immediately before this volume's delete: the scans above took time.
-        if volume_in_use(&volume).await {
-            continue;
-        }
         let plan: Vec<(String, Reason)> = pick
             .names
             .into_iter()
             .map(|n| (n, Reason::Pressure))
             .collect();
-        match delete_volume(
-            &volume,
-            probe_image,
-            scan,
-            &plan,
-            pick.cutoff,
-            Limits::default(),
-        )
-        .await
-        {
-            Ok(done) => total.absorb(done),
-            Err(e) => warn!("cache: {volume}: {e}"),
-        }
+        let done =
+            delete_volume(docker, &volume, scan, &plan, pick.cutoff, Limits::default()).await;
+        total.absorb(done);
     }
     total
 }
 
 /// Scan one volume. Nothing is deleted on any error.
-async fn scan_volume(volume: &str, probe_image: &str) -> anyhow::Result<Scan> {
+async fn scan_volume(docker: &impl CacheDocker, volume: &str) -> anyhow::Result<Scan> {
     // [`target_volumes`] already held the name to Docker's own alphabet; this is
     // the line it must never cross, since the name goes into a mount spec (#105).
     anyhow::ensure!(
         untrusted::object_name(volume),
         "not a volume name Docker allows, nothing scanned"
     );
-    let scanner = container_name("scan");
-    let text = run_throwaway(
-        &scanner,
-        &scan_args(volume, probe_image, &scanner),
-        SCAN_TIMEOUT,
-    )
-    .await
-    .map_err(|e| anyhow!("scan failed, nothing deleted: {e}"))?;
+    let text = docker
+        .scan(volume)
+        .await
+        .map_err(|e| anyhow!("scan failed, nothing deleted: {e}"))?;
     let scan = parse_scan(&text)
         .ok_or_else(|| anyhow!("the scan's output was incomplete or malformed, nothing deleted"))?;
     if scan.rejected > 0 {
@@ -978,6 +1099,15 @@ async fn scan_volume(volume: &str, probe_image: &str) -> anyhow::Result<Scan> {
     Ok(scan)
 }
 
+/// The age rule's cutoff for one scanned volume, `0` when no age limit is in
+/// force.
+fn age_cutoff(scan: &Scan, limits: Limits) -> u64 {
+    limits
+        .max_age_days
+        .and_then(|d| cutoff(scan.now, d))
+        .unwrap_or(0)
+}
+
 /// What to delete from one scanned volume under `limits`, and the one cutoff that
 /// guards the batch: the age rule's entries (and interrupted deletes) as
 /// [`Reason::Expired`], then — only when `size_allowed` — the size rule's as
@@ -993,10 +1123,7 @@ fn plan(scan: &Scan, limits: Limits, size_allowed: bool) -> (Vec<(String, Reason
             plan.push((e.name.clone(), Reason::Expired));
         }
     }
-    let mut cutoff_at = limits
-        .max_age_days
-        .and_then(|d| cutoff(scan.now, d))
-        .unwrap_or(0);
+    let mut cutoff_at = age_cutoff(scan, limits);
     if let (true, Some(cap)) = (size_allowed, limits.max_kib) {
         let pick = size_pick(scan, cap, limits.max_age_days);
         cutoff_at = cutoff_at.max(pick.cutoff);
@@ -1012,16 +1139,10 @@ fn plan(scan: &Scan, limits: Limits, size_allowed: bool) -> (Vec<(String, Reason
 /// The grace on an entry's timestamps cannot stand in for this: the VM mounts its
 /// disk relatime, so a read refreshes an atime at most once a day, and an entry a
 /// running job is reading can look hours idle.
-async fn volume_in_use(volume: &str) -> bool {
-    let args: Vec<String> = vec![
-        "ps".into(),
-        "-q".into(),
-        "--filter".into(),
-        format!("volume={volume}"),
-    ];
-    match docker::docker_stdout(&args, CLI_TIMEOUT, untrusted::OUTPUT_CAP).await {
-        Ok(out) if out.trim().is_empty() => false,
-        Ok(_) => {
+async fn volume_in_use(docker: &impl CacheDocker, volume: &str) -> bool {
+    match docker.mounted(volume).await {
+        Ok(false) => false,
+        Ok(true) => {
             info!("cache: {volume}: a running container mounts it — no size or pressure delete this pass");
             true
         }
@@ -1032,22 +1153,38 @@ async fn volume_in_use(volume: &str) -> bool {
     }
 }
 
-/// Delete `plan` from one volume in batches, all behind one `cutoff` (the script
-/// keeps anything newer), and report what happened.
+/// Delete `plan` from one volume in batches of [`DELETE_BATCH`], behind `cutoff`
+/// (the script keeps anything newer), and report what happened.
+///
+/// The mount check runs again before every batch that holds a size or pressure
+/// delete (ADR-0055 §3). The admission pause keeps new claims out, but nothing
+/// holds one check true for the length of a delete: a claim admitted just before
+/// the pause can start its container at any point in it. From the first check
+/// that finds the volume mounted, or cannot tell, the volume loses only the age
+/// rule's entries, behind the age rule's cutoff alone — what [`plan`] gives a
+/// volume mounted from the start.
 async fn delete_volume(
+    docker: &impl CacheDocker,
     volume: &str,
-    probe_image: &str,
     scan: &Scan,
     plan: &[(String, Reason)],
     cutoff: u64,
     limits: Limits,
-) -> anyhow::Result<Aged> {
+) -> Aged {
+    let mut todo: Vec<(String, Reason)> = plan.to_vec();
+    let mut cutoff = cutoff;
     let mut done = Deleted::default();
-    for batch in plan.chunks(DELETE_BATCH) {
-        let names: Vec<&str> = batch.iter().map(|(n, _)| n.as_str()).collect();
-        let deleter = container_name("rm");
-        let args = delete_args(volume, probe_image, &deleter, cutoff, &names);
-        match run_throwaway(&deleter, &args, DELETE_TIMEOUT).await {
+    let mut at = 0;
+    while at < todo.len() {
+        let end = (at + DELETE_BATCH).min(todo.len());
+        if size_driven(&todo[at..end]) && volume_in_use(docker, volume).await {
+            let rest = todo.split_off(at);
+            todo.extend(rest.into_iter().filter(|(_, r)| *r == Reason::Expired));
+            cutoff = age_cutoff(scan, limits);
+            continue;
+        }
+        let names: Vec<&str> = todo[at..end].iter().map(|(n, _)| n.as_str()).collect();
+        match docker.delete(volume, cutoff, &names).await {
             Ok(text) => done.absorb(parse_delete(&text)),
             Err(e) => {
                 warn!(
@@ -1057,9 +1194,10 @@ async fn delete_volume(
                 break;
             }
         }
+        at = end;
     }
     let reasons: HashMap<&str, Reason> = plan.iter().map(|(n, r)| (n.as_str(), *r)).collect();
-    Ok(report(volume, limits, scan, &reasons, &done))
+    report(volume, limits, scan, &reasons, &done)
 }
 
 /// Log what one volume's delete did, and tally it from the scan's measurements.
@@ -1656,10 +1794,12 @@ mod tests {
     /// ever put into a mount spec.
     #[tokio::test]
     async fn a_volume_name_outside_dockers_alphabet_is_never_scanned() {
-        let err = scan_volume("vol:/etc", "busybox")
+        let docker = FakeDocker::new(vec![], |_, _| Ok(false));
+        let err = scan_volume(&docker, "vol:/etc")
             .await
             .expect_err("refused before any docker call");
         assert!(err.to_string().contains("nothing scanned"), "{err}");
+        assert_eq!(docker.calls(), vec![], "no scan container was run");
         let args = scan_args("faber-cache-owner-demo", "busybox", "c1");
         let c = args.iter().position(|a| a == "-c").unwrap();
         assert_eq!(args[c + 1], SCAN_SCRIPT);
@@ -1980,5 +2120,538 @@ mod tests {
         let (p, c) = plan(&scan, Limits::default(), true);
         assert_eq!(p, vec![(".faber-expired-1-1".to_string(), Reason::Expired)]);
         assert_eq!(c, 0);
+    }
+
+    // --- boot -------------------------------------------------------------------
+
+    #[test]
+    fn boot_says_pressure_relief_applies_only_the_operators_limits_once_a_key_is_set() {
+        assert!(
+            pressure_boot_line(None, None).contains("only when the disk falls below its floor"),
+            "faber mode"
+        );
+        // Either key hands the whole policy to the operator, pressure relief too:
+        // setting only the age is the case that used to go unsaid.
+        for (age, gib) in [(Some(14), None), (None, Some(20)), (Some(14), Some(20))] {
+            let line = pressure_boot_line(age, gib);
+            assert!(
+                line.contains("disk-pressure relief applies only the operator's limits"),
+                "{age:?} {gib:?}: {line}"
+            );
+        }
+        // A key that imposes nothing still hands over the policy: then pressure
+        // relief frees nothing, and boot says how to get faber's back.
+        for (age, gib) in [(Some(0), None), (Some(1), None), (None, Some(0))] {
+            let line = pressure_boot_line(age, gib);
+            assert!(
+                line.contains("frees no cache entry at all") && line.contains("remove both keys"),
+                "{age:?} {gib:?}: {line}"
+            );
+        }
+    }
+
+    // --- the pass, through a fake Docker (#56) ----------------------------------
+
+    /// One call the pass made, in order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Scan(String),
+        Mounted(String),
+        Delete(String, u64, Vec<String>),
+    }
+
+    type MountAnswer = Box<dyn Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync>;
+
+    /// A Docker holding `volumes` as scanned, answering the `n`th mount check of a
+    /// volume (from 0) with `mounted(volume, n)`, and reporting every name it is
+    /// asked to delete as renamed aside.
+    struct FakeDocker {
+        volumes: Vec<(String, Scan)>,
+        mounted: MountAnswer,
+        calls: std::sync::Mutex<Vec<Call>>,
+    }
+
+    impl FakeDocker {
+        fn new(
+            volumes: Vec<(&str, Scan)>,
+            mounted: impl Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync + 'static,
+        ) -> Self {
+            FakeDocker {
+                volumes: volumes
+                    .into_iter()
+                    .map(|(v, s)| (v.to_string(), s))
+                    .collect(),
+                mounted: Box::new(mounted),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn deletes(&self) -> Vec<(String, u64, Vec<String>)> {
+            self.calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Delete(v, cutoff, names) => Some((v, cutoff, names)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn mount_checks(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Mounted(_)))
+                .count()
+        }
+    }
+
+    impl CacheDocker for FakeDocker {
+        async fn targets(&self, _served: &[String]) -> Vec<String> {
+            self.volumes.iter().map(|(v, _)| v.clone()).collect()
+        }
+
+        async fn scan(&self, volume: &str) -> anyhow::Result<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Scan(volume.to_string()));
+            let (_, scan) = self
+                .volumes
+                .iter()
+                .find(|(v, _)| v == volume)
+                .ok_or_else(|| anyhow!("no such volume"))?;
+            let field = |v: Option<u64>| v.map_or("-".to_string(), |n| n.to_string());
+            let mut text = format!("now\t{}\n", scan.now);
+            for e in &scan.entries {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    field(e.newest),
+                    field(e.kib),
+                    e.name
+                ));
+            }
+            text.push_str("end\n");
+            Ok(text)
+        }
+
+        async fn mounted(&self, volume: &str) -> anyhow::Result<bool> {
+            let nth = {
+                let mut calls = self.calls.lock().unwrap();
+                let nth = calls
+                    .iter()
+                    .filter(|c| matches!(c, Call::Mounted(v) if v == volume))
+                    .count();
+                calls.push(Call::Mounted(volume.to_string()));
+                nth
+            };
+            (self.mounted)(volume, nth)
+        }
+
+        async fn delete(
+            &self,
+            volume: &str,
+            cutoff: u64,
+            names: &[&str],
+        ) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(Call::Delete(
+                volume.to_string(),
+                cutoff,
+                names.iter().map(|n| n.to_string()).collect(),
+            ));
+            let mut text: String = names.iter().map(|n| format!("moved\t{n}\n")).collect();
+            text.push_str("end\n");
+            Ok(text)
+        }
+    }
+
+    /// This host's clock, which the pass checks a scan's clock against.
+    fn host_now() -> u64 {
+        crate::audit::now_ms() / 1000
+    }
+
+    /// A scan taken now, of `count` entries named `<prefix><i>` of 10 KiB each,
+    /// last used `idle_days` ago (one second apart, so the order is fixed).
+    fn entries(prefix: &str, count: u64, idle_days: u64, now: u64) -> Vec<Entry> {
+        (0..count)
+            .map(|i| {
+                sized(
+                    &format!("{prefix}{i:03}"),
+                    Some(now - idle_days * DAY_SECS - i),
+                    Some(10),
+                )
+            })
+            .collect()
+    }
+
+    fn scan_now(now: u64, entries: Vec<Entry>) -> Scan {
+        Scan {
+            now,
+            entries,
+            rejected: 0,
+        }
+    }
+
+    const VOL: &str = "faber-cache-owner-demo";
+
+    /// A size limit far below what any test volume holds: every eligible entry
+    /// is over it.
+    const SIZE_ONLY: Limits = Limits {
+        max_age_days: None,
+        max_kib: Some(1),
+    };
+
+    #[tokio::test]
+    async fn a_volume_mounted_between_two_batches_loses_nothing_more_for_size() {
+        let now = host_now();
+        // Unmounted at the sweep's check and before the first batch; a job starts
+        // during the first batch.
+        let docker = FakeDocker::new(
+            vec![(VOL, scan_now(now, entries("e", 450, 10, now)))],
+            |_, nth| Ok(nth >= 2),
+        );
+        let plans = trim_plan_on(&docker, SIZE_ONLY, &[]).await;
+        assert!(needs_pause(&plans));
+        let aged = trim_execute_on(&docker, plans, SIZE_ONLY).await;
+        let deletes = docker.deletes();
+        assert_eq!(deletes.len(), 1, "one batch, then the mount stopped it");
+        assert_eq!(deletes[0].2.len(), DELETE_BATCH);
+        assert_eq!(aged.over_size, DELETE_BATCH);
+        assert_eq!(
+            docker.calls().last(),
+            Some(&Call::Mounted(VOL.to_string())),
+            "the check that found the mount was the last call"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_mounted_mid_delete_loses_only_its_expired_entries_from_then_on() {
+        let now = host_now();
+        let limits = Limits {
+            max_age_days: Some(14),
+            max_kib: Some(1),
+        };
+        let mut all = entries("stale", 250, 20, now);
+        all.extend(entries("used", 300, 10, now));
+        // Unmounted at the sweep's check; mounted by the first batch that holds a
+        // size-driven entry, the second one.
+        let docker = FakeDocker::new(vec![(VOL, scan_now(now, all))], |_, nth| Ok(nth >= 1));
+        let plans = trim_plan_on(&docker, limits, &[]).await;
+        let aged = trim_execute_on(&docker, plans, limits).await;
+        let deletes = docker.deletes();
+        let age_cutoff = now - 14 * DAY_SECS;
+        assert_eq!(deletes.len(), 2, "{deletes:?}");
+        // The first batch is the age rule's alone, so no check ran before it.
+        assert_eq!(deletes[0].2.len(), DELETE_BATCH);
+        assert!(
+            deletes[0].1 > age_cutoff,
+            "behind the size pick's cutoff too"
+        );
+        // From the check that found the mount: only the 50 expired entries left,
+        // behind the age cutoff alone.
+        assert_eq!(deletes[1].2.len(), 50);
+        assert_eq!(deletes[1].1, age_cutoff);
+        assert!(
+            deletes
+                .iter()
+                .flat_map(|(_, _, names)| names)
+                .all(|n| n.starts_with("stale")),
+            "no size-driven entry was deleted"
+        );
+        assert_eq!((aged.expired, aged.over_size), (250, 0));
+        assert_eq!(docker.mount_checks(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_mount_check_that_fails_reads_as_mounted() {
+        let now = host_now();
+        // Answered at the sweep's check, then failing before the first batch.
+        let docker = FakeDocker::new(
+            vec![(VOL, scan_now(now, entries("e", 3, 10, now)))],
+            |_, nth| {
+                if nth == 0 {
+                    Ok(false)
+                } else {
+                    Err(anyhow!("docker ps timed out"))
+                }
+            },
+        );
+        let plans = trim_plan_on(&docker, SIZE_ONLY, &[]).await;
+        assert!(needs_pause(&plans));
+        let aged = trim_execute_on(&docker, plans, SIZE_ONLY).await;
+        assert!(aged.is_empty());
+        assert_eq!(docker.deletes(), vec![]);
+
+        // Failing at the sweep's check: planned as mounted, so nothing to pause for.
+        let docker = FakeDocker::new(
+            vec![(VOL, scan_now(now, entries("e", 3, 10, now)))],
+            |_, _| Err(anyhow!("docker ps timed out")),
+        );
+        assert!(trim_plan_on(&docker, SIZE_ONLY, &[]).await.is_empty());
+
+        // And for pressure.
+        let aged = relieve_on(&docker, 1024, &[]).await;
+        assert!(aged.is_empty());
+        assert_eq!(docker.deletes(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn pressure_relief_checks_the_mount_right_before_each_delete() {
+        let now = host_now();
+        let docker = FakeDocker::new(
+            vec![
+                (
+                    "faber-cache-owner-a",
+                    scan_now(now, entries("a", 250, 10, now)),
+                ),
+                (
+                    "faber-cache-owner-b",
+                    scan_now(now, entries("b", 3, 11, now)),
+                ),
+            ],
+            |_, _| Ok(false),
+        );
+        let aged = relieve_on(&docker, 1_000_000, &[]).await;
+        assert_eq!(aged.pressure, 253);
+        let calls = docker.calls();
+        assert_eq!(docker.deletes().len(), 3, "two batches in a, one in b");
+        for (i, call) in calls.iter().enumerate() {
+            if let Call::Delete(volume, _, _) = call {
+                assert_eq!(
+                    calls[i - 1],
+                    Call::Mounted(volume.clone()),
+                    "a delete in {volume} with no check right before it: {calls:?}"
+                );
+            }
+        }
+
+        // Unmounted when scanned, mounted by the time its delete comes: b loses
+        // nothing, a still goes.
+        let docker = FakeDocker::new(
+            vec![
+                (
+                    "faber-cache-owner-a",
+                    scan_now(now, entries("a", 3, 10, now)),
+                ),
+                (
+                    "faber-cache-owner-b",
+                    scan_now(now, entries("b", 3, 11, now)),
+                ),
+            ],
+            |v, nth| Ok(v == "faber-cache-owner-b" && nth >= 1),
+        );
+        let aged = relieve_on(&docker, 1_000_000, &[]).await;
+        assert_eq!(aged.pressure, 3);
+        assert!(docker
+            .deletes()
+            .iter()
+            .all(|(v, _, _)| v == "faber-cache-owner-a"));
+    }
+
+    #[tokio::test]
+    async fn an_age_only_plan_takes_no_pause_and_no_mount_check() {
+        let now = host_now();
+        let limits = Limits {
+            max_age_days: Some(14),
+            max_kib: None,
+        };
+        let docker = FakeDocker::new(
+            vec![(VOL, scan_now(now, entries("stale", 3, 20, now)))],
+            |_, _| Ok(true),
+        );
+        let plans = trim_plan_on(&docker, limits, &[]).await;
+        assert!(!needs_pause(&plans));
+        let aged = trim_execute_on(&docker, plans, limits).await;
+        assert_eq!(
+            aged.expired, 3,
+            "an age-driven delete runs in a mounted volume"
+        );
+        assert_eq!(docker.mount_checks(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_volume_mounted_at_the_sweeps_check_takes_no_pause() {
+        let now = host_now();
+        // Size alone: nothing left to do, so nothing to pause for.
+        let docker = FakeDocker::new(
+            vec![(VOL, scan_now(now, entries("e", 3, 10, now)))],
+            |_, _| Ok(true),
+        );
+        assert!(trim_plan_on(&docker, SIZE_ONLY, &[]).await.is_empty());
+        assert_eq!(docker.deletes(), vec![]);
+
+        // With an age limit too: the expired entries still go, with no pause and
+        // no further check.
+        let limits = Limits {
+            max_age_days: Some(14),
+            max_kib: Some(1),
+        };
+        let mut all = entries("stale", 2, 20, now);
+        all.extend(entries("used", 3, 10, now));
+        let docker = FakeDocker::new(vec![(VOL, scan_now(now, all))], |_, _| Ok(true));
+        let plans = trim_plan_on(&docker, limits, &[]).await;
+        assert!(!needs_pause(&plans));
+        let aged = trim_execute_on(&docker, plans, limits).await;
+        assert_eq!((aged.expired, aged.over_size), (2, 0));
+        assert_eq!(docker.mount_checks(), 1, "the sweep's check only");
+    }
+
+    // --- the scripts, run (Linux: they need GNU or busybox `stat`) ----------------
+
+    /// The scripts run in the Linux VM, against GNU or busybox `stat -c`, which a
+    /// Mac does not have; CI's Linux job runs these.
+    #[cfg(target_os = "linux")]
+    mod scripts {
+        use super::*;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use std::process::Command;
+
+        /// Run `script` under `sh -c` with `args` as `$1…`, and return its stdout.
+        fn run(script: &str, args: &[&str]) -> String {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .args(args)
+                .output()
+                .expect("run sh");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).expect("utf-8 report")
+        }
+
+        /// `script` with the container's mount points, the volume at `/c` and its
+        /// read-only twin at `/r`, both moved onto `dir`.
+        fn rooted(script: &str, dir: &Path) -> String {
+            let dir = dir.to_str().expect("utf-8 temp path");
+            assert!(
+                dir.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c)),
+                "a path the script can splice in unquoted: {dir}"
+            );
+            script
+                .replace("/c/", &format!("{dir}/"))
+                .replace("/r/", &format!("{dir}/"))
+        }
+
+        /// The newest of a path's atime, mtime and ctime, as `measure` reads them.
+        fn newest(path: &Path) -> u64 {
+            let m = std::fs::symlink_metadata(path).expect("metadata");
+            [m.atime(), m.mtime(), m.ctime()]
+                .into_iter()
+                .max()
+                .unwrap()
+                .try_into()
+                .unwrap()
+        }
+
+        #[test]
+        fn the_delete_script_keeps_the_new_and_unmeasurable_and_finishes_every_rename() {
+            let tmp = crate::reconcile::tests::TempDir::new();
+            let root = &tmp.path;
+            // Plain files: a walk reads no directory of theirs, so on this writable
+            // mount (the VM's re-check reads a read-only one) it leaves their atimes
+            // as they were.
+            for name in ["old-a", "old b", "unmeasurable"] {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+            // A delete an earlier pass was interrupted in, a whole tree.
+            std::fs::create_dir_all(root.join(".faber-expired-1-1/deep")).unwrap();
+            std::fs::write(root.join(".faber-expired-1-1/deep/f"), "x").unwrap();
+            // What a name that is not one entry must never reach.
+            std::fs::create_dir(root.join("sub")).unwrap();
+            std::fs::write(root.join("sub/inner"), "i").unwrap();
+
+            let cutoff = ["old-a", "old b", "unmeasurable"]
+                .iter()
+                .map(|n| newest(&root.join(n)))
+                .max()
+                .unwrap();
+            while host_now() <= cutoff {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            std::fs::write(root.join("new"), "n").unwrap();
+            assert!(newest(&root.join("new")) > cutoff, "the fixture's premise");
+
+            // `find` failing on one entry, as on an unreadable directory: a shell
+            // function shadows the tool, whoever runs the test.
+            let script = format!(
+                "find() {{ case \"$1\" in */unmeasurable) return 1 ;; esac; command find \"$@\"; }}\n{}",
+                rooted(DELETE_SCRIPT, root)
+            );
+            let cutoff = cutoff.to_string();
+            let out = run(
+                &script,
+                &[
+                    &cutoff,
+                    "old-a",
+                    "old b",
+                    "unmeasurable",
+                    "new",
+                    "missing",
+                    ".",
+                    "..",
+                    "sub/inner",
+                    "",
+                    ".faber-expired-1-1",
+                ],
+            );
+            assert!(out.ends_with("end\n"), "{out}");
+            let done = parse_delete(&out);
+            assert_eq!(done.moved, ["old-a", "old b"], "{out}");
+            assert_eq!(done.kept, ["unmeasurable", "new"], "{out}");
+            assert_eq!(done.gone, ["missing"], "{out}");
+            assert!(done.failed.is_empty(), "{out}");
+            // This pass's two renames, and the one an earlier pass left.
+            assert_eq!(done.removed.len(), 3, "{out}");
+            assert!(done.removed.iter().all(|n| n.starts_with(EXPIRED_PREFIX)));
+            assert!(done.removed.iter().any(|n| n == ".faber-expired-1-1"));
+
+            let mut left: Vec<String> = std::fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            left.sort();
+            assert_eq!(left, ["new", "sub", "unmeasurable"]);
+            assert!(root.join("sub/inner").exists(), "a path is never a name");
+        }
+
+        #[test]
+        fn measure_counts_a_hardlinked_file_once() {
+            let tmp = crate::reconcile::tests::TempDir::new();
+            let script = format!("{}measure \"$1\"\n", measure_sh!());
+            let kib = |path: &Path| -> u64 {
+                let out = run(&script, &[path.to_str().unwrap()]);
+                let (_, kib) = out.trim_end().split_once('\t').expect("<newest>\\t<kib>");
+                kib.parse().unwrap_or_else(|_| panic!("measured: {out}"))
+            };
+            let blob = vec![7u8; 256 * 1024];
+
+            // A second name for a file inside one entry adds nothing.
+            let store = tmp.path.join("store");
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(store.join("blob"), &blob).unwrap();
+            let once = kib(&store);
+            assert!(once >= 256, "{once}");
+            std::fs::hard_link(store.join("blob"), store.join("blob-link")).unwrap();
+            assert_eq!(kib(&store), once);
+
+            // A file linked from two entries: each carries half, so the volume's
+            // entries still sum to the file once.
+            let (a, b) = (tmp.path.join("a"), tmp.path.join("b"));
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            let empty = kib(&b);
+            std::fs::write(a.join("blob"), &blob).unwrap();
+            let whole = kib(&a);
+            std::fs::hard_link(a.join("blob"), b.join("blob")).unwrap();
+            assert_eq!(kib(&a) + kib(&b), whole + empty);
+        }
     }
 }
