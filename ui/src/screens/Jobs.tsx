@@ -66,7 +66,7 @@ const REPO_COLUMNS: DataTableColumn[] = [
   { key: 'gate', header: 'Binding gate', width: 'tight', align: 'end' },
 ];
 
-const faint = (text: string) => <span className="text-faint">{text}</span>;
+const faint = (text: string, onWash = false) => <span className={onWash ? 'text-fg' : 'text-faint'}>{text}</span>;
 
 /** A lower bound from the last sample: "≥ 1.2 GB", or "not measured". A zero is exactly zero. */
 const atLeast = (value: number | null, fmt: (v: number | null) => string) => {
@@ -91,11 +91,13 @@ function parkedText(c: JobClass) {
 }
 
 /** A figure with, under it, how many of the repo's runs it covers when that is not all of them. */
-function measured(text: string, note: string | null, unmeasured: boolean) {
+function measured(text: string, note: string | null, unmeasured: boolean, onWash = false) {
+  // On the flagged row's amber wash, faint is under 3:1 and muted 4.4:1 in dark; fg holds AA.
+  const quiet = onWash ? 'text-fg' : 'text-faint';
   return (
     <span className="flex flex-col items-end">
-      <span className={unmeasured ? 'text-faint' : undefined}>{text}</span>
-      {note && <span className="text-caption font-sans text-faint">{note}</span>}
+      <span className={unmeasured ? quiet : undefined}>{text}</span>
+      {note && <span className={`text-caption font-sans ${quiet}`}>{note}</span>}
     </span>
   );
 }
@@ -117,20 +119,21 @@ function repoRowOf(r: JobsRepo, threshold: number): DataTableRow {
         </span>
       ),
       runs: r.runs,
-      wait: measured(fmtSpread(r.wait, fmtMs), coverage(r.wait, r.runs), r.wait.median === null),
-      runTime: measured(fmtSpread(r.run_time, fmtMs), coverage(r.run_time, r.runs), r.run_time.median === null),
+      wait: measured(fmtSpread(r.wait, fmtMs), coverage(r.wait, r.runs), r.wait.median === null, r.flagged),
+      runTime: measured(fmtSpread(r.run_time, fmtMs), coverage(r.run_time, r.runs), r.run_time.median === null, r.flagged),
       jobsPerRun: measured(
         fmtCount(r.jobs_per_run),
         r.unnamed_runs > 0 ? `${r.unnamed_runs} of ${r.runs} runs name no workflow run` : null,
         r.jobs_per_run.median === null,
+        r.flagged,
       ),
       gate: r.binding_gate ? (
         <span className="flex flex-col items-end">
           <span>{gateName(r.binding_gate.gate)}</span>
-          <span className="text-caption text-faint">{fmtShare(r.binding_gate.share)} of the wait</span>
+          <span className={`text-caption ${r.flagged ? 'text-fg' : 'text-faint'}`}>{fmtShare(r.binding_gate.share)} of the wait</span>
         </span>
       ) : (
-        faint(noGateText(r.wait))
+        faint(noGateText(r.wait), r.flagged)
       ),
     },
   };
@@ -248,10 +251,6 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
           />
         }
       />
-      <p className="text-small text-muted">
-        Ranked by total wall time. Open a class for each phase’s p90 and its resources. Throttled time and bytes are lower bounds: the last
-        sample is taken before a container exits.
-      </p>
       {view && view.repos.length > 0 && (
         <section aria-labelledby="jobs-repositories" className="flex flex-col gap-sm">
           <h2 id="jobs-repositories" className="text-small font-medium text-fg">
@@ -271,25 +270,34 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
           </div>
         </section>
       )}
-      <section className="overflow-x-auto rounded-lg border border-border bg-surface py-md">
-        {read.status === 'loading' ? (
-          <p role="status" className="px-lg py-md text-small text-muted">
-            Reading the audit log…
-          </p>
-        ) : read.status === 'failed' ? (
-          <p role="alert" className="px-lg py-md text-small text-red">
-            Could not read the jobs: {read.error}
-          </p>
-        ) : (
-          <DataTable
-            caption="Job classes by where their time went"
-            columns={COLUMNS}
-            rows={read.view.classes.map((c) => rowOf(c, read.view.profiling_runs))}
-            empty={`No run finished in the last ${read.view.window_days} days.`}
-          />
-        )}
+      <section aria-labelledby="jobs-classes" className="flex flex-col gap-sm">
+        <h2 id="jobs-classes" className="text-small font-medium text-fg">
+          Classes
+        </h2>
+        <p className="text-small text-muted">
+          Ranked by total wall time. Open a class for each phase’s p90 and its resources. Throttled time and bytes are lower bounds: the last
+          sample is taken before a container exits.
+        </p>
+        <div className="overflow-x-auto rounded-lg border border-border bg-surface py-md">
+          {read.status === 'loading' ? (
+            <p role="status" className="px-lg py-md text-small text-muted">
+              Reading the audit log…
+            </p>
+          ) : read.status === 'failed' ? (
+            <p role="alert" className="px-lg py-md text-small text-red">
+              Could not read the jobs: {read.error}
+            </p>
+          ) : (
+            <DataTable
+              caption="Job classes by where their time went"
+              columns={COLUMNS}
+              rows={read.view.classes.map((c) => rowOf(c, read.view.profiling_runs))}
+              empty={`No run finished in the last ${read.view.window_days} days.`}
+            />
+          )}
+        </div>
       </section>
-      <Panel title="Reading this table">
+      <Panel title="Reading the classes table">
         <ul className="flex flex-col gap-sm px-xl py-lg text-small text-muted">
           <li>
             <span className="text-fg">Hatched amber is waiting for capacity, grey is faber’s and GitHub’s overhead,</span> the accent is the job’s own setup and

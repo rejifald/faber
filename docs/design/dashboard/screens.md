@@ -185,12 +185,12 @@ are the current build.
 |---|---|---|---|
 | Title, live dot, "N classes, M ranked in the last 7 days" | `PageHeader` | reuse | not drawn |
 | Window (7, 30, 90 days) | `SegmentedControl` | reuse | not drawn |
-| Lead line: ranked by total wall time; throttled time and bytes are lower bounds | text | — | not drawn |
 | Repositories table above the classes: repository (mono; Profiling badge under 20 runs), runs, admission wait (the `parked` phase, median and p90), run time (the `job` phase), jobs per run (median, from the outcome lines' run ids), binding gate and its share of the repo's wait. One row per repo with a run in the window; none, no section. A figure shows how many runs measured it when not all did, and "not measured" when none did | `DataTable` + `StatusBadge` | reuse | not drawn |
+| "Classes" heading and lead line: ranked by total wall time; throttled time and bytes are lower bounds | text | — | not drawn |
 | Classes table: class (the job name in the UI face, its repo and workflow muted in mono under it, owner 2026-10-30; Profiling badge under 20 runs), runs, wall time, where the time went, parked share and gate, CPU used / reserved, throttled, bytes | `DataTable` + `StatusBadge` | reuse | not drawn |
 | Where the time went, in a cell | `PhaseBar` `compact` (kit chart, visx) | **new** | not drawn |
 | Row detail: the phase bar with each median and p90, then wall, parked share, CPU, throttling, bytes, macOS runs without resources, skewed clocks | `PhaseBar` + `KeyValueList` `layout="grid"` | reuse | not drawn |
-| "Reading this table" | `Panel` with text | reuse | not drawn |
+| "Reading the classes table" | `Panel` with text | reuse | not drawn |
 
 A repository is flagged when its median admission wait is more than its median run time and it has
 at least 20 runs (`PROFILING_RUNS`): the row takes the amber wash and says "Its jobs wait longer
