@@ -585,12 +585,45 @@ fn agent_version_for_name(v: &str) -> Result<String, ToolsDiskError> {
         .collect()
 }
 
+/// The layout version of the disk this daemon builds, carried in every
+/// [`disk_name`] as its `-l{N}` suffix.
+///
+/// **Bump it whenever the build changes what the disk holds**: a file added,
+/// removed or renamed, a file's or the root's mode, or the shape of
+/// `manifest.json` ([`Manifest`]'s fields). Anything `ToolsDiskCache::build`
+/// or `guest_readable` writes differently counts. The agent's and the
+/// runner's own bytes do not: the name already follows both. A disk built to
+/// another layout then has another name, so it can never be picked by name and
+/// is simply a miss: this daemon builds its own beside it.
+///
+/// The marker deliberately does not record the layout, so its shape stays the
+/// one every older daemon wrote, and [`ToolsDiskCache::evict`] (run by the
+/// janitor through [`evict_idle`]) still reads the markers beside disks a bump
+/// orphans: they age out after the idle window like any unused disk.
+/// `the_disk_is_built_from_a_tree_runner_can_read` pins the current layout's
+/// files, modes and manifest fields to this value; when it fails, bump this
+/// and update the test, never the test alone.
+pub const TOOLS_DISK_LAYOUT: u32 = 1;
+
 /// The cache name for this pair: `runner-{rv}-agent-{av}-{8 hex of the agent's
-/// SHA-256}`. The same inputs always give the same name; a rebuilt agent under an
-/// unchanged version gives a different one, so a stale disk is never reused.
+/// SHA-256}-l{layout}`, at [`TOOLS_DISK_LAYOUT`]. The same inputs always give
+/// the same name; a rebuilt agent under an unchanged version, or a disk built to
+/// another layout, gives a different one, so a stale disk is never reused.
 pub fn disk_name(runner: &RunnerVersion, agent: &AgentInput) -> Result<ImageName, ToolsDiskError> {
+    disk_name_at(TOOLS_DISK_LAYOUT, runner, agent)
+}
+
+/// [`disk_name`] at layout version `layout`.
+fn disk_name_at(
+    layout: u32,
+    runner: &RunnerVersion,
+    agent: &AgentInput,
+) -> Result<ImageName, ToolsDiskError> {
     let av = agent_version_for_name(&agent.version)?;
-    let name = format!("runner-{runner}-agent-{av}-{}", &hex(&agent.sha256)[..8]);
+    let name = format!(
+        "runner-{runner}-agent-{av}-{}-l{layout}",
+        &hex(&agent.sha256)[..8]
+    );
     if name.len() > MAX_NAME_LEN {
         return Err(ToolsDiskError::Name(
             "the name is longer than the protocol allows",
@@ -729,6 +762,9 @@ pub struct ToolsDiskCache {
     /// Serializes builds and eviction, so two jobs never build the same disk
     /// twice and eviction never removes one mid-build.
     build_lock: Mutex<()>,
+    /// The layout version this cache names its disks at: always
+    /// [`TOOLS_DISK_LAYOUT`] outside tests.
+    layout: u32,
 }
 
 impl ToolsDiskCache {
@@ -736,6 +772,16 @@ impl ToolsDiskCache {
         Self {
             root,
             build_lock: Mutex::new(()),
+            layout: TOOLS_DISK_LAYOUT,
+        }
+    }
+
+    /// A cache as a daemon at layout version `layout` would see it.
+    #[cfg(test)]
+    fn at_layout(root: PathBuf, layout: u32) -> Self {
+        Self {
+            layout,
+            ..Self::new(root)
         }
     }
 
@@ -764,7 +810,7 @@ impl ToolsDiskCache {
         runner: &RunnerVersion,
         agent: &AgentInput,
     ) -> Result<ImageName, ToolsDiskError> {
-        let name = disk_name(runner, agent)?;
+        let name = disk_name_at(self.layout, runner, agent)?;
         if let Some(hit) = self.hit(&name, runner, agent)? {
             return Ok(hit);
         }
@@ -1437,11 +1483,43 @@ mod tests {
         assert_eq!(n, disk_name(&v("2.330.0"), &a2).unwrap());
         assert_ne!(n, disk_name(&v("2.330.0"), &b).unwrap());
         let expected = format!(
-            "runner-2.330.0-agent-0.4.0-{}",
+            "runner-2.330.0-agent-0.4.0-{}-l{TOOLS_DISK_LAYOUT}",
             &hex(&sha(b"agent one"))[..8]
         );
         assert_eq!(n.as_str(), expected);
         assert!(ImageName::try_from(n.as_str()).is_ok());
+    }
+
+    /// Two builds that differ only in layout version never share a name, so a
+    /// disk built to one layout can never be picked by a daemon at another.
+    #[test]
+    fn the_name_follows_the_layout_version() {
+        let tmp = TempDir::new();
+        let a = agent(tmp.path(), "0.4.0", b"agent");
+        let now = disk_name(&v("2.330.0"), &a).unwrap();
+        assert_eq!(
+            now,
+            disk_name_at(TOOLS_DISK_LAYOUT, &v("2.330.0"), &a).unwrap()
+        );
+        let next = disk_name_at(TOOLS_DISK_LAYOUT + 1, &v("2.330.0"), &a).unwrap();
+        assert_ne!(now, next);
+        // Nor does either collide with the names daemons before layouts wrote.
+        let unversioned = format!("runner-2.330.0-agent-0.4.0-{}", &hex(&sha(b"agent"))[..8]);
+        assert_ne!(now.as_str(), unversioned);
+        assert_ne!(next.as_str(), unversioned);
+    }
+
+    /// The longest runner and agent versions the tests use still fit the
+    /// protocol's name limit with the layout suffix, at any layout a `u32` holds.
+    #[test]
+    fn the_versioned_name_fits_the_protocol() {
+        let tmp = TempDir::new();
+        let a = agent(tmp.path(), "0.4.0+gabc1234", b"a");
+        for layout in [TOOLS_DISK_LAYOUT, u32::MAX] {
+            let n = disk_name_at(layout, &v("2.330.0"), &a).unwrap();
+            assert!(n.as_str().len() <= MAX_NAME_LEN, "{n:?}");
+            assert!(n.as_str().ends_with(&format!("-l{layout}")));
+        }
     }
 
     #[test]
@@ -1540,6 +1618,70 @@ mod tests {
                 (MANIFEST_FILE.to_string(), 0o444),
             ]
         );
+        // The files and modes above, and the manifest's fields below, are layout
+        // 1. If either has to change, the build changed what the disk holds:
+        // bump TOOLS_DISK_LAYOUT with it, then update both here.
+        let manifest = serde_json::to_value(Manifest {
+            runner_version: String::new(),
+            runner_sha256: String::new(),
+            agent_version: String::new(),
+            agent_sha256: String::new(),
+        })
+        .unwrap();
+        let mut fields: Vec<_> = manifest.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "agent_sha256",
+                "agent_version",
+                "runner_sha256",
+                "runner_version"
+            ]
+        );
+        assert_eq!(
+            TOOLS_DISK_LAYOUT, 1,
+            "the layout changed: update the files, modes and fields this test pins"
+        );
+    }
+
+    /// A disk an older (or newer) daemon built to another layout is a miss: never
+    /// reused, never an error, and left for eviction to age out.
+    #[tokio::test]
+    async fn an_entry_at_another_layout_is_a_miss_not_an_error() {
+        let tmp = TempDir::new();
+        let root = tmp.path().join("tools-disks");
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let ag = agent(tmp.path(), "0.4.0", b"agent");
+        let old = ToolsDiskCache::at_layout(root.clone(), TOOLS_DISK_LAYOUT + 1)
+            .ensure(&src, &builder, &v("2.330.0"), &ag)
+            .await
+            .unwrap();
+
+        let cache = ToolsDiskCache::new(root);
+        let now = cache
+            .ensure(&src, &builder, &v("2.330.0"), &ag)
+            .await
+            .unwrap();
+        assert_ne!(now, old, "the other layout's disk is never picked");
+        assert_eq!(builder.calls.load(Ordering::Relaxed), 2, "a miss builds");
+        assert_eq!(
+            now,
+            cache
+                .ensure(&src, &builder, &v("2.330.0"), &ag)
+                .await
+                .unwrap()
+        );
+        assert_eq!(builder.calls.load(Ordering::Relaxed), 2, "and then hits");
+
+        // The orphan is still faber's to evict once idle; this layout's disk, in
+        // use, stays.
+        let in_use = HashSet::from([now.clone()]);
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        let evicted = cache.evict(&in_use, later, Duration::from_secs(60)).await;
+        assert_eq!(evicted, vec![old.clone()]);
+        assert!(cache.image_path(now.as_str()).exists());
+        assert!(!cache.image_path(old.as_str()).exists());
     }
 
     // --- one job's disk (#260) ---
@@ -1572,7 +1714,7 @@ mod tests {
         .await
         .unwrap();
         let want = format!(
-            "runner-2.330.0-agent-0.4.0.gabc1234-{}",
+            "runner-2.330.0-agent-0.4.0.gabc1234-{}-l{TOOLS_DISK_LAYOUT}",
             &hex(&sha(b"the installed agent"))[..8]
         );
         assert_eq!(name.as_str(), want, "derived, never configured");
