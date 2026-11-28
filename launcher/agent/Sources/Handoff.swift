@@ -146,6 +146,18 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
     say("config", true, "handed to runner-exec")
 
     let dir = home + "/" + Guest.runnerDirName
+    followHandoffReports(conn, core, sink, home: home, uid: uid, dir: dir, tarball: tarball, readTail: readTail)
+}
+
+/// Root follows runner-exec's reports on `conn` into `core`, one console line each, until
+/// run.sh ends or the connection does. Once `started` has arrived, a later step or a second
+/// `started` is ignored: job code runs as runner from then on, and must not rewrite the lines
+/// root already wrote for it. `tarball` and `dir` name the objects of runner-exec's steps;
+/// `readTail` reads the runner's tail from `home` as `uid`.
+func followHandoffReports(_ conn: Int32, _ core: AgentCore, _ sink: DiagnosticSink, home: String, uid: uid_t,
+                          dir: String, tarball: String?, readTail: (String, uid_t) -> RunnerTailFacts) {
+    func say(_ step: String, _ ok: Bool, _ why: String) { sink.emit(handoffLine(step, ok: ok, why)) }
+
     var deadline = Date().addingTimeInterval(HandoffDeadline.started)
     var startedAt: Date?
     // runner-exec streams its reports without waiting, so two can arrive in one read.
