@@ -688,10 +688,23 @@ machine itself. Here is the short version.
   `hw.memsize`, `hw.ncpu` (with the performance/efficiency split),
   `kern.memorystatus_vm_pressure_level`, `vm.swapusage` and
   `vm.compressor_bytes_used` on macOS; `/proc/meminfo`, the process's CPU affinity
-  and `/proc/pressure/memory` on Linux. `/api/state` shows it as `budget.machine`,
+  and `/proc/pressure/memory` on Linux. It also reads the swap-out counter
+  (`vm_stat`'s *Swapouts* on macOS, `/proc/vmstat`'s `pswpout` on Linux) and, on
+  macOS, the memory demand: anonymous pages from `vm_stat` plus
+  `vm.compressor_segment_pages_compressed`, in the page size it reports. A figure
+  that cannot be read costs only itself. `/api/state` shows it as `budget.machine`,
   with the VM's size and what it leaves the machine, in every mode. A VM
   boundary is the daemon having fewer bytes or cores than the machine, whatever
-  the platform.
+  the platform. Two fields are observed, not gated on: `swapout_rate_mib_per_min`
+  (MiB swapped out per minute over the last minute) and `demand_mib` (anonymous
+  plus compressed pages; macOS only), each `null` while unread or not fresh.
+- **The `machine` line.** The audit log gets one `machine` line at each change of
+  macOS's pressure level and at each start and end of a swap hold (never one per
+  tick). `action` is `pressure` or `swap`, `reason` the level entered or
+  `started` / `ended`; it carries `demand_mib`, `swapout_rate_mib_per_min` and
+  `swapout_peak_mib_per_min`, the highest rate since the previous `machine` line.
+  A host's own log is what thresholds for a swap-out-rate gate will be chosen
+  from (ADR-0021).
 - **The share.** `[host] keep_memory_gib` and `keep_cpus` are what the Docker VM
   and CI must leave the machine. Gate 1 plans against
   `min(MemTotal, machine RAM − keep_memory_gib)` and the CPU budget against
