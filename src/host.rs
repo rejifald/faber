@@ -257,6 +257,21 @@ pub fn fmt_gib(mib: u64) -> String {
     }
 }
 
+/// Two figures a message sets against each other ("below", "more than"), each
+/// with its unit. In GiB unless the two differ yet [`fmt_gib`] would print them
+/// alike, when both are in MiB, so a message never says one number is above
+/// another while showing the same number twice.
+pub fn fmt_gib_pair(a_mib: u64, b_mib: u64) -> (String, String) {
+    if a_mib != b_mib && fmt_gib(a_mib) == fmt_gib(b_mib) {
+        (format!("{a_mib} MiB"), format!("{b_mib} MiB"))
+    } else {
+        (
+            format!("{} GiB", fmt_gib(a_mib)),
+            format!("{} GiB", fmt_gib(b_mib)),
+        )
+    }
+}
+
 /// What to do about a Docker daemon that is not answering — ADR-0007, as
 /// amended by ADR-0024 §2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,11 +462,11 @@ impl Outage {
                 format!("{down} — admission refused until it answers")
             }
             Revival::NoRoom(short) => format!(
-                "{down} — not restarting it while the Docker volume has {} GiB free, below \
-                 the {} GiB admission floor: a restart cannot make room (ADR-0024). \
+                "{down} — not restarting it while the Docker volume has {} free, below \
+                 the {} admission floor: a restart cannot make room (ADR-0024). \
                  Admission refused until it answers",
-                fmt_gib(short.free_mib),
-                short.floor_gib
+                fmt_gib_pair(short.free_mib, short.floor_gib.saturating_mul(1024)).0,
+                fmt_gib_pair(short.free_mib, short.floor_gib.saturating_mul(1024)).1
             ),
             Revival::GaveUp { restarts } => format!(
                 "{down} — faber restarted it {restarts} times without it staying up for {}s \
@@ -1530,6 +1545,27 @@ mod tests {
         assert_eq!(fmt_gib(6 * GIB), "6");
         assert_eq!(fmt_gib(170), "0.2");
         assert_eq!(fmt_gib(0), "0");
+    }
+
+    #[test]
+    fn a_compared_pair_is_never_printed_alike() {
+        assert_eq!(
+            fmt_gib_pair(4128, 4096),
+            ("4128 MiB".to_string(), "4096 MiB".to_string())
+        );
+        assert_eq!(
+            fmt_gib_pair(5 * GIB, 4 * GIB),
+            ("5 GiB".to_string(), "4 GiB".to_string())
+        );
+        assert_eq!(
+            fmt_gib_pair(8397, 4096),
+            ("8.2 GiB".to_string(), "4 GiB".to_string())
+        );
+        // Equal figures are not "alike but different": they stay in GiB.
+        assert_eq!(
+            fmt_gib_pair(4096, 4096),
+            ("4 GiB".to_string(), "4 GiB".to_string())
+        );
     }
 
     #[test]

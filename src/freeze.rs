@@ -82,7 +82,7 @@ use tracing::{debug, info, warn};
 use crate::audit::{now_ms, Entry};
 use crate::config::DiskAdmission;
 use crate::docker::{self, JobContainer, KIND_DIND, KIND_RUNNER};
-use crate::host::{fmt_gib, DiskVolume};
+use crate::host::{fmt_gib, fmt_gib_pair, DiskVolume};
 use crate::limiter::MemReading;
 use crate::reconcile::{faber_mint_ts, Orchestrator};
 use crate::reserve::TripCause;
@@ -617,18 +617,20 @@ fn cause(
         (None, _) => {
             "the disk admission floor is off, and nothing stays frozen without it".to_string()
         }
-        (Some(_), Some(free)) if freezing => format!(
-            "{} GiB free on {}, below the {} GiB critical floor",
-            fmt_gib(free),
-            volume.describe(),
-            fmt_gib(CRITICAL_FLOOR_MIB)
-        ),
-        (Some(_), Some(free)) => format!(
-            "{} GiB free on {}, above the {} GiB the critical floor thaws at",
-            fmt_gib(free),
-            volume.describe(),
-            fmt_gib(THAW_ABOVE_MIB)
-        ),
+        (Some(_), Some(free)) if freezing => {
+            let (free, floor) = fmt_gib_pair(free, CRITICAL_FLOOR_MIB);
+            format!(
+                "{free} free on {}, below the {floor} critical floor",
+                volume.describe()
+            )
+        }
+        (Some(_), Some(free)) => {
+            let (free, thaw) = fmt_gib_pair(free, THAW_ABOVE_MIB);
+            format!(
+                "{free} free on {}, above the {thaw} the critical floor thaws at",
+                volume.describe()
+            )
+        }
         (Some(_), None) => "no fresh reading of the Docker volume".to_string(),
     }
 }
@@ -1429,6 +1431,23 @@ mod tests {
         assert_eq!(
             moves(&mut job, true, None).await,
             (true, vec![KIND_RUNNER.to_string()])
+        );
+    }
+
+    #[test]
+    fn a_cause_never_shows_free_and_the_floor_alike() {
+        assert_eq!(
+            cause(
+                FLOOR,
+                Some(CRITICAL_FLOOR_MIB - 10),
+                DiskVolume::Docker,
+                true
+            ),
+            "3062 MiB free on the Docker volume, below the 3072 MiB critical floor"
+        );
+        assert_eq!(
+            cause(FLOOR, Some(THAW_ABOVE_MIB + 10), DiskVolume::Docker, false),
+            "6154 MiB free on the Docker volume, above the 6144 MiB the critical floor thaws at"
         );
     }
 
