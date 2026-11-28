@@ -1391,7 +1391,10 @@ async fn run_watched<H: ImageBuildHost>(
 /// aside with no disk aside means there was no old disk, [`recover_asides`]);
 /// then the new disk goes in, and the new marker last. If a step fails, everything already
 /// moved is moved back in the reverse order, and a new disk with no old one to
-/// restore is removed; the old marker comes back only once its disk has. The
+/// restore is removed; the old marker comes back only once its disk has. When
+/// both come back, the rollback marks itself like [`recover_asides`] does (the
+/// marker to `.recovering` first, then the disk, then the marker), so a kill
+/// between its renames is finished by the next run. The
 /// asides are `.prev` names in `linux`, root's own directory. A run killed
 /// midway leaves its asides behind, possibly the only copy of the old image:
 /// so before anything else they are put back where the marker is missing
@@ -1443,6 +1446,22 @@ fn swap_in(
                    had_disk: bool,
                    had_marker: bool,
                    new_disk_in: bool| {
+        if had_disk && had_marker {
+            // The pair goes back the way `recover_asides` puts it back: the
+            // old marker marks the rollback first, so a kill between two
+            // renames never leaves an old disk with a marker aside and no
+            // disk aside (which the next run would read as a hand-deleted
+            // disk and discard). A failed step leaves what is left for
+            // `recover_asides` to finish.
+            if rename(&marker_prev, &marker_back).is_err() {
+                return;
+            }
+            if rename(&disk_prev, &disk).is_err() {
+                return;
+            }
+            let _ = rename(&marker_back, &marker);
+            return;
+        }
         let disk_back = if had_disk {
             rename(&disk_prev, &disk).is_ok()
         } else if new_disk_in {
@@ -3155,6 +3174,53 @@ mod tests {
                 let (d, m) = staged_pair(&tmp.0);
                 assert!(swap_in(&linux, &d, &m, &mut failing_at(1)).is_err());
                 let at = format!("new disk in: {new_disk_in}, killed before rename {fail}");
+                assert_eq!(
+                    std::fs::read(linux.join(DISK_FILE)).unwrap(),
+                    b"old disk",
+                    "{at}"
+                );
+                assert_eq!(
+                    std::fs::read(linux.join(MARKER_FILE)).unwrap(),
+                    b"old marker",
+                    "{at}"
+                );
+                let mut names: Vec<_> = std::fs::read_dir(&linux)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                assert_eq!(names, [DISK_FILE, MARKER_FILE], "{at}");
+            }
+        }
+    }
+
+    /// A landing that fails, whose rollback is then cut short after any of its
+    /// renames (everything from rename `cut` of the rollback on fails, as a
+    /// kill would): the next run finishes it, ending with the old disk and the
+    /// old marker side by side and nothing else.
+    #[test]
+    fn a_rollback_killed_after_any_step_is_finished_by_the_next_run() {
+        // Renames 1 and 2 are the asides, 3 the new disk, 4 the new marker.
+        for land_fail in [3usize, 4] {
+            for cut in 1..=3usize {
+                let tmp = TempDir::new();
+                let linux = tmp.0.join("linux");
+                std::fs::create_dir(&linux).unwrap();
+                std::fs::write(linux.join(DISK_FILE), b"old disk").unwrap();
+                std::fs::write(linux.join(MARKER_FILE), b"old marker").unwrap();
+                let (d, m) = staged_pair(&tmp.0);
+                let mut n = 0;
+                let e = swap_in(&linux, &d, &m, &mut |from, to| {
+                    n += 1;
+                    if n == land_fail || n >= land_fail + cut {
+                        return Err(std::io::Error::other("injected rename failure"));
+                    }
+                    std::fs::rename(from, to)
+                });
+                assert!(e.is_err());
+                let (d, m) = staged_pair(&tmp.0);
+                assert!(swap_in(&linux, &d, &m, &mut failing_at(1)).is_err());
+                let at = format!("landing failed at {land_fail}, rollback cut at {cut}");
                 assert_eq!(
                     std::fs::read(linux.join(DISK_FILE)).unwrap(),
                     b"old disk",
