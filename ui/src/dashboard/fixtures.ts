@@ -89,6 +89,8 @@ const healthyBudget: Budget = {
     swap_total_mib: 4096,
     swap_rise_mib: 0,
     compressor_mib: 1024,
+    swapout_rate_mib_per_min: 0,
+    demand_mib: 6144,
     hold: null,
     encroaches: [],
   },
