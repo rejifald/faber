@@ -65,17 +65,39 @@ Everything in ADR-0024 §4 still holds: only faber's cache volumes, whole
 top-level entries, a read-only scan, re-checked, renamed aside, then deleted.
 Timestamps cannot show that an entry is not being read. The VM's disk is mounted
 `relatime`, so a read refreshes atime at most once a day. An entry a running job
-is restoring from can look hours idle. So size and pressure deletes add two
+is restoring from can look hours idle. So size and pressure deletes add three
 rules, and an age-driven delete is unchanged:
 
-- **Never in a mounted volume.** Right before deleting, faber asks Docker whether
-  any running container mounts the volume. If one does, or the answer fails,
-  that volume loses only its expired entries this pass, and nothing for size or
-  pressure.
-- **Under the admission pause.** Size and pressure deletes run while admission is
-  paused, so no job can mount the volume between that check and the delete. The
-  pressure pass already holds the pause. The sweep scans with admission open and
-  takes the pause only when its plan holds a delete for size.
+- **Never in a mounted volume.** faber asks Docker whether any running container
+  mounts the volume before **every batch** of a size or pressure delete (at most
+  200 entries). If one does, or the answer fails, that volume loses only its
+  expired entries from that point on, and nothing more for size or pressure. The
+  sweep also asks once before it takes the pause: a volume a long-lived runner
+  always mounts then costs no pause and no settle wait.
+- **Under the admission pause, after a settle wait.** Size and pressure deletes
+  run while admission is paused, so no new claim can start a job. A fixed 30 s
+  wait follows the pause, so a claim admitted just before it can start its
+  container, and only then does the first batch's check run. The pressure pass
+  already holds the pause. The sweep scans with admission open and takes the
+  pause only when its plan, after its own mount check, still holds a delete for
+  size.
+- **Renamed aside before anything is removed.** The delete script re-measures
+  each entry, keeps one used since the scan, and renames the rest to
+  `.faber-expired-…` before it removes anything, so a job that mounts the volume
+  mid-delete sees each entry whole or absent.
+
+**What remains.** The pause keeps new claims out; it does not hold a mount check
+true. A claim admitted before the pause that takes longer than the settle wait
+to start its container (a variant build, a slow image pull) can start it while
+a batch runs, after that batch's check. An entry its job begins reading after
+the check and before that entry's rename disappears under it. An entry it wrote
+to before the script re-measured it is kept. The next batch's check sees the
+mount and stops the size and pressure deletes there, so the window is one batch.
+Waiting until every admitted claim has started its container was considered and
+rejected: faber cannot yet tell a claim still starting from one running a long
+job, so on a busy host it would never delete. *(Amended 2026-11-28,
+rejifald/faber#56. The text before said "no job can mount the volume between
+that check and the delete", which the pause alone never held.)*
 
 A busy repo's volume is therefore trimmed between its jobs. If it stays over its
 limit because a job always mounts it, the disk gate holds admission meanwhile.
