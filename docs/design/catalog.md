@@ -97,7 +97,7 @@ How many stories show each entry. Counted per story file.
 | VmSection | Blocks | 5 |
 | Activity | Screens | 7 |
 | Dashboard | Screens | 10 |
-| Jobs | Screens | 7 |
+| Jobs | Screens | 10 |
 | LimitsView | Screens | 10 |
 | Maintenance | Screens | 11 |
 | Memory | Screens | 9 |
@@ -1540,9 +1540,9 @@ The dashboard: the sidebar (brand, host card, the views, an update card) and the
 Jobs (/jobs, ADR-0056 § 5): one row per job class over a window, saying where its runs' time went (each phase's median, the job split into setup, steps and post steps), whether they waited or ran (the parked share and the gate that bound most often), and whether they were starved or idle (CPU used against reserved, time lost to throttling, bytes moved). A class under the profiling threshold is shown as profiling and sorts last. Anything not measured says so; it is never drawn as zero.
 
 - **Use when:** the dashboard's `/jobs` view, inside the Dashboard shell.
-- **States:** busy, loading, empty, failed, profiling class, macOS class, stale
+- **States:** busy, loading, empty, failed, profiling class, macOS class, stale, flagged repository, profiling repository, runs with no workflow run
 - **Source:** `src/screens/Jobs.tsx`
-- **Stories:** 7
+- **Stories:** 10
 
 | Prop | Type | Description |
 | --- | --- | --- |

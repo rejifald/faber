@@ -3112,6 +3112,7 @@ impl Orchestrator {
                     repo: &repo,
                     job_id: r.job_id,
                     executed_job_id: None,
+                    run_id: None,
                     // No class: nothing about a VM job feeds the learner.
                     class: None,
                     label: None,
@@ -4068,6 +4069,7 @@ impl Orchestrator {
             result: Some(result.to_string()),
             duration_ms: Some(run.duration_ms),
             executed_job_id: run.executed_job_id,
+            run_id: run.run_id,
             class: run.class.map(str::to_string),
             label: run.label.map(str::to_string),
             mem_peak_runner_mib: report.runner_peak_mib,
@@ -6232,6 +6234,7 @@ fn spawn_adopted(
                 repo: &a.repo,
                 job_id: a.job_id,
                 executed_job_id: None,
+                run_id: None,
                 class: class.as_deref(),
                 label: Some(&label),
                 profile: &orch.cfg.profiles[profile_idx].name,
@@ -7008,6 +7011,8 @@ fn spawn_provision(
                 repo: &repo,
                 job_id,
                 executed_job_id: executed,
+                // The claim's run names the job the runner was minted for only.
+                run_id: executed.is_none().then_some(run_id),
                 class: class.as_deref(),
                 label: label.as_deref(),
                 profile: &orch.cfg.profiles[profile_idx].name,
@@ -9114,6 +9119,11 @@ struct Finished<'a> {
     job_id: u64,
     /// The job GitHub actually dispatched to it, when that differs from `job_id`.
     executed_job_id: Option<u64>,
+    /// The workflow run of the job that ran: the claim's run when the runner ran
+    /// the job it was minted for, `None` when it ran another (ADR-0044) or the
+    /// claim had no run to name. A reader then takes the run from that job's
+    /// `decision` line.
+    run_id: Option<u64>,
     /// The learner class this sample was fed into — `None` when it was refused
     /// (see the `class` field of [`Record`]).
     class: Option<&'a str>,
@@ -15372,6 +15382,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: Some(9),
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · visual"),
                 profile: "linux-docker",
@@ -15411,6 +15422,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "linux-docker",
@@ -15447,6 +15459,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "macos",
@@ -15502,6 +15515,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: executed,
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",
@@ -15511,6 +15525,20 @@ pub(crate) mod tests {
             parked: &NOT_PARKED,
             duration_ms: 90_000,
         }
+    }
+
+    #[tokio::test]
+    async fn an_outcome_names_the_workflow_run_of_the_job_that_ran() {
+        let (orch, tmp) = test_orch();
+        let report = RunReport::default();
+        for (job_id, run_id) in [(7, Some(55)), (8, None)] {
+            let mut run = footprint_run(job_id, None);
+            run.run_id = run_id;
+            orch.record_outcome(run, &report).await;
+        }
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["run_id"], 55);
+        assert!(lines[1].get("run_id").is_none(), "{}", lines[1]);
     }
 
     #[tokio::test]
@@ -15812,6 +15840,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -15871,6 +15900,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 7,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -15960,6 +15990,7 @@ pub(crate) mod tests {
                 repo: "owner/demo",
                 job_id: MINTED_FOR,
                 executed_job_id: Some(RAN),
+                run_id: None,
                 class: Some("owner/demo::900::test"),
                 label: Some("owner/demo · CI · test"),
                 profile: "faber-docker",
@@ -16018,6 +16049,7 @@ pub(crate) mod tests {
                 // Unset because the runner ran exactly the job it was minted for —
                 // `class` being present is what says the attribution succeeded.
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16057,6 +16089,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::e2e"),
                 label: Some("o/r · ci · e2e"),
                 profile: "linux-docker",
@@ -16092,6 +16125,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16168,6 +16202,7 @@ pub(crate) mod tests {
                     repo: "o/r",
                     job_id: i as u64,
                     executed_job_id: None,
+                    run_id: None,
                     class: None,
                     label: None,
                     profile: "linux-docker",
@@ -16223,6 +16258,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 42,
                 executed_job_id: None,
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16246,6 +16282,7 @@ pub(crate) mod tests {
                 repo: "o/r",
                 job_id: 43,
                 executed_job_id: None,
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -16700,6 +16737,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: None,
+            run_id: None,
             class,
             label: Some("owner/demo · ci · e2e"),
             profile: "linux-docker",
@@ -20218,6 +20256,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: Some(job_id + 100),
+            run_id: None,
             class: None,
             label: None,
             profile: "linux-docker",
@@ -20313,6 +20352,7 @@ pub(crate) mod tests {
             repo: "owner/demo",
             job_id,
             executed_job_id: executed,
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",
