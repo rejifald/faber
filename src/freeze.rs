@@ -696,7 +696,7 @@ async fn disk_loop(orch: Arc<Orchestrator>, book: Book) {
             free_mib: reading.map(|r| r.free_mib),
             volume: reading.map(|r| r.volume).unwrap_or_default(),
         };
-        tick(&orch, &book, &mut failures, tick_no, ctx).await;
+        tick(&Real, &orch, &book, &mut failures, tick_no, ctx).await;
         tick_no += 1;
         tokio::time::sleep(FREEZE_TICK).await;
     }
@@ -705,6 +705,11 @@ async fn disk_loop(orch: Arc<Orchestrator>, book: Book) {
 /// The memory freeze (ADR-0033 §3), on every memory-tick reading. Also where
 /// the fallback's trips and re-arms that the probe loop saw are audited.
 async fn memory_loop(orch: Arc<Orchestrator>, book: Book) {
+    memory_loop_on(&Real, orch, book).await
+}
+
+/// [`memory_loop`] over `engine`.
+async fn memory_loop_on<E: Engine>(engine: &E, orch: Arc<Orchestrator>, book: Book) {
     let limiter = orch.limiter().clone();
     let (headroom, _) = limiter.memory_thresholds();
     if limiter.may_freeze_for_memory(now_ms()) {
@@ -723,30 +728,46 @@ async fn memory_loop(orch: Arc<Orchestrator>, book: Book) {
             return;
         }
         let reading: MemReading = *readings.borrow_and_update();
-        for event in limiter.take_reserve_events() {
-            orch.record_reserve(event).await;
+        if memory_step(engine, &orch, &book, &mut failures, tick_no, reading).await {
+            tick_no += 1;
         }
-        let now = now_ms();
-        let (headroom_mib, band_mib) = limiter.memory_thresholds();
-        let may_freeze = limiter.may_freeze_for_memory(now);
-        // Most readings need nothing listed: no memory freeze to hold or let go,
-        // and none to make. Only those that do pay for the `docker ps`.
-        let holding = book.lock().await.values().any(|r| *r == Reason::Memory);
-        if !memory_acts(holding, may_freeze, reading.available_mib, headroom_mib) {
-            continue;
-        }
-        let ctx = Ctx::Memory {
-            may_freeze,
-            available_mib: reading.available_mib,
-            headroom_mib,
-            band_mib,
-        };
-        let moved = tick(&orch, &book, &mut failures, tick_no, ctx).await;
-        if let Some(event) = trip_after(&limiter, moved, now) {
-            orch.record_reserve(event).await;
-        }
-        tick_no += 1;
     }
+}
+
+/// One memory reading: audit the fallback's events, then take the memory
+/// freeze's decision on it. `true` when a tick ran (containers were listed).
+async fn memory_step<E: Engine>(
+    engine: &E,
+    orch: &Orchestrator,
+    book: &Book,
+    failures: &mut Failures,
+    tick_no: u64,
+    reading: MemReading,
+) -> bool {
+    let limiter = orch.limiter();
+    for event in limiter.take_reserve_events() {
+        orch.record_reserve(event).await;
+    }
+    let now = now_ms();
+    let (headroom_mib, band_mib) = limiter.memory_thresholds();
+    let may_freeze = limiter.may_freeze_for_memory(now);
+    // Most readings need nothing listed: no memory freeze to hold or let go,
+    // and none to make. Only those that do pay for the `docker ps`.
+    let holding = book.lock().await.values().any(|r| *r == Reason::Memory);
+    if !memory_acts(holding, may_freeze, reading.available_mib, headroom_mib) {
+        return false;
+    }
+    let ctx = Ctx::Memory {
+        may_freeze,
+        available_mib: reading.available_mib,
+        headroom_mib,
+        band_mib,
+    };
+    let moved = tick(engine, orch, book, failures, tick_no, ctx).await;
+    if let Some(event) = trip_after(limiter, moved, now) {
+        orch.record_reserve(event).await;
+    }
+    true
 }
 
 /// Whether a memory reading is worth listing containers for: a memory freeze to
@@ -792,13 +813,54 @@ fn movable(jobs: &[Live<'_>], book: &HashMap<String, Reason>, own: Reason) -> Ve
         .collect()
 }
 
+/// What a tick reads and moves: the admitted claims, the live containers, and
+/// `docker pause` / `unpause`. A trait only so the loops can be driven end to end
+/// without a Docker daemon (as [`crate::docker`]'s `UsageProbe` is for the run
+/// sampler); outside a test it is always [`Real`], and nothing about a tick
+/// differs.
+pub(crate) trait Engine: Sync {
+    /// The claims admitted to Docker and still in flight.
+    fn claims(
+        &self,
+        orch: &Orchestrator,
+    ) -> impl std::future::Future<Output = Vec<Admitted>> + Send;
+
+    /// Every live runner and dind container ([`docker::live_job_containers`]).
+    fn list(&self) -> impl std::future::Future<Output = anyhow::Result<Vec<JobContainer>>> + Send;
+
+    /// Pause (`pause`) or unpause one container.
+    fn set_paused(
+        &self,
+        container: &JobContainer,
+        pause: bool,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+}
+
+/// The real engine: the orchestrator's claims and the Docker daemon.
+pub(crate) struct Real;
+
+impl Engine for Real {
+    async fn claims(&self, orch: &Orchestrator) -> Vec<Admitted> {
+        orch.admitted_docker_claims().await
+    }
+
+    async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
+        docker::live_job_containers().await
+    }
+
+    async fn set_paused(&self, container: &JobContainer, pause: bool) -> Result<(), String> {
+        set_paused(container, pause).await
+    }
+}
+
 /// One tick of one loop: read what is running and what is frozen, repair a job
 /// left half frozen, publish every claim's state, then take at most one decision
 /// over the jobs this loop may move — the running ones, and those frozen for its
 /// own reason. Every failure is logged here and costs only this tick, except a
 /// freeze or a thaw that fails, which passes that job over for
 /// [`RETRY_AFTER_TICKS`]. Returns the action that was carried out.
-async fn tick(
+async fn tick<E: Engine>(
+    engine: &E,
     orch: &Orchestrator,
     book: &Book,
     failures: &mut Failures,
@@ -811,13 +873,13 @@ async fn tick(
         return None;
     }
     let mut book = book.lock().await;
-    let claims = orch.admitted_docker_claims().await;
+    let claims = engine.claims(orch).await;
     // A runner no longer admitted is no longer frozen by anyone.
     book.retain(|runner, _| claims.iter().any(|c| c.runner == *runner));
     if claims.is_empty() {
         return None;
     }
-    let containers = match docker::live_job_containers().await {
+    let containers = match engine.list().await {
         Ok(found) => found,
         Err(e) => {
             debug!("critical floor: listing job containers: {e} — nothing decided this tick");
@@ -829,7 +891,7 @@ async fn tick(
     let mut jobs = live_jobs(&claims, &containers);
     failures.retain(jobs.iter().map(|j| j.claim.job_id));
     for job in &mut jobs {
-        settle(job).await;
+        settle(engine, job).await;
     }
     for claim in &claims {
         let paused = jobs
@@ -855,9 +917,9 @@ async fn tick(
     let (Action::Freeze(id) | Action::Thaw(id) | Action::Release(id)) = action;
     let job = jobs.iter_mut().find(|j| j.claim.job_id == id)?;
     let moved = match action {
-        Action::Freeze(_) => freeze(orch, job, &ctx, now).await,
-        Action::Thaw(_) => thaw(orch, job, own, ctx.cause(false), now).await,
-        Action::Release(_) => thaw(orch, job, own, RELEASE_CAUSE.to_string(), now).await,
+        Action::Freeze(_) => freeze(engine, orch, job, &ctx, now).await,
+        Action::Thaw(_) => thaw(engine, orch, job, own, ctx.cause(false), now).await,
+        Action::Release(_) => thaw(engine, orch, job, own, RELEASE_CAUSE.to_string(), now).await,
     };
     if moved {
         failures.succeeded(id);
@@ -877,7 +939,7 @@ async fn tick(
 }
 
 /// Bring a half-frozen job's dind into line with its runner ([`dind_out_of_line`]).
-async fn settle(job: &mut Live<'_>) {
+async fn settle<E: Engine>(engine: &E, job: &mut Live<'_>) {
     let Some(pause) = dind_out_of_line(job) else {
         return;
     };
@@ -891,15 +953,21 @@ async fn settle(job: &mut Live<'_>) {
         if pause { "frozen" } else { "running" },
         if pause { "freezing" } else { "thawing" }
     );
-    if set_paused(dind, pause).await.is_ok() {
+    if engine.set_paused(dind, pause).await.is_ok() {
         dind.paused = pause;
     }
 }
 
 /// Freeze a job, then say so: in the log, in the audit trail, and on its claim.
 /// `false` when its runner would not move.
-async fn freeze(orch: &Orchestrator, job: &mut Live<'_>, ctx: &Ctx, now: u64) -> bool {
-    if apply(job, true, move_container).await.is_err() {
+async fn freeze<E: Engine>(
+    engine: &E,
+    orch: &Orchestrator,
+    job: &mut Live<'_>,
+    ctx: &Ctx,
+    now: u64,
+) -> bool {
+    if apply(job, true, |c, p| mover(engine, c, p)).await.is_err() {
         return false;
     }
     let claim = job.claim;
@@ -931,14 +999,15 @@ async fn freeze(orch: &Orchestrator, job: &mut Live<'_>, ctx: &Ctx, now: u64) ->
 
 /// Thaw a job, then say so, the same three ways. `false` when it is still frozen,
 /// and then the failure goes on its claim, so `/api/state` shows why.
-async fn thaw(
+async fn thaw<E: Engine>(
+    engine: &E,
     orch: &Orchestrator,
     job: &mut Live<'_>,
     reason: Reason,
     cause: String,
     now: u64,
 ) -> bool {
-    if let Err(error) = apply(job, false, move_container).await {
+    if let Err(error) = apply(job, false, |c, p| mover(engine, c, p)).await {
         let mut cell = job.claim.frozen.lock().unwrap();
         *cell = thaw_failed(cell.take(), now, error);
         return false;
@@ -1006,9 +1075,9 @@ where
     }
 }
 
-/// Pause or unpause one container for real: [`apply`]'s mover outside a test.
-async fn move_container(container: JobContainer, pause: bool) -> Result<(), String> {
-    set_paused(&container, pause).await
+/// [`apply`]'s mover: `engine` pauses or unpauses one container.
+async fn mover<E: Engine>(engine: &E, container: JobContainer, pause: bool) -> Result<(), String> {
+    engine.set_paused(&container, pause).await
 }
 
 /// `docker pause` (`pause`) or `docker unpause` one container, logging a failure.
@@ -1973,5 +2042,379 @@ mod tests {
         assert!(squeeze_at_boot(&memory));
         assert!(!squeeze_at_boot(&disk));
         assert!(!squeeze_at_boot(&HashMap::new()));
+    }
+
+    // --- the memory loop, end to end (ADR-0033 §3, §4) -------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::config::ReserveSetting;
+
+    /// Below [`memory_line_mib`] of the test orchestrator's 1024 MiB headroom
+    /// (the line is 512).
+    const LOW: u64 = 300;
+    /// Above `headroom_mib + band_mib` (1024 + 512).
+    const HIGH: u64 = 4096;
+
+    /// A job's runner name.
+    fn runner_of(job_id: u64, ts: u64) -> String {
+        format!("faber-{job_id}-{ts}")
+    }
+
+    type FrozenCell = Arc<std::sync::Mutex<Option<FrozenView>>>;
+
+    /// The claims every engine below hands the loop: jobs `ids`, admitted in that
+    /// order, 1000 ms apart, each with its own frozen cell.
+    struct Claims(Vec<(u64, u64, FrozenCell)>);
+
+    impl Claims {
+        fn new(ids: &[u64]) -> Self {
+            Claims(
+                ids.iter()
+                    .enumerate()
+                    .map(|(i, id)| (*id, 1000 * (i as u64 + 1), Arc::default()))
+                    .collect(),
+            )
+        }
+
+        fn admitted(&self) -> Vec<Admitted> {
+            self.0
+                .iter()
+                .map(|(job_id, ts, frozen)| Admitted {
+                    job_id: *job_id,
+                    repo: "owner/demo".to_string(),
+                    runner: runner_of(*job_id, *ts),
+                    started_ms: *ts,
+                    frozen: frozen.clone(),
+                    job_over: false,
+                })
+                .collect()
+        }
+    }
+
+    /// An engine with no Docker: containers held in memory, every move recorded.
+    struct Fake {
+        claims: Claims,
+        containers: Mutex<Vec<JobContainer>>,
+        /// `(kind, claim, pause)`, in the order the loop moved them.
+        moves: Mutex<Vec<(String, String, bool)>>,
+        lists: AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(ids: &[u64]) -> Self {
+            let claims = Claims::new(ids);
+            let containers = claims
+                .0
+                .iter()
+                .flat_map(|(job_id, ts, _)| {
+                    let claim = docker::claim_id(&runner_of(*job_id, *ts)).to_string();
+                    [KIND_RUNNER, KIND_DIND].map(|kind| JobContainer {
+                        id: format!("{kind}-{claim}"),
+                        claim: claim.clone(),
+                        kind: kind.to_string(),
+                        paused: false,
+                    })
+                })
+                .collect();
+            Fake {
+                claims,
+                containers: Mutex::new(containers),
+                moves: Mutex::default(),
+                lists: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Engine for Fake {
+        async fn claims(&self, _: &Orchestrator) -> Vec<Admitted> {
+            self.claims.admitted()
+        }
+
+        async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Ok(self.containers.lock().unwrap().clone())
+        }
+
+        async fn set_paused(&self, container: &JobContainer, pause: bool) -> Result<(), String> {
+            self.moves.lock().unwrap().push((
+                container.kind.clone(),
+                container.claim.clone(),
+                pause,
+            ));
+            for c in self.containers.lock().unwrap().iter_mut() {
+                if c.id == container.id {
+                    c.paused = pause;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The `(job, kind)` of every paused container, sorted.
+    fn paused_set(containers: &[JobContainer]) -> Vec<(u64, String)> {
+        let mut set: Vec<_> = containers
+            .iter()
+            .filter(|c| c.paused)
+            .map(|c| {
+                (
+                    c.claim.split('-').next().unwrap().parse().unwrap(),
+                    c.kind.clone(),
+                )
+            })
+            .collect();
+        set.sort();
+        set
+    }
+
+    /// Both containers of each of `ids`, as [`paused_set`] sorts them.
+    fn frozen(ids: &[u64]) -> Vec<(u64, String)> {
+        let mut v: Vec<_> = ids
+            .iter()
+            .flat_map(|id| [KIND_DIND, KIND_RUNNER].map(|kind| (*id, kind.to_string())))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Drive [`memory_loop_on`] over `engine` with the readings of one squeeze and
+    /// its end, and return the paused set `probe` reads after each one. `quiet` is
+    /// how long to wait, after a reading's moves, for any move it should not make.
+    ///
+    /// Three jobs are admitted, the first the oldest. Three readings below the line
+    /// freeze the newest, then the next, and not a third ([`MAX_FROZEN`]); two above
+    /// `headroom_mib + band_mib` thaw them oldest first.
+    async fn squeeze<E: Engine>(
+        engine: &E,
+        orch: &Arc<Orchestrator>,
+        probe: impl Fn() -> Vec<(u64, String)>,
+        quiet: Duration,
+    ) -> Vec<Vec<(u64, String)>> {
+        orch.limiter().set_reserve_for_test(ReserveSetting::P75);
+        let book: Book = Arc::default();
+        let driver = async {
+            // Let the loop subscribe to the readings before the first one.
+            tokio::task::yield_now().await;
+            let mut seen = Vec::new();
+            for (n, reading) in [LOW, LOW, LOW, HIGH, HIGH].into_iter().enumerate() {
+                let before = probe();
+                orch.limiter()
+                    .observe_memory_for_test(Some(reading), now_ms());
+                // The third low reading changes nothing: the cap holds.
+                if n != 2 {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    while probe() == before {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "reading {n}: nothing moved"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                tokio::time::sleep(quiet).await;
+                seen.push(probe());
+            }
+            seen
+        };
+        tokio::select! {
+            _ = memory_loop_on(engine, orch.clone(), book) => unreachable!("the loop ended"),
+            seen = driver => seen,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_loop_freezes_newest_first_thaws_oldest_first_and_audits_it() {
+        let (orch, _tmp) = crate::reconcile::tests::test_orch();
+        let fake = Fake::new(&[1, 2, 3]);
+        let seen = squeeze(
+            &fake,
+            &orch,
+            || paused_set(&fake.containers.lock().unwrap()),
+            Duration::from_millis(150),
+        )
+        .await;
+
+        // Job 3 (the newest) is frozen, then 2, and a third low reading freezes
+        // nothing more. Then 2 (the older) thaws first, then 3.
+        assert_eq!(MAX_FROZEN, 2);
+        assert_eq!(
+            seen,
+            [
+                frozen(&[3]),
+                frozen(&[2, 3]),
+                frozen(&[2, 3]),
+                frozen(&[3]),
+                frozen(&[])
+            ]
+        );
+        // The third low reading did list containers (the loop was holding), so the
+        // cap, not a skipped tick, is what kept job 1 running.
+        assert!(fake.lists.load(Ordering::SeqCst) >= 5);
+
+        // Every move, in order: a freeze stops the runner first, a thaw starts the
+        // daemon first.
+        let m = |kind: &str, job: u64, pause: bool| {
+            (kind.to_string(), format!("{job}-{}", job * 1000), pause)
+        };
+        assert_eq!(
+            *fake.moves.lock().unwrap(),
+            [
+                m("runner", 3, true),
+                m("dind", 3, true),
+                m("runner", 2, true),
+                m("dind", 2, true),
+                m("dind", 2, false),
+                m("runner", 2, false),
+                m("dind", 3, false),
+                m("runner", 3, false),
+            ]
+        );
+
+        // The audit log: a freeze line and a thaw line per job, all for memory, and
+        // one reserve trip, however many freezes the squeeze took.
+        let lines: Vec<_> = orch
+            .audit_log()
+            .read_kind("freeze")
+            .into_iter()
+            .map(|e| (e.runner.unwrap(), e.action.unwrap(), e.reason.unwrap()))
+            .collect();
+        let line = |job: u64, action: &str| {
+            (
+                runner_of(job, job * 1000),
+                action.to_string(),
+                "memory".to_string(),
+            )
+        };
+        assert_eq!(
+            lines,
+            [
+                line(3, "frozen"),
+                line(2, "frozen"),
+                line(2, "thawed"),
+                line(3, "thawed")
+            ]
+        );
+        let reserve = orch.audit_log().read_kind(crate::reserve::AUDIT_KIND);
+        assert_eq!(
+            reserve
+                .iter()
+                .filter_map(|e| e.action.as_deref())
+                .collect::<Vec<_>>(),
+            ["trip"]
+        );
+        assert_eq!(reserve[0].reason.as_deref(), Some("freeze"));
+    }
+
+    // --- a live run ----------------------------------------------------------------
+
+    /// Removes the stub containers a live run made, however it ends.
+    struct Stubs(Vec<String>);
+
+    impl Drop for Stubs {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("docker")
+                    .args(["rm", "-f", name])
+                    .output();
+            }
+        }
+    }
+
+    /// The real lister and mover over fixed claims.
+    struct LiveDocker(Claims);
+
+    impl Engine for LiveDocker {
+        async fn claims(&self, _: &Orchestrator) -> Vec<Admitted> {
+            self.0.admitted()
+        }
+
+        async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
+            docker::live_job_containers().await
+        }
+
+        async fn set_paused(&self, container: &JobContainer, pause: bool) -> Result<(), String> {
+            set_paused(container, pause).await
+        }
+    }
+
+    /// The same squeeze as the unit test, against a real Docker daemon: three stub
+    /// runner/dind pairs carrying faber's job labels, each a `sleep`, paused and
+    /// unpaused by the real lister and mover and read back with `docker inspect`.
+    ///
+    /// ```sh
+    /// cargo test --lib freeze::tests::live -- --ignored --nocapture
+    /// ```
+    ///
+    /// **Which Docker it reaches.** faber's `docker_command()` pins its own Linux
+    /// VM's socket only on a host set up in the SYSTEM layout
+    /// (`/etc/faber/setup.json` present and trusted). Anywhere else it passes
+    /// `DOCKER_HOST` and `DOCKER_CONTEXT` through, so the test uses whatever the
+    /// `docker` CLI uses: the current context, or
+    /// `DOCKER_HOST=unix:///path/to/docker.sock` to choose another. On a set-up
+    /// host, run it as an account that can reach faber's socket, or not at all.
+    ///
+    /// The image (default `busybox`, override with `FABER_LIVE_IMAGE`) must be
+    /// present or pullable. The containers are named `faber-live-freeze-*`, carry
+    /// `org.faber.owned=true` and job ids no real job has, and are removed on the
+    /// way out, a failure included.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a Docker daemon and a small image"]
+    async fn live_the_memory_loop_pauses_and_unpauses_real_containers() {
+        let image = std::env::var("FABER_LIVE_IMAGE").unwrap_or_else(|_| "busybox".into());
+        let engine = LiveDocker(Claims::new(&[990_001, 990_002, 990_003]));
+        let name_of = |claim: &str, kind: &str| format!("faber-live-freeze-{claim}-{kind}");
+        let mut stubs = Stubs(Vec::new());
+        for (job_id, ts, _) in &engine.0 .0 {
+            let claim = docker::claim_id(&runner_of(*job_id, *ts)).to_string();
+            for kind in [KIND_RUNNER, KIND_DIND] {
+                let name = name_of(&claim, kind);
+                stubs.0.push(name.clone());
+                let out = std::process::Command::new("docker")
+                    .args(["run", "-d", "--name", &name])
+                    .args(["--label", &format!("{}=true", docker::LABEL_OWNED)])
+                    .args(["--label", &format!("{}={kind}", docker::LABEL_KIND)])
+                    .args(["--label", &format!("{}={claim}", docker::LABEL_ID)])
+                    .args([image.as_str(), "sleep", "600"])
+                    .output()
+                    .expect("run docker");
+                assert!(
+                    out.status.success(),
+                    "docker run {name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        // `docker inspect`'s word on which of the stubs are paused.
+        let probe = || {
+            let mut set = Vec::new();
+            for (job_id, ts, _) in &engine.0 .0 {
+                let claim = docker::claim_id(&runner_of(*job_id, *ts)).to_string();
+                for kind in [KIND_RUNNER, KIND_DIND] {
+                    let out = std::process::Command::new("docker")
+                        .args(["inspect", "-f", "{{.State.Paused}}"])
+                        .arg(name_of(&claim, kind))
+                        .output()
+                        .expect("docker inspect");
+                    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+                        set.push((*job_id, kind.to_string()));
+                    }
+                }
+            }
+            set.sort();
+            set
+        };
+        let (orch, _tmp) = crate::reconcile::tests::test_orch();
+        let seen = squeeze(&engine, &orch, probe, Duration::from_secs(3)).await;
+        assert_eq!(
+            seen,
+            [
+                frozen(&[990_003]),
+                frozen(&[990_002, 990_003]),
+                frozen(&[990_002, 990_003]),
+                frozen(&[990_003]),
+                frozen(&[])
+            ]
+        );
     }
 }
