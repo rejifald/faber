@@ -352,6 +352,55 @@ pub fn render_session_agent_plist(program: &[String], log: &str) -> String {
     out
 }
 
+/// The label of the session agent's watcher (ADR-0051, addendum).
+pub const SESSION_WATCH_LABEL: &str = "io.github.rejifald.faber.mac-vm-supervisor-watch";
+
+/// The watcher: a LaunchAgent in the same account and session that, once a
+/// minute and at load, bootstraps the session agent's plist into `gui/<uid>`.
+/// KeepAlive does not survive a `bootout`, so a supervisor agent that was
+/// booted out stays gone until something loads it again; this is that. An
+/// agent that is already loaded makes the bootstrap fail harmlessly, so its
+/// output goes nowhere. No KeepAlive: it runs on its interval and exits.
+/// Needs no privilege and trusts nothing the account cannot already write:
+/// it loads the account's own plist into the account's own domain. Every
+/// string is escaped. Pure.
+pub fn render_session_watch_plist(uid: u32, agent_plist: &Path) -> String {
+    let string = |s: &str| format!("<string>{}</string>", xml_escape(s));
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <!-- Written by `sudo faber setup` (ADR-0051); `sudo faber uninstall` removes it. -->\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    let key = |out: &mut String, k: &str, v: String| {
+        out.push_str(&format!("    <key>{k}</key>\n    {v}\n"));
+    };
+    key(&mut out, "Label", string(SESSION_WATCH_LABEL));
+    let argv = [
+        "/bin/launchctl".to_string(),
+        "bootstrap".to_string(),
+        format!("gui/{uid}"),
+        agent_plist.display().to_string(),
+    ];
+    let args: String = argv
+        .iter()
+        .map(|a| format!("        {}\n", string(a)))
+        .collect();
+    key(
+        &mut out,
+        "ProgramArguments",
+        format!("<array>\n{args}    </array>"),
+    );
+    key(&mut out, "LimitLoadToSessionType", string("Aqua"));
+    key(&mut out, "RunAtLoad", "<true/>".into());
+    key(&mut out, "StartInterval", "<integer>60</integer>".into());
+    key(&mut out, "StandardOutPath", string("/dev/null"));
+    key(&mut out, "StandardErrorPath", string("/dev/null"));
+    out.push_str("</dict>\n</plist>\n");
+    out
+}
+
 /// The VM supervisor's LaunchDaemon: `_faber_vm` runs the launcher's
 /// `supervise`, and its per-VM children outlive it. Pure.
 pub fn render_supervisor_plist(layout: &SystemLayout, args: &SupervisorArgs) -> String {
@@ -795,6 +844,37 @@ mod tests {
             "system/io.github.rejifald.faber.wall"
         );
         assert!(WALL_PLIST.ends_with(&format!("/{WALL_LABEL}.plist")));
+    }
+
+    /// The watcher bootstraps the agent's plist into the account's own domain
+    /// every minute, is never kept alive, and says nothing.
+    #[test]
+    fn the_session_watch_plist_bootstraps_the_agent_every_minute() {
+        let plist = render_session_watch_plist(
+            600,
+            Path::new("/var/db/faber-mac/Library/LaunchAgents/a&b.plist"),
+        );
+        assert_eq!(plist_value(&plist, "Label"), SESSION_WATCH_LABEL);
+        assert_eq!(
+            strings(&plist_section(&plist, "ProgramArguments")),
+            [
+                "/bin/launchctl",
+                "bootstrap",
+                "gui/600",
+                "/var/db/faber-mac/Library/LaunchAgents/a&amp;b.plist"
+            ]
+        );
+        assert_eq!(plist_value(&plist, "LimitLoadToSessionType"), "Aqua");
+        assert_eq!(plist_section(&plist, "RunAtLoad"), "<true/>");
+        assert_eq!(
+            plist_section(&plist, "StartInterval"),
+            "<integer>60</integer>"
+        );
+        assert!(!plist.contains("KeepAlive"), "{plist}");
+        assert!(!plist.contains("UserName"), "{plist}");
+        assert_eq!(plist_value(&plist, "StandardOutPath"), "/dev/null");
+        assert_eq!(plist_value(&plist, "StandardErrorPath"), "/dev/null");
+        assert_eq!(SESSION_WATCH_LABEL, format!("{SESSION_AGENT_LABEL}-watch"));
     }
 
     /// The supervisor runs as `_faber_vm`, abandons its process group, and
