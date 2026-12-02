@@ -1379,8 +1379,18 @@ pub async fn execute(
                 super::session::apply::undo(undo, &u.layout, runner)?;
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = undo;
-                    println!("  skipped (macOS only): {}", step.render(u.os));
+                    // A fixed label, not the plan's line: that one carries the
+                    // account's uid or its crypto-user UUID.
+                    use super::session::SessionUndo;
+                    let what = match undo {
+                        SessionUndo::StopWatcher { .. } => "stop the agent watcher",
+                        SessionUndo::Logout { .. } => "log out the login session",
+                        SessionUndo::AutoLoginOff => "turn off auto-login",
+                        SessionUndo::RestoreShowOther => "restore the login window setting",
+                        SessionUndo::UpdatePreboot => "update the FileVault screen's users",
+                        SessionUndo::CheckCryptoUser { .. } => "verify the disk's crypto users",
+                    };
+                    println!("  skipped (macOS only): {what}");
                 }
             }
             UStep::Leave(why) => println!("  left alone: {why}"),
