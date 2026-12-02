@@ -6,11 +6,11 @@ date: 2026-10-11
 
 # Updating a host by hand, from source
 
-Until the ADR-0031 cut, a host is updated by building `main` and installing it
-yourself. No release can install before then: the release policy's repository ID
-is a placeholder that refuses every release, and a private user-owned repository
-can't hold GitHub attestations. The dashboard's update button only installs from
-the release channel, so it has nothing to offer.
+A host that follows releases updates itself from the release channel
+(ADR-0006, ADR-0031). Use this runbook to put a build of `main` on a host
+between releases, for example to validate it before it ships. Such a build must
+carry the last release's version stamp (step 2), or the host's own updater
+undoes it. The dashboard's update button only installs from the release channel.
 
 This covers one macOS host, in either layout:
 - per-user, with faber running as a LaunchAgent;
@@ -42,13 +42,53 @@ Never build from a checkout another session is working in, and never from the
 primary checkout while CI runs out of it.
 
 ```sh
-git -C <repo> fetch origin
+git -C <repo> fetch origin --tags
 git -C <repo> worktree add /tmp/faber-build origin/main
 cd /tmp/faber-build
+```
+
+### Stamp the version before you build
+
+A local build reports the version committed in `Cargo.toml`, which releases no
+longer bump, so it is older than the release the host already runs. Installed
+as it is, one of two things goes wrong:
+
+- **Setup keeps the old daemon.** Setup never replaces a daemon whose version
+  marker says it is newer than the binary it runs from. The plan then changes
+  little more than the CLI copy (and the Linux VM image, if its guest files
+  changed), and the daemon, launcher, agent and app stay as they were. `--replace-daemon` forces the swap, but leads to the
+  next problem.
+- **The host downgrades itself.** A host with `[update] enabled = true` follows
+  releases. A daemon that reports an older version than the last published
+  release installs that release once it has matured, which throws away every
+  change built since.
+
+So stamp the worktree with **the last published release's version**, the way
+`release.yml`'s "Stamp the version" step does for a release. Never stamp the
+*next* version: a host reporting it already would not install that release
+when it is published. The stamp edits five tracked files in this throwaway
+worktree only, and never gets committed.
+
+```sh
+VERSION="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD | sed 's/^v//')"
+export VERSION && echo "stamping $VERSION"   # e.g. 0.4.0
+perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml desktop/src-tauri/Cargo.toml
+perl -0pi -e 's/(\nname = "faber"\nversion = ")[^"]*"/$1$ENV{VERSION}"/' Cargo.lock
+perl -0pi -e 's/(\nname = "faber-menubar"\nversion = ")[^"]*"/$1$ENV{VERSION}"/' desktop/src-tauri/Cargo.lock
+perl -0pi -e 's/^(  "version": ")[^"]*"/$1$ENV{VERSION}"/m' desktop/src-tauri/tauri.conf.json
+git diff --stat   # five files, one line each
+```
+
+Then build:
+
+```sh
 ( cd ui && npm ci && npm run build )   # the web UI the daemon embeds
 FABER_REQUIRE_UI=1 cargo build --release --locked
-./target/release/faber --version      # faber <version>+g<sha of origin/main>
+./target/release/faber --version      # faber <the stamped version>+g<sha of origin/main>
 ```
+
+Every piece reports the stamp: the daemon, the launcher and the agent (which
+`launcher/build.sh` derives from `Cargo.toml`), and the app's `FaberBuild`.
 
 ## 3. Check the new binary accepts this host's config
 
@@ -122,7 +162,8 @@ no rollback either. After a failed run, re-run setup from the build you meant
 to install, or from the previous one.
 
 Setup takes the launcher and the guest agent from beside the binary it runs
-from, so build all three into one directory the operator owns:
+from, so build all three into one directory the operator owns, in the worktree
+you stamped in step 2:
 
 ```sh
 OUT="$HOME/faber-update" && rm -rf "$OUT" && mkdir -m 700 "$OUT"
@@ -163,6 +204,10 @@ Read the plan before you answer `y`. A normal update changes:
 - the service step ("the running daemon is drained … its binary swapped");
 - the launcher, the agent and the CLI copy;
 - the menu-bar app.
+
+If the daemon binary shows as `kept: its version marker says <x>, newer than
+this binary`, or setup prints `CLI <x> < daemon <y>` before the plan, the build
+was not stamped. Answer `N`, stamp the worktree as in step 2 and build again.
 
 It can also show **the Linux VM image** as out of date, and plan a rebuild that
 takes up to 30 minutes. That happens when this build changed the image's guest
