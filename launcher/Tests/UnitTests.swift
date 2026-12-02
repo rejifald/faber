@@ -395,3 +395,16 @@ func testVersion(_ t: Harness) {
     t.check("the stamped version is a semver with optional build metadata",
             faberVMVersion.range(of: pattern, options: .regularExpression) != nil, faberVMVersion)
 }
+
+@MainActor
+func testLogTimestamps(_ t: Harness) {
+    t.check("epoch", logTimestamp(Date(timeIntervalSince1970: 0)) == "1970-01-01T00:00:00.000Z")
+    t.check("milliseconds and UTC", logTimestamp(Date(timeIntervalSince1970: 1_796_201_802.752)) == "2026-12-02T08:56:42.752Z",
+            logTimestamp(Date(timeIntervalSince1970: 1_796_201_802.752)))
+    t.check("a leap day", logTimestamp(Date(timeIntervalSince1970: 1_709_164_799.999)) == "2024-02-28T23:59:59.999Z")
+    let at = Date(timeIntervalSince1970: 1_796_201_802.752)
+    t.check("a stamped line is the timestamp, one space, the line unchanged",
+            stamped("faber-vm: slot 0: stopped reason=requested", on: true, at: at)
+                == "2026-12-02T08:56:42.752Z faber-vm: slot 0: stopped reason=requested")
+    t.check("a line is untouched when stamping is off", stamped("protocol=2", on: false, at: at) == "protocol=2")
+}

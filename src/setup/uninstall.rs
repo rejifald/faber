@@ -334,6 +334,11 @@ impl UStep {
                 use super::session::{list_crypto_users, update_preboot, SessionUndo, KCPASSWORD};
                 use crate::platform::layout::FABER_MAC_ACCOUNT;
                 match undo {
+                    SessionUndo::StopWatcher { uid } => format!(
+                        "stop        {FABER_MAC_ACCOUNT}'s agent watcher, before its agent \
+                         (launchctl bootout gui/{uid}/{})",
+                        crate::platform::service::SESSION_WATCH_LABEL
+                    ),
                     SessionUndo::Logout { uid } => format!(
                         "log out     {FABER_MAC_ACCOUNT}'s login session (launchctl bootout \
                          gui/{uid})"
@@ -717,6 +722,8 @@ fn session_steps(
     let ours = session_account(s);
     if let Some(Ok(uid)) = ours {
         if s.session_up {
+            // The watcher first, or it loads the agent again within a minute.
+            steps.push(UStep::Session(SessionUndo::StopWatcher { uid }));
             steps.push(UStep::Session(SessionUndo::Logout { uid }));
         }
     }
@@ -2355,6 +2362,7 @@ mod tests {
                 .position(|s| s == want)
                 .unwrap_or_else(|| panic!("{want:?} missing: {steps:#?}"))
         };
+        let watcher = at(&UStep::Session(SessionUndo::StopWatcher { uid: 600 }));
         let logout = at(&UStep::Session(SessionUndo::Logout { uid: 600 }));
         let autologin = at(&UStep::Session(SessionUndo::AutoLoginOff));
         let other = at(&UStep::Session(SessionUndo::RestoreShowOther));
@@ -2369,6 +2377,14 @@ mod tests {
         ));
         let etc = at(&UStep::RemoveEtcDir(u.layout.etc_dir.clone()));
         let faber = at(&UStep::DeleteUser(FABER_ACCOUNT.into()));
+        assert!(
+            watcher < logout,
+            "the watcher goes before the agent, or it resurrects it"
+        );
+        assert!(
+            watcher < home,
+            "the watcher is stopped before its plist goes"
+        );
         assert!(logout < autologin && autologin < other && other < home);
         assert!(other < etc, "the kept setting lives in /etc/faber");
         assert!(home < etc && etc < user, "files before accounts");

@@ -144,6 +144,17 @@ pub fn agent_path() -> PathBuf {
         .join(agent_file())
 }
 
+/// The watcher LaunchAgent's file, beside the agent's.
+pub fn watch_file() -> String {
+    format!("{}.plist", service::SESSION_WATCH_LABEL)
+}
+/// The watcher's path.
+pub fn watch_path() -> PathBuf {
+    Path::new(FABER_MAC_HOME)
+        .join("Library/LaunchAgents")
+        .join(watch_file())
+}
+
 /// How the account's session comes back after a reboot (ADR-0051).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RebootMode {
@@ -298,6 +309,8 @@ pub struct SessionProbe {
     /// Each of [`SessionDir::ALL`]; one left out reads as missing.
     pub dirs: Vec<(SessionDir, DirProbe)>,
     pub agent: FileState,
+    /// The agent's watcher, [`watch_path`].
+    pub watcher: FileState,
     /// [`SSH_DENY`].
     pub ssh_deny: FileState,
 }
@@ -338,6 +351,10 @@ pub enum SessionAction {
     ShowOtherRestore,
     /// Write the LaunchAgent, owned by the account.
     InstallAgent {
+        uid: u32,
+    },
+    /// Write the watcher LaunchAgent beside the agent's, owned by the account.
+    InstallWatcher {
         uid: u32,
     },
     /// Restart the agent in the account's session onto what this run
@@ -392,6 +409,11 @@ pub fn agent_plist(layout: &SystemLayout, faber_uid: u32) -> String {
     let argv =
         service::session_supervisor_argv(layout, &super::vm_runtime::supervisor_args(faber_uid));
     service::render_session_agent_plist(&argv, &agent_log())
+}
+
+/// The watcher's bytes: it bootstraps [`agent_path`] into `gui/<uid>`.
+pub fn watch_plist(session_uid: u32) -> String {
+    service::render_session_watch_plist(session_uid, &agent_path())
 }
 
 fn node() -> String {
@@ -1017,6 +1039,35 @@ pub fn plan_steps(s: &HostState, p: &SessionProbe, o: &SessionOpts) -> Vec<Step>
         ),
     }
 
+    // Its watcher: a second LaunchAgent that loads the first again if it is
+    // ever booted out.
+    let watch = watch_path().display().to_string();
+    let watch_state = if creates || p.home == HomeState::Missing {
+        FileState::Missing
+    } else {
+        p.watcher
+    };
+    let watch_detail = "reloads the supervisor's LaunchAgent once a minute if it has been booted \
+                        out (KeepAlive does not survive that)";
+    let watch_step = |status: Status, detail: String, change: bool| {
+        let st = step(sec(), status, watch.clone(), detail).item("LaunchAgent");
+        if change {
+            st.doing(Action::Session(SessionAction::InstallWatcher { uid }))
+        } else {
+            st
+        }
+    };
+    out.push(match watch_state {
+        FileState::Missing => watch_step(Status::WillCreate, watch_detail.into(), true),
+        FileState::Differs => watch_step(Status::WillChange, watch_detail.into(), true),
+        FileState::Same => watch_step(Status::Ok, watch_detail.into(), false),
+        FileState::Unknown => watch_step(
+            Status::Ok,
+            format!("{watch_detail}; readable with sudo"),
+            false,
+        ),
+    });
+
     out.extend(record_step(
         s,
         Some(SessionAccount {
@@ -1051,6 +1102,9 @@ pub fn restart_steps(main: &[Step], p: &SessionProbe) -> Vec<Step> {
             Some(Action::Vm(VmAction::InstallLauncher)) => Some("a new launcher"),
             Some(Action::Vm(VmAction::WritePlan)) => Some("a new network plan"),
             Some(Action::Session(SessionAction::InstallAgent { .. })) => Some("a new agent file"),
+            Some(Action::Session(SessionAction::InstallWatcher { .. })) => {
+                Some("a new watcher file")
+            }
             _ => None,
         })
         .collect();
@@ -1062,10 +1116,12 @@ pub fn restart_steps(main: &[Step], p: &SessionProbe) -> Vec<Step> {
         Status::WillChange,
         "session supervisor",
         format!(
-            "restarted (bootout + bootstrap gui/{}/{}) if {FABER_MAC_ACCOUNT} has a session, onto {}; \
-             without one it starts on them at the next login. Its VMs keep running",
+            "restarted (bootout + bootstrap gui/{}/{}, its watcher {} stopped around it) if \
+             {FABER_MAC_ACCOUNT} has a session, onto {}; without one both start on them at the \
+             next login. Its VMs keep running",
             user.uid,
             service::SESSION_AGENT_LABEL,
+            service::SESSION_WATCH_LABEL,
             why.join(" and ")
         ),
     )
@@ -1231,6 +1287,10 @@ pub struct SessionUninstall {
 /// One of uninstall's session steps that is not a plain file or account step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionUndo {
+    /// `launchctl bootout gui/<uid>/<watcher label>`, before anything else of
+    /// the account's is booted out: left loaded, the watcher would load the
+    /// supervisor's agent again within a minute.
+    StopWatcher { uid: u32 },
     /// `launchctl bootout gui/<uid>`: the account's session ends, and with it
     /// anything its agent started.
     Logout { uid: u32 },
@@ -1469,25 +1529,25 @@ pub mod probe {
     /// The LaunchAgent in `home`, the account's own directory, compared with
     /// `want`: each directory opened beneath the last without following a
     /// symlink.
-    pub fn agent_state_in(home: &Dir, want: &[u8]) -> FileState {
+    pub fn agent_state_in(home: &Dir, file: &str, want: &[u8]) -> FileState {
         let dir = home
             .subdir("Library")
             .and_then(|lib| lib.subdir("LaunchAgents"));
         match dir {
-            Ok(dir) => file_state_in(&dir, &agent_file(), want),
+            Ok(dir) => file_state_in(&dir, file, want),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileState::Missing,
             Err(_) => FileState::Differs,
         }
     }
 
-    fn agent_state(want: &[u8]) -> FileState {
+    fn agent_state(file: &str, want: &[u8]) -> FileState {
         let home =
             fsx::root_dir_chain_existing(Path::new(HOME_PARENT)).and_then(|parent| match parent {
                 Some(p) => p.subdir(home_name()).map(Some),
                 None => Ok(None),
             });
         match home {
-            Ok(Some(home)) => agent_state_in(&home, want),
+            Ok(Some(home)) => agent_state_in(&home, file, want),
             Ok(None) => FileState::Missing,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileState::Missing,
             Err(_) => FileState::Differs,
@@ -1526,7 +1586,15 @@ pub mod probe {
             (HomeState::Missing, _) => FileState::Missing,
             (_, None) => FileState::Unknown,
             (_, Some(faber)) if s.privileged => {
-                agent_state(agent_plist(&s.layout, faber).as_bytes())
+                agent_state(&agent_file(), agent_plist(&s.layout, faber).as_bytes())
+            }
+            _ => FileState::Unknown,
+        };
+        let watcher = match (&home, user.as_ref()) {
+            (HomeState::Missing, _) => FileState::Missing,
+            (_, None) => FileState::Unknown,
+            (_, Some(u)) if s.privileged => {
+                agent_state(&watch_file(), watch_plist(u.uid).as_bytes())
             }
             _ => FileState::Unknown,
         };
@@ -1543,6 +1611,7 @@ pub mod probe {
             home,
             dirs,
             agent,
+            watcher,
             ssh_deny: ssh_deny_state(),
         })
     }
@@ -1608,7 +1677,9 @@ pub mod apply {
             SessionAction::AutoLoginOff => 6,
             SessionAction::AutoLoginOn => 7,
             SessionAction::ShowOtherOn { .. } | SessionAction::ShowOtherRestore => 8,
-            SessionAction::InstallAgent { .. } | SessionAction::Record(_) => 9,
+            SessionAction::InstallAgent { .. }
+            | SessionAction::InstallWatcher { .. }
+            | SessionAction::Record(_) => 9,
             SessionAction::RestartAgent { .. } => 10,
         };
         let mut ordered = actions;
@@ -1642,6 +1713,7 @@ pub mod apply {
                 SessionAction::ShowOtherOn { prev } => show_other_on(s, runner, prev.as_deref())?,
                 SessionAction::ShowOtherRestore => show_other_restore(s, runner)?,
                 SessionAction::InstallAgent { uid } => install_agent(s, *uid)?,
+                SessionAction::InstallWatcher { uid } => install_watcher(s, *uid)?,
                 SessionAction::Record(_) => {}
                 SessionAction::RestartAgent { uid } => restart_agent(runner, *uid)?,
             }
@@ -1686,26 +1758,29 @@ pub mod apply {
         let domain = format!("gui/{uid}");
         if !service::launchd::is_loaded(runner, &domain) {
             println!(
-                "  {FABER_MAC_ACCOUNT} has no session: its supervisor starts on this launcher at \
-                 the next login"
+                "  {FABER_MAC_ACCOUNT} has no session: its supervisor and its watcher start on \
+                 this launcher at the next login"
             );
             return Ok(());
         }
         let target = format!("{domain}/{}", service::SESSION_AGENT_LABEL);
+        let watch_target = format!("{domain}/{}", service::SESSION_WATCH_LABEL);
+        let limit = std::time::Duration::from_secs(30);
+        let pause = std::time::Duration::from_secs(1);
+        // The watcher out first: left running it could bootstrap the agent
+        // between the bootout and the bootstrap below, and make that one fail
+        // with "already loaded".
+        if service::launchd::is_loaded(runner, &watch_target) {
+            service::launchd::bootout(runner, &watch_target)?;
+            service::launchd::wait_until_gone(runner, &watch_target, limit, pause)?;
+        }
         // An earlier release installed the agent disabled, so a session that
         // was already up never loaded it.
         service::launchd::enable(runner, &target)?;
         // Booted out and in again, never `kickstart -k`: the launcher it runs
         // was just replaced, and launchd would keep it pinned to the old code
         // (#479). Its VMs outlive it (`AbandonProcessGroup`).
-        service::launchd::reload(
-            runner,
-            &domain,
-            &target,
-            &agent_path(),
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(1),
-        )?;
+        service::launchd::reload(runner, &domain, &target, &agent_path(), limit, pause)?;
         service::launchd::wait_running(
             runner,
             &target,
@@ -1713,6 +1788,10 @@ pub mod apply {
             std::time::Duration::from_millis(500),
         )?;
         println!("  restarted {target}");
+        // Then the watcher, which keeps it loaded from here on.
+        service::launchd::enable(runner, &watch_target)?;
+        service::launchd::bootstrap(runner, &domain, &watch_path(), pause)?;
+        println!("  loaded {watch_target}");
         Ok(())
     }
 
@@ -1940,6 +2019,11 @@ pub mod apply {
     /// One of uninstall's session steps.
     pub fn undo(step: &SessionUndo, layout: &SystemLayout, runner: &mut dyn Runner) -> Result<()> {
         match step {
+            SessionUndo::StopWatcher { uid } => {
+                let target = format!("gui/{uid}/{}", service::SESSION_WATCH_LABEL);
+                service::launchd::bootout(runner, &target)?;
+                println!("  stopped {target}");
+            }
             SessionUndo::Logout { uid } => {
                 service::launchd::bootout(runner, &format!("gui/{uid}"))?;
                 println!("  logged out {FABER_MAC_ACCOUNT}'s session");
@@ -2015,7 +2099,26 @@ pub mod apply {
 
     fn install_agent(s: &HostState, uid: u32) -> Result<()> {
         let (faber, _) = crate::setup::plan::planned_ids(s).map_err(|e| anyhow!("{e}"))?;
-        let bytes = agent_plist(&s.layout, faber.uid);
+        place_launch_agent(&agent_file(), agent_plist(&s.layout, faber.uid), uid)?;
+        println!(
+            "  {}: the macOS VM supervisor, started when {FABER_MAC_ACCOUNT} logs in",
+            agent_path().display()
+        );
+        Ok(())
+    }
+
+    fn install_watcher(_s: &HostState, uid: u32) -> Result<()> {
+        place_launch_agent(&watch_file(), watch_plist(uid), uid)?;
+        println!(
+            "  {}: reloads the supervisor's agent if it is booted out",
+            watch_path().display()
+        );
+        Ok(())
+    }
+
+    /// Write `bytes` as `file` in the account's `Library/LaunchAgents`, owned
+    /// by it at `0644`.
+    fn place_launch_agent(file: &str, bytes: String, uid: u32) -> Result<()> {
         let parent = fsx::root_dir_chain(Path::new(HOME_PARENT))?;
         let home = parent
             .subdir(home_name())
@@ -2029,16 +2132,12 @@ pub mod apply {
             fsx::ensure_dir_beneath(&staging, &library, "LaunchAgents", account(uid), 0o755)?;
         agents
             .write_atomic(
-                &agent_file(),
+                file,
                 &mut Cursor::new(bytes.into_bytes()),
                 account(uid),
                 0o644,
             )
-            .with_context(|| format!("writing {}", agent_path().display()))?;
-        println!(
-            "  {}: the macOS VM supervisor, started when {FABER_MAC_ACCOUNT} logs in",
-            agent_path().display()
-        );
+            .with_context(|| format!("writing {file} in {FABER_MAC_HOME}"))?;
         Ok(())
     }
 
@@ -2233,6 +2332,55 @@ pub mod apply {
             );
         }
 
+        /// A restart takes the watcher out before touching the agent (it could
+        /// otherwise bootstrap it between setup's bootout and bootstrap), reloads
+        /// the agent, and loads the watcher last.
+        #[test]
+        fn a_restart_stops_the_watcher_reloads_the_agent_then_loads_the_watcher() {
+            let agent = format!("gui/600/{}", service::SESSION_AGENT_LABEL);
+            let watch = format!("gui/600/{}", service::SESSION_WATCH_LABEL);
+            let print = |t: &str| format!("/bin/launchctl print {t}");
+            let gone = Output {
+                success: false,
+                code: Some(113),
+                ..Output::default()
+            };
+            let running = ok("\tstate = running\n\tlast exit code = (never exited)\n");
+            let mut runner = FakeRunner {
+                answers: vec![
+                    // The watcher loads, then is gone once booted out.
+                    (print(&watch), ok("")),
+                    (print(&watch), gone.clone()),
+                    // The agent likewise, then runs again once bootstrapped.
+                    (print(&agent), ok("")),
+                    (print(&agent), gone),
+                    (print(&agent), running),
+                ],
+                ..FakeRunner::default()
+            };
+            restart_agent(&mut runner, 600).unwrap();
+            let ran: Vec<String> = runner.ran.iter().map(|c| c.display()).collect();
+            let at = |what: String| {
+                ran.iter()
+                    .position(|c| *c == what)
+                    .unwrap_or_else(|| panic!("{what} missing: {ran:#?}"))
+            };
+            let watch_out = at(format!("/bin/launchctl bootout {watch}"));
+            let agent_out = at(format!("/bin/launchctl bootout {agent}"));
+            let agent_in = at(format!(
+                "/bin/launchctl bootstrap gui/600 {}",
+                agent_path().display()
+            ));
+            let watch_in = at(format!(
+                "/bin/launchctl bootstrap gui/600 {}",
+                watch_path().display()
+            ));
+            assert!(
+                watch_out < agent_out && agent_out < agent_in && agent_in < watch_in,
+                "{ran:#?}"
+            );
+        }
+
         /// The agent probe, root's, never follows a symlink the account planted
         /// in its own home, and reads no more than the file it expects.
         #[test]
@@ -2242,25 +2390,43 @@ pub mod apply {
             let want = b"<plist/>";
             let scratch = Scratch::new("session-agent");
             let home = || scratch.dir();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Missing);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Missing
+            );
             std::fs::create_dir_all(scratch.path("Library/LaunchAgents")).unwrap();
             let agent = scratch.path(&format!("Library/LaunchAgents/{}", agent_file()));
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Missing);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Missing
+            );
             std::fs::write(&agent, want).unwrap();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Same);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Same
+            );
             // A symlink to the very same bytes is not the file.
             std::fs::write(scratch.path("elsewhere"), want).unwrap();
             std::fs::remove_file(&agent).unwrap();
             symlink(scratch.path("elsewhere"), &agent).unwrap();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Differs);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Differs
+            );
             // Nor a symlink to an endless device.
             std::fs::remove_file(&agent).unwrap();
             symlink("/dev/zero", &agent).unwrap();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Differs);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Differs
+            );
             // A file larger than expected is not read.
             std::fs::remove_file(&agent).unwrap();
             std::fs::write(&agent, [b'x'; 4096]).unwrap();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Differs);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Differs
+            );
             // A symlinked directory on the way is not followed either.
             std::fs::remove_dir_all(scratch.path("Library")).unwrap();
             std::fs::create_dir_all(scratch.path("real/LaunchAgents")).unwrap();
@@ -2270,7 +2436,10 @@ pub mod apply {
             )
             .unwrap();
             symlink(scratch.path("real"), scratch.path("Library")).unwrap();
-            assert_eq!(probe::agent_state_in(&home(), want), FileState::Differs);
+            assert_eq!(
+                probe::agent_state_in(&home(), &agent_file(), want),
+                FileState::Differs
+            );
         }
 
         /// A `dscl` failure other than "no such record" stops setup and
@@ -2476,6 +2645,7 @@ mod tests {
             home: HomeState::Ok,
             dirs: dirs_as_made(&set_up_mac(), uid),
             agent: FileState::Same,
+            watcher: FileState::Same,
             ssh_deny: FileState::Same,
         }
     }
@@ -2876,6 +3046,7 @@ mod tests {
         assert!(changes(&steps) > 0);
         let mut p = made(RebootMode::Manual, 600);
         p.agent = FileState::Unknown;
+        p.watcher = FileState::Unknown;
         p.dirs = dirs_as_made(&s, 600);
         let steps = plan_steps(&s, &p, &SessionOpts::default());
         assert_eq!(changes(&steps), 0);
