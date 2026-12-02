@@ -1184,6 +1184,7 @@ func supervisorConfig(_ args: [String]) throws -> SupervisorConfig {
 }
 
 func superviseCommand(_ args: [String]) throws -> Int32 {
+    logTimestamps()  // its output, and its children's, is a log an operator dates events from
     let supervisor = try Supervisor(supervisorConfig(args))
     supervisor.run()
     return 0
