@@ -25,6 +25,7 @@ do {
     exit(1)
 }
 testSlots(harness)
+testLogTimestamps(harness)
 testSubnets(harness)
 testOptions(harness)
 testBundlesAndLocks(harness, scratch)
