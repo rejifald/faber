@@ -386,3 +386,47 @@ runners, stays the fallback if a later macOS release breaks the login session.
   account's own login session, Linux VMs do not, and each host's VM layout is configurable,
   including turning the Linux VM off. **ADR-0025 is amended** too: a third account that can
   log in, and macOS auto-login as an explicit opt-in.
+
+## Addendum: the session agent is watched
+
+**The problem.** The session agent has `KeepAlive`, but `KeepAlive` does not survive a
+`launchctl bootout`. A plain SIGTERM is restarted; a bootout sends the same SIGTERM and then
+removes the job. If something boots the agent out of the account's `gui/<uid>` domain
+(a manual bootout, or a reload whose bootout succeeds and whose bootstrap then fails), the
+agent exits cleanly and its label is gone while the account stays logged in. Nothing loads it again until an operator
+runs `launchctl bootstrap`, and macOS VM jobs stay refused ("no VM session") the whole time.
+The daemon runs as `_faber` and cannot load anything into another account's GUI domain, so
+nothing on the host healed this.
+
+**The design.** A second LaunchAgent, the watcher, in the same account and session:
+
+- label `io.github.rejifald.faber.mac-vm-supervisor-watch`, written beside the agent's
+  plist with the same owner and mode, by the same code path;
+- `LimitLoadToSessionType` `Aqua`, `RunAtLoad`, `StartInterval` 60, no `KeepAlive`;
+- it runs `/bin/launchctl bootstrap gui/<uid> <agent plist>`, the account's own uid and the
+  agent's own plist. When the agent is loaded the bootstrap fails and does nothing, so its
+  output goes to `/dev/null`; when it is not, the next run loads it within a minute.
+
+It needs no privilege and adds no trust: it is the account's own job loading the account's
+own plist into the account's own domain.
+
+**Ordering.** `sudo faber setup` boots the watcher out *first* when it restarts the agent
+(left running, it could bootstrap the agent between setup's bootout and bootstrap and make
+that bootstrap fail "already loaded"), reloads the agent as before, then loads the watcher.
+With no session up, both load at the next login. `sudo faber uninstall` stops the watcher
+before the session is logged out and before the home, and so the plists, are removed;
+otherwise it would load the agent again.
+
+**Rejected.**
+
+- *The root `wall-daemon` reloads the agent.* Root would then act on a plist the session
+  account can write, which breaks "root never executes what faber's accounts can write"
+  (ADR-0025).
+- *The `_faber` daemon reloads it.* `_faber` has no permission to load into another
+  account's GUI domain, and granting it one is the larger trust change.
+
+**How a host gets it.** Only through `sudo faber setup`. Auto-update (ADR-0006) replaces
+faber's binaries and writes neither plist, and nothing else in the tree writes either, so a
+host updated to the release that carries this has no watcher until its operator runs setup
+again. Setup's plan lists the new file, and restarts the supervisor once to load it; the
+supervisor's VMs keep running through that restart.
