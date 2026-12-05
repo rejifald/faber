@@ -18,6 +18,7 @@ import {
   gibText,
   limitRows,
   parkedGates,
+  reserveAlternatives,
   peakText,
   unpinRequest,
   pinRequest,
@@ -150,6 +151,7 @@ export function Memory({
   const rows = filterClasses(classes, filter).map(rowOf);
   const selected = classes.find((c) => c.key === selectedKey);
   const limits = limitRows(budget);
+  const alternatives = reserveAlternatives(budget);
   const gates = parkedGates(budget);
   const { active: warnings, dismissed } = splitDismissed(warningAlarms(state), state.attention);
   const [dismissedOpen, setDismissedOpen] = useState(initialDismissedOpen);
@@ -223,6 +225,7 @@ export function Memory({
           admitted={budget.docker_inflight ?? inflight.filter((j) => j.admitted).length}
           parked={parked}
           safetyMargin={budget.margin}
+          alternatives={alternatives}
         />
       )}
 

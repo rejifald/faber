@@ -251,6 +251,8 @@ export interface Budget {
   reserved_p75_mib?: number;
   /** What the reservation would be under p90 (ADR-0066): measured, not debited. */
   reserved_p90_mib?: number;
+  /** `[autolimit] window`: the runs a class's window holds when full; an older daemon omits it. */
+  window?: number;
   /** The autolimiter knobs the Limits view steps (settings/anatomy.md § 1); an older daemon omits them. */
   reserve_mib?: number;
   headroom_mib?: number;

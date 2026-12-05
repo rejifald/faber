@@ -18,6 +18,10 @@ type Story = StoryObj<typeof meta>;
 const card = (props: Parameters<typeof BudgetRail>[0]) => <BudgetRail {...props} />;
 
 export const Default: Story = { render: () => card(base) };
+/** Memory's rail: what the same jobs would hold under the reserve modes not in force, beside the reserved figure. */
+export const WithAlternatives: Story = {
+  render: () => card({ ...base, alternatives: [{ mode: 'p75', mib: 9523 }, { mode: 'p90', mib: 10854 }] }),
+};
 export const NoJobs: Story = { render: () => card({ ...base, jobs: [], admitted: 0, parked: 0 }) };
 /** Jobs and reserve exceed the budget: free is absent and the reserved figure is amber. */
 export const OverBudget: Story = {

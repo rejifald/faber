@@ -211,13 +211,14 @@ real distributions show (owner, 2026-10-30). Anything not measured reads "not me
 | Element | Component | Verdict | Fidelity |
 |---|---|---|---|
 | Header note "learned caps adjust…" | `PageHeader` | reuse | as-drawn |
-| Memory budget | `BudgetRail` (headroom in the note) | reuse | as-drawn |
+| Memory budget | `BudgetRail` (headroom in the note; `alternatives`: what p75 and p90 would hold, beside the reserved figure, #124) | **extend** | as-drawn |
 | Class filter (All, Pinned, Warned, Bimodal) | `SegmentedControl` | reuse | as-drawn |
 | Classes table, selectable row | `DataTable` `selectedKey` / `onSelect` | **extend** | as-drawn |
 | Samples tick strip | `SampleBars` (kit chart, visx) | **new** | as-drawn |
 | "Reading this table" | `Panel` with text | reuse | as-drawn |
 | Class detail: title, badge, close | `ClassDetail` | **new (block)** | as-drawn |
 | Cap in force / measured peak / pinned override | `StatTile` `size="sm"` | **extend** | as-drawn |
+| What each reserve mode would debit | `KeyValueList` in `ClassDetail` | reuse | #124 (rendered, owner 2026-12-05) |
 | Explanation | text in `ClassDetail` | — | as-drawn |
 | Peak distribution | `PeakHistogram` (kit chart, visx) | **new** | as-drawn (S6) |
 | Last 14 runs | `RunStrip` (kit chart, visx) | **new** | as-drawn (S6) |
@@ -327,10 +328,13 @@ links here.
 - **For:** Memory's side panel for the selected class.
 - **Props:** `cls` (a class view model), `onClose`, `onPin(runnerMib, dindMib)`, `pending?`,
   `error?`.
-- **States:** learned, pinned, warned, bimodal, still learning (fewer than 15 samples), saving a
-  pin, pin failed.
-- **Composition:** the drawn order: title + badge + idle line; three `StatTile sm`; the
-  explanation (bimodal or warned wording); PeakHistogram; RunStrip; Set a pin.
+- **States:** learned, reservations measured, pinned, warned, bimodal, still learning (fewer than
+  15 samples), saving a pin, pin failed.
+- **Composition:** the drawn order: title + badge + idle line; three `StatTile sm`; "What each
+  reserve mode would debit", a `KeyValueList` of `max`, `p75` and `p90` (the config values, mono),
+  each with how often runs outgrew it, "Debited now" on the mode in force, and "= cap" with its
+  reason for a percentile the cap holds (owner, 2026-12-05, #124); the explanation (bimodal or
+  warned wording); PeakHistogram; RunStrip; Set a pin.
 
 ## 6. Composition
 
