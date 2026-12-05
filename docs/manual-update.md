@@ -17,7 +17,8 @@ This covers one macOS host, in either layout:
 - set up, with faber running as `_faber` with its VMs after `sudo faber setup`.
 
 Step 5 has a part for each. It takes about 10 minutes, plus however long the
-running jobs need.
+running jobs need. On a set-up host, [one script](#a-set-up-host-in-one-run)
+does it all.
 
 The `curl` commands below speak to a pre-cut daemon, whose API is plain TCP on
 `127.0.0.1:8787`. From v0.4.0 that port answers only a dashboard session
@@ -26,6 +27,60 @@ requests to the control socket instead, as the operator or with `sudo`, for
 example `curl -s --unix-socket "/Library/Application Support/faber/control.sock"
 http://faber/api/state`. `faber drain` and `faber status` pick the right one
 themselves.
+
+## A set-up host in one run
+
+On a host that has been through `sudo faber setup`, run
+`deploy/update-from-source.sh` from Terminal.app, as yourself, from any
+checkout of this repository. It does steps 2 to 6 in one run and waits out the
+drain, so you can start it and walk away:
+
+```sh
+deploy/update-from-source.sh               # build origin/main, check, drain, install, verify
+deploy/update-from-source.sh --restart-vm  # the same, and restart the Linux VM
+deploy/update-from-source.sh --check       # build and check only: stops before sudo
+```
+
+It asks for your sudo password once, after every check that needs none has
+passed, and for nothing else. In order, it:
+
+1. builds `origin/main` in a fresh worktree of its own, stamped with the last
+   published release's version (step 2), into one directory, and stops if
+   faber, the launcher, the agent and the app's `FaberBuild` disagree;
+2. runs the new binary's `check-config` and `setup --dry-run`, prints the
+   plan's "At a glance", and stops on a refused item, on a build setup would
+   not install over the running daemon (an unstamped one), and on any change
+   to accounts or directories (step 5's "the host drifted"). Once it has
+   sudo, it checks the plan again as root, since some probes need root;
+3. drains (step 4), then waits until GitHub shows none of this host's runners
+   busy, since a runner can run a different job from the one it was claimed
+   for;
+4. with `--restart-vm`, stops the daemon and then the Linux VM;
+5. runs `sudo <build>/faber setup --yes`, and restarts a daemon setup left in
+   place, since only a restart ends a drain;
+6. checks step 6 through `/api/state`, and re-runs setup once if the wall or
+   the macOS session is not up. It also checks that the Linux VM runs at the
+   configured size.
+
+Pass `--restart-vm` when `[linux_vm] memory_mib` or `cpus` changed. A daemon
+restart adopts the running VM at the size it booted with, and `/api/state`
+reports the configured size either way. So the script reads the size the VM
+actually runs at from its launcher's arguments (`--cpus`, `--memory-mib` in
+`ps`), and stops before sudo when that differs from the configured size and
+`--restart-vm` was not given.
+
+If it fails, or you stop it, once the drain has begun, it leaves a daemon
+claiming jobs on the build it had: it restarts a drained one and starts a
+stopped one. A run that finds the daemon already stopped, by an earlier run,
+goes on without a drain; one that finds it loaded but not answering stops
+before sudo. After a failure or `--check`, the build stays in
+`~/Library/Caches/faber-update/`, and `--from <dir>` installs it without
+building again. Everything it prints also goes to
+`~/Library/Logs/faber-update-<date>-<time>.log`.
+
+When it stops, it says why. Fix that and run it again, or carry on by hand
+from the step it stopped at. The steps below are that fallback, and the only
+path for a host on the per-user layout, which the script refuses.
 
 ## 1. Pick a quiet window
 
@@ -149,8 +204,10 @@ launchctl kickstart -k "gui/$(id -u)/io.github.rejifald.faber"
 
 A host that has been through `sudo faber setup` (it has `/etc/faber/setup.json`
 and runs as `_faber` with its VMs) is updated by running setup again from the
-new build. Never copy binaries into `/Library/Application Support/faber/bin` or
-`/var/db/faber/bin` by hand. Setup owns their ownership, modes and the order of
+new build. [`deploy/update-from-source.sh`](#a-set-up-host-in-one-run) does
+this part with steps 2 to 4 and 6; what follows is what it runs. Never copy
+binaries into `/Library/Application Support/faber/bin` or `/var/db/faber/bin`
+by hand. Setup owns their ownership, modes and the order of
 the swap. A re-run plans only what changed. If the daemon binary or the service
 definition changes, setup drains the running daemon itself, swaps it, starts the
 new one, and waits for its API. A failure, or Ctrl-C, puts the previous daemon

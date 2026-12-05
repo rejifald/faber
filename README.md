@@ -311,7 +311,8 @@ published yet, so for now you update by hand, from source. The installer, run ag
 pulls the latest source and rebuilds the daemon.
 [docs/manual-update.md](docs/manual-update.md) is the full procedure: it also builds
 the VM launcher and guest agent from the same commit, and `sudo faber setup` lets
-running jobs finish before it swaps the daemon.
+running jobs finish before it swaps the daemon. On a set-up Mac,
+`deploy/update-from-source.sh` does all of it in one run.
 
 ## Safety
 
