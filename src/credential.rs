@@ -1007,25 +1007,6 @@ pub fn parse_expiry_header(value: &str) -> Option<u64> {
     u64::try_from(local as i64 - offset_ms).ok()
 }
 
-/// Parse a `YYYY-MM-DD` date, as `--expires` and the prompt take it, to the
-/// start of that day in UTC: the earlier end, so the warnings come no later.
-pub fn parse_date(value: &str) -> Option<u64> {
-    let v = value.trim();
-    let b = v.as_bytes();
-    let shaped = b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
-    if !shaped {
-        return None;
-    }
-    let ms = crate::retry::parse_rfc3339_to_ms(&format!("{v}T00:00:00Z"))?;
-    // A date that rolls over (`2026-02-31`) is not the date it says.
-    (date_of(ms) == v).then_some(ms)
-}
-
 // --- permissions ------------------------------------------------------------
 
 /// A permission a fine-grained token can carry, at the level faber uses it.
@@ -2201,13 +2182,6 @@ mod tests {
             assert_eq!(parse_expiry_header(bad), None, "{bad}");
         }
         assert_eq!(date_of(want), "2026-12-31");
-        assert_eq!(
-            parse_date("2026-12-31"),
-            crate::retry::parse_rfc3339_to_ms("2026-12-31T00:00:00Z")
-        );
-        for bad in ["2026-02-31", "2026-1-01", "31-12-2026", "2026/12/31", ""] {
-            assert_eq!(parse_date(bad), None, "{bad}");
-        }
     }
 
     fn cfg() -> FileConfig {
