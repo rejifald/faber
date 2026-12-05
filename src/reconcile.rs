@@ -190,13 +190,19 @@ const DRAIN_RECHECK: Duration = Duration::from_secs(15);
 // GitHub's own `job.runner_name`, harvested each discovery cycle.
 
 /// The job GitHub actually dispatched to one of faber's runners — enough to build
-/// the autolimiter's class key and human label for it.
-#[derive(Debug, Clone)]
+/// the autolimiter's class key and human label for it, and the identity an
+/// in-flight row shows for the slot it occupies (see [`Occupant`]).
+#[derive(Debug, Clone, Default)]
 struct ExecutedJob {
     job_id: u64,
     workflow_id: u64,
     workflow_name: Option<String>,
     job_name: String,
+    /// The run's same-repo PR, head branch and triggering event, read off the
+    /// run the job was harvested with, in [`Claim`]'s shapes.
+    pr: Option<u64>,
+    branch: Option<String>,
+    event: String,
     /// When this mapping was harvested, so the map can be bounded by age.
     seen_ms: u64,
 }
@@ -564,9 +570,11 @@ pub struct OutcomeEvent {
     pub cause: Option<String>,
     /// The executed job's identity, in [`InflightView`]'s shapes, so the popover
     /// keys a finished job into the group it ran in. Copied from the claim when
-    /// the executed job is the minted one; otherwise read off the executed job by
-    /// the verdict fetch, with no PR, because the minted job's PR describes a
-    /// different job. Always in the JSON, `null` when unknown.
+    /// the executed job is the minted one; otherwise from the runner→job harvest,
+    /// which read it off the executed job's own run (the identity its in-flight
+    /// row showed), or, failing that, read off the executed job by the verdict
+    /// fetch, with no PR. Never the minted job's, which describes a different
+    /// job. Always in the JSON, `null` when unknown.
     pub pr: Option<u64>,
     pub branch: Option<String>,
     pub workflow: Option<String>,
@@ -1600,9 +1608,21 @@ pub struct StepView {
 /// it's been running, whether its runner has spun up yet (`admitted`), and the
 /// live step it's on. `profile` (the executor) is kept for tooling but demoted
 /// in the UI.
+///
+/// The identity and the step are the job that **occupies the slot**: the one
+/// GitHub handed this claim's runner. A JIT runner is not pinned to the job it
+/// was minted for, so that is often a sibling, while the minted job runs on
+/// another runner or another host. Until the runner holds a job, the row names
+/// the job it was minted for.
 #[derive(Debug, Serialize)]
 pub struct InflightView {
+    /// The job in the slot: the runner's job once it holds one, else the job
+    /// the claim was minted for.
     pub job_id: u64,
+    /// The job the claim was minted for, when the runner was handed another
+    /// one; `null` otherwise. Always in the JSON. Stable over the row's life, so
+    /// `minted_for ?? job_id` keys a row even as its job changes.
+    pub minted_for: Option<u64>,
     pub profile: String,
     pub repo: String,
     /// PR number when the run belongs to a same-repo PR; else `None` (fork PRs
@@ -1647,10 +1667,11 @@ pub enum JobPhase {
     /// Admitted, but its runner has not been seen working yet: still booting,
     /// registering, or online and idle, waiting for GitHub to hand it a job.
     Starting,
-    /// Its runner has been seen executing a job: the claim's own job, started on
-    /// one of this host's runners, or a sibling GitHub handed the runner instead
-    /// (JIT runners are not job-pinned). Latched, so it stays here between steps
-    /// and between jobs.
+    /// Its runner has been seen executing a job: the claim's own job, or a
+    /// sibling GitHub handed the runner instead (JIT runners are not job-pinned).
+    /// The claim's own job running on another runner, here or on a peer, is not
+    /// this claim's runner working. Latched, so it stays here between steps and
+    /// between jobs.
     Running,
     /// Admitted and started (or not), but its containers are paused (ADR-0032).
     Frozen,
@@ -1663,6 +1684,34 @@ impl JobPhase {
             (true, true, _) => JobPhase::Frozen,
             (true, false, true) => JobPhase::Running,
             (true, false, false) => JobPhase::Starting,
+        }
+    }
+}
+
+/// The sibling job a claim's runner was handed instead of the one it was minted
+/// for, as an in-flight row names it. Read off the runner→job harvest
+/// ([`ExecutedJob`]), which records it from the run it was found in, so naming it
+/// costs no request. Display data only: the claim is still reconciled against its
+/// own job ([`reconcile_claims`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Occupant {
+    job_id: u64,
+    pr: Option<u64>,
+    branch: Option<String>,
+    workflow: Option<String>,
+    job_name: String,
+    event: String,
+}
+
+impl Occupant {
+    fn of(e: &ExecutedJob) -> Self {
+        Occupant {
+            job_id: e.job_id,
+            pr: e.pr,
+            branch: e.branch.clone(),
+            workflow: e.workflow_name.clone(),
+            job_name: e.job_name.clone(),
+            event: e.event.clone(),
         }
     }
 }
@@ -1685,11 +1734,18 @@ struct Claim {
     event: String,
     /// When faber claimed the job (ms), for the dashboard's elapsed readout.
     started_ms: u64,
-    /// The live step the job is on, refreshed by [`reconcile_claims`] for admitted
-    /// claims from the per-job GitHub poll. A small cell shared with `view`, kept
-    /// out of the big `inflight` lock so the reconciler can update it after its
-    /// (awaited) job fetch without re-locking the map.
+    /// The live step of the job this claim's runner holds, refreshed by
+    /// [`reconcile_claims`] for admitted claims from the per-job GitHub poll: the
+    /// claim's own job when the runner holds it, the [`Occupant`]'s when it was
+    /// handed a sibling, and none while it holds no job. A small cell shared with
+    /// `view`, kept out of the big `inflight` lock so the reconciler can update it
+    /// after its (awaited) job fetch without re-locking the map.
     step: Arc<std::sync::Mutex<Option<StepView>>>,
+    /// The sibling job GitHub handed this claim's runner, once [`reconcile_claims`]
+    /// has seen it; `None` while the runner holds its own job or none. Latched: a
+    /// JIT runner takes one job, so a later miss in the harvest (its TTL) clears
+    /// nothing. A small shared cell like `step`.
+    occupant: Arc<std::sync::Mutex<Option<Occupant>>>,
     /// Latched true by [`reconcile_claims`] the first time this claim's runner is
     /// seen working: GitHub reports the claim's own job past `queued` on one of
     /// this host's runners, or the runner itself reads [`RunnerLife::Busy`] —
@@ -2920,6 +2976,7 @@ impl Orchestrator {
                         // elapsed readout does not restart with the daemon.
                         started_ms: a.started_ms,
                         step: Arc::new(std::sync::Mutex::new(None)),
+                        occupant: Arc::default(),
                         started: Arc::new(AtomicBool::new(false)),
                         cancel,
                         // Adopted claims are admitted by construction: a container
@@ -3161,6 +3218,7 @@ impl Orchestrator {
                             event: String::new(),
                             started_ms,
                             step: Arc::new(std::sync::Mutex::new(None)),
+                            occupant: Arc::default(),
                             started: Arc::new(AtomicBool::new(false)),
                             cancel,
                             // A job runs in it: judged on the job and the runner
@@ -3840,15 +3898,39 @@ impl Orchestrator {
                 // lives to the end of it, so a second `lock()` of the same mutex
                 // there would wait on itself for ever.
                 let frozen = claim.frozen.lock().unwrap().clone();
+                // The row names the job in the slot: the sibling the runner was
+                // handed, when it was, rather than the job it was minted for.
+                let occupant = claim.occupant.lock().unwrap().clone();
+                let (shown, minted_for, pr, branch, workflow, job_name, event) = match occupant {
+                    Some(o) => (
+                        o.job_id,
+                        Some(*job_id),
+                        o.pr,
+                        o.branch,
+                        o.workflow,
+                        o.job_name,
+                        o.event,
+                    ),
+                    None => (
+                        *job_id,
+                        None,
+                        claim.pr,
+                        claim.branch.clone(),
+                        claim.workflow.clone(),
+                        claim.job_name.clone(),
+                        claim.event.clone(),
+                    ),
+                };
                 InflightView {
-                    job_id: *job_id,
+                    job_id: shown,
+                    minted_for,
                     profile: claim.profile.clone(),
                     repo: claim.repo.clone(),
-                    pr: claim.pr,
-                    branch: claim.branch.clone(),
-                    workflow: claim.workflow.clone(),
-                    job_name: claim.job_name.clone(),
-                    event: claim.event.clone(),
+                    pr,
+                    branch,
+                    workflow,
+                    job_name,
+                    event,
                     elapsed_s: now.saturating_sub(claim.started_ms) / 1000,
                     admitted: claim.admitted.load(Ordering::SeqCst),
                     step: claim.step.lock().unwrap().clone(),
@@ -3864,7 +3946,9 @@ impl Orchestrator {
                 }
             })
             .collect();
-        inflight.sort_unstable_by_key(|v| v.job_id);
+        // By the claim, which is stable, not by the job in the slot, which changes
+        // when the runner is handed a sibling.
+        inflight.sort_unstable_by_key(|v| v.minted_for.unwrap_or(v.job_id));
         StateView {
             owner: self.owner.clone(),
             topic: self.cfg.topic.clone(),
@@ -3979,14 +4063,20 @@ impl Orchestrator {
                 else {
                     return None;
                 };
-                let outsider = claim.event.starts_with("pull_request") && claim.pr.is_none();
+                // The job the VM's runner holds: a sibling it was handed, when it
+                // was, not the one it was minted for (see [`InflightView`]).
+                let occupant = claim.occupant.lock().unwrap().clone();
+                let (event, pr, job_name) = match &occupant {
+                    Some(o) => (o.event.as_str(), o.pr, o.job_name.as_str()),
+                    None => (claim.event.as_str(), claim.pr, claim.job_name.as_str()),
+                };
+                let outsider = event.starts_with("pull_request") && pr.is_none();
                 Some(crate::limiter::VmJobFacts {
                     claim: crate::docker::claim_id(&runner).to_string(),
                     cpus: vm.cpus.get(),
                     memory_mib: vm.memory_mib.get(),
                     repo: claim.repo.clone(),
-                    job_name: (!outsider && !claim.job_name.is_empty())
-                        .then(|| claim.job_name.clone()),
+                    job_name: (!outsider && !job_name.is_empty()).then(|| job_name.to_string()),
                 })
             })
             .collect();
@@ -4166,11 +4256,28 @@ impl Orchestrator {
         } else {
             None
         };
-        let (pr, branch, workflow, job_name, event_name) = match claimed {
-            Some((pr, branch, workflow, job_name, event)) => {
+        // A sibling the runner was handed has its own identity in the runner→job
+        // harvest, read off its own run, PR included: the one the in-flight row
+        // showed for it, so the finished job lands in the group it ran in. Only
+        // when the harvest names the same job; otherwise the verdict fetch fills
+        // what it can, with no PR.
+        let ran_sibling = match run.executed_job_id {
+            Some(ran) if !minted => self
+                .executed
+                .lock()
+                .await
+                .get(run.runner)
+                .filter(|e| e.job_id == ran)
+                .map(Occupant::of),
+            _ => None,
+        };
+        let identity_from_job = !minted && ran_sibling.is_none();
+        let (pr, branch, workflow, job_name, event_name) = match (claimed, ran_sibling) {
+            (Some((pr, branch, workflow, job_name, event)), _) => {
                 (pr, branch, workflow, Some(job_name), Some(event))
             }
-            None => (None, None, None, None, None),
+            (None, Some(o)) => (o.pr, o.branch, o.workflow, Some(o.job_name), Some(o.event)),
+            (None, None) => (None, None, None, None, None),
         };
         // A reclaimed runner ran no job, so no conclusion is this run's to show;
         // nor is one for a runner whose job is unknown (#103), as the minted job's
@@ -4186,7 +4293,7 @@ impl Orchestrator {
             runner: run.runner.to_string(),
             ts_ms: finished_ms,
             tries: 0,
-            identity_from_job: !minted,
+            identity_from_job,
         });
         let event = OutcomeEvent {
             ts_ms: finished_ms,
@@ -5984,6 +6091,7 @@ async fn process_run_jobs(
                         event: run.event.clone(),
                         started_ms: now,
                         step: Arc::new(std::sync::Mutex::new(None)),
+                        occupant: Arc::default(),
                         started: Arc::new(AtomicBool::new(false)),
                         cancel,
                         admitted: Arc::new(AtomicBool::new(false)),
@@ -7759,6 +7867,9 @@ fn harvest_executed(
                     workflow_id: run.workflow_id,
                     workflow_name: run.name.clone(),
                     job_name: job.name.clone(),
+                    pr: run.pull_requests.first().map(|p| p.number),
+                    branch: run.head_branch.clone(),
+                    event: run.event.clone(),
                     seen_ms: now,
                 },
             );
@@ -8107,15 +8218,30 @@ fn job_started(job: &Job) -> bool {
     matches!(job.status.as_str(), "in_progress" | "completed")
 }
 
-/// `job_started`, and on a runner this host minted. Under demand provisioning
-/// several hosts claim the same queued job; one that a sibling's runner took
-/// is running there, not here, so it must not read as running on this host.
-fn job_started_here(job: &Job, local_runners: &HashSet<String>) -> bool {
-    job_started(job)
-        && job
-            .runner_name
-            .as_deref()
-            .is_some_and(|r| local_runners.contains(r))
+/// `job_started`, and on `runner`: the runner minted for the claim asking. A JIT
+/// runner is not pinned to the job it was minted for, so the claim's job may be
+/// running on a peer host's runner, or on the runner of another claim on this
+/// host. Either way that is not this claim's runner working, and it must not read
+/// as running here: the runner that has it reads so for its own claim.
+fn job_started_on(job: &Job, runner: Option<&str>) -> bool {
+    job_started(job) && runner.is_some() && job.runner_name.as_deref() == runner
+}
+
+/// One job read of a [`reconcile_claims`] pass, through the pass's memo: a job
+/// one claim polled as its own is the sibling another claim's runner holds, and
+/// is not read twice. A failed read is not kept, so it is tried again.
+async fn read_job_once(
+    gh: &Github,
+    memo: &mut HashMap<u64, Option<Job>>,
+    repo: &str,
+    job_id: u64,
+) -> Result<Option<Job>, GithubError> {
+    if let Some(job) = memo.get(&job_id) {
+        return Ok(job.clone());
+    }
+    let job = gh.job(repo, job_id).await?;
+    memo.insert(job_id, job.clone());
+    Ok(job)
 }
 
 /// The step a job is running right now, distilled from its GitHub step list for
@@ -8175,6 +8301,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
         runner_name: Option<String>,
         cancel: watch::Sender<bool>,
         step: Arc<std::sync::Mutex<Option<StepView>>>,
+        occupant: Arc<std::sync::Mutex<Option<Occupant>>>,
         started: Arc<AtomicBool>,
         frozen: bool,
         job_over: Arc<AtomicBool>,
@@ -8201,6 +8328,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
                 runner_name: c.runner_name.lock().unwrap().clone(),
                 cancel: c.cancel.clone(),
                 step: c.step.clone(),
+                occupant: c.occupant.clone(),
                 started: c.started.clone(),
                 frozen: c.frozen.lock().unwrap().is_some(),
                 job_over: c.job_over.clone(),
@@ -8211,13 +8339,6 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
     if claims.is_empty() {
         return;
     }
-    // Every runner name this host has minted for a live claim: a job counts as
-    // started here only when GitHub put it on one of these.
-    let local_runners: HashSet<String> = claims
-        .iter()
-        .filter_map(|c| c.runner_name.clone())
-        .collect();
-
     let now = now_ms();
     // One runners list per repo, fetched lazily the first time an admitted claim in
     // it needs one, then reused for the rest of this cycle. `None` is a *failed*
@@ -8226,6 +8347,9 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
     // The host's running runner containers, probed at most once per cycle and only
     // when some claim's verdict actually turns on it.
     let mut containers: Option<Option<HashSet<u64>>> = None;
+    // The admitted claims' job reads this pass, by job id (GitHub's job ids are
+    // unique across repositories).
+    let mut jobs_read: HashMap<u64, Option<Job>> = HashMap::new();
 
     let grace_ms = IDLE_RECLAIM_GRACE.as_millis() as u64;
     for c in claims {
@@ -8255,15 +8379,24 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
             continue;
         }
 
-        // Admitted. The same authoritative fetch serves two purposes: it refreshes
-        // the dashboard's live step, and it is the primary reclaim signal — the
-        // claim is reconciled against *its own job*, not against whichever job
-        // GitHub happened to hand its runner. A transport error leaves the
-        // last-known step rather than blanking it, and reads as `Unknown`.
-        let job = match orch.gh.job(&c.repo, c.job_id).await {
+        // Admitted. The same authoritative fetch serves two purposes: it is the
+        // primary reclaim signal — the claim is reconciled against *its own job*,
+        // not against whichever job GitHub happened to hand its runner — and, when
+        // its runner is the one running that job, it refreshes the dashboard's
+        // live step. A transport error leaves the last-known step rather than
+        // blanking it, and reads as `Unknown`.
+        let mine = c.runner_name.as_deref();
+        // Whether the own-job read answered, and whether it found the job on this
+        // claim's runner.
+        let mut own_read = false;
+        let mut holds_own = false;
+        let job = match read_job_once(&orch.gh, &mut jobs_read, &c.repo, c.job_id).await {
             Ok(Some(job)) => {
-                *c.step.lock().unwrap() = current_step(job.steps.as_deref().unwrap_or_default());
-                if job_started_here(&job, &local_runners) {
+                own_read = true;
+                holds_own = job_started_on(&job, mine);
+                if holds_own {
+                    *c.step.lock().unwrap() =
+                        current_step(job.steps.as_deref().unwrap_or_default());
                     c.started.store(true, Ordering::SeqCst);
                 }
                 // ADR-0056 §3: the poll that sees the job completed is the read
@@ -8275,7 +8408,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
                 job_life(Some(&job))
             }
             Ok(None) => {
-                *c.step.lock().unwrap() = None;
+                own_read = true;
                 job_life(None)
             }
             Err(e) => {
@@ -8283,6 +8416,58 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
                 JobLife::Unknown
             }
         };
+
+        // The job GitHub handed this claim's runner instead of its own, from the
+        // runner→job harvest. It is what the row names and whose step it shows;
+        // the verdict below never reads it, beyond the frozen check's release.
+        let sibling: Option<ExecutedJob> = match mine {
+            Some(name) if !holds_own => orch
+                .executed
+                .lock()
+                .await
+                .get(name)
+                .filter(|e| e.job_id != c.job_id)
+                .cloned(),
+            _ => None,
+        };
+        // A frozen claim (ADR-0032 §2) is let go once GitHub has finished the job
+        // its runner holds (#111), so it always reads the sibling. Otherwise the
+        // sibling is read for its live step alone: one read per claim whose runner
+        // took a sibling, skipped while GitHub's rate budget is low.
+        let release_pending = c.frozen && !c.job_over.load(Ordering::SeqCst);
+        let read_sibling = sibling
+            .as_ref()
+            .map(|e| e.job_id)
+            .filter(|_| release_pending || !orch.gh.rate_budget_low());
+        let sibling_life = match read_sibling {
+            Some(id) => Some(
+                match read_job_once(&orch.gh, &mut jobs_read, &c.repo, id).await {
+                    Ok(found) => {
+                        let steps = found.as_ref().and_then(|j| j.steps.as_deref());
+                        *c.step.lock().unwrap() = current_step(steps.unwrap_or_default());
+                        if found.as_ref().is_some_and(|j| job_started_on(j, mine)) {
+                            c.started.store(true, Ordering::SeqCst);
+                        }
+                        job_life(found.as_ref())
+                    }
+                    Err(e) => {
+                        warn!("reconcile: fetch job {id} in {}: {e}", c.repo);
+                        JobLife::Unknown
+                    }
+                },
+            ),
+            None => None,
+        };
+        match &sibling {
+            Some(e) => *c.occupant.lock().unwrap() = Some(Occupant::of(e)),
+            // The runner holds no job GitHub has shown, so no step is its: the own
+            // job's, if it is running, is another runner's (a peer's, or another
+            // claim's here). A latched sibling keeps its last step.
+            None if own_read && !holds_own && c.occupant.lock().unwrap().is_none() => {
+                *c.step.lock().unwrap() = None;
+            }
+            None => {}
+        }
 
         // The runner is the veto: busy means real work, whoever's job it is. The
         // entry's *presence* records that this repo was attempted, so a failure is
@@ -8315,9 +8500,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
         // A busy runner is a running job, whoever's it is: GitHub hands a JIT
         // runner any matching queued job, so the claim's own job may still be
         // queued, or have run on a peer, while its runner works on a sibling. The
-        // own-job check above alone left such a claim `starting` for good. The
-        // dashboard's `step` stays the own job's: the sibling's steps would cost
-        // a fetch this pass does not otherwise make.
+        // own-job check above alone left such a claim `starting` for good.
         if runner == RunnerLife::Busy {
             c.started.store(true, Ordering::SeqCst);
         }
@@ -8325,37 +8508,14 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
         // A frozen claim (ADR-0032 §2) is let go once GitHub has finished the job its
         // runner holds (#111): until then a reclaim of it is refused (ADR-0017), and
         // its disk stays taken. Its runner may hold a sibling's job rather than its
-        // own, and only that one costs a fetch of its own — at most
-        // `freeze::MAX_FROZEN` a cycle, and none once the claim is marked.
-        if c.frozen && !c.job_over.load(Ordering::SeqCst) {
-            let sibling = match c.runner_name.as_deref() {
-                Some(name) => orch
-                    .executed
-                    .lock()
-                    .await
-                    .get(name)
-                    .map(|e| e.job_id)
-                    .filter(|&id| id != c.job_id),
-                None => None,
-            };
-            let sibling = match sibling {
-                Some(id) => Some(match orch.gh.job(&c.repo, id).await {
-                    Ok(found) => job_life(found.as_ref()),
-                    Err(e) => {
-                        warn!("reconcile: fetch job {id} in {}: {e}", c.repo);
-                        JobLife::Unknown
-                    }
-                }),
-                None => None,
-            };
-            if frozen_job_over(job, sibling, runner) {
-                info!(
-                    "reconcile: the frozen runner of job {} in {} holds a job GitHub has \
-                     finished; the critical floor thaws it so it exits",
-                    c.job_id, c.repo
-                );
-                c.job_over.store(true, Ordering::SeqCst);
-            }
+        // own, read above; none is read once the claim is marked.
+        if release_pending && frozen_job_over(job, sibling_life, runner) {
+            info!(
+                "reconcile: the frozen runner of job {} in {} holds a job GitHub has \
+                 finished; the critical floor thaws it so it exits",
+                c.job_id, c.repo
+            );
+            c.job_over.store(true, Ordering::SeqCst);
         }
 
         // Only an active job with no registration turns on the container listing,
@@ -12554,30 +12714,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_job_counts_as_started_here_only_on_a_runner_this_host_minted() {
-        let local: HashSet<String> = ["faber-1-100".to_string()].into();
+    fn a_job_counts_as_started_only_on_the_claims_own_runner() {
+        let mine = Some("faber-1-100");
         let on = |status: &str, runner: Option<&str>| {
             let mut j = job_with_status(1, status);
             j.runner_name = runner.map(str::to_string);
             j
         };
-        assert!(job_started_here(
+        assert!(job_started_on(
             &on("in_progress", Some("faber-1-100")),
-            &local
+            mine
         ));
-        assert!(!job_started_here(
+        // A peer host's runner, or another claim's runner on this host: not this
+        // claim's runner working.
+        assert!(!job_started_on(
             &on("in_progress", Some("faber-9-900")),
-            &local
+            mine
         ));
-        assert!(!job_started_here(
-            &on("completed", Some("faber-9-900")),
-            &local
-        ));
-        assert!(!job_started_here(&on("in_progress", None), &local));
-        assert!(!job_started_here(
-            &on("queued", Some("faber-1-100")),
-            &local
-        ));
+        assert!(!job_started_on(&on("completed", Some("faber-9-900")), mine));
+        assert!(!job_started_on(&on("in_progress", None), mine));
+        assert!(!job_started_on(&on("queued", Some("faber-1-100")), mine));
+        // A claim with no runner yet holds no job.
+        assert!(!job_started_on(&on("in_progress", None), None));
     }
 
     #[test]
@@ -12711,6 +12869,7 @@ pub(crate) mod tests {
                 workflow_name: None,
                 job_name: "test".to_string(),
                 seen_ms: 0,
+                ..ExecutedJob::default()
             },
         )]
         .into();
@@ -13049,6 +13208,7 @@ pub(crate) mod tests {
                 workflow_name: None,
                 job_name: "job 2".to_string(),
                 seen_ms: 0,
+                ..ExecutedJob::default()
             },
         )]
         .into();
@@ -14721,6 +14881,7 @@ pub(crate) mod tests {
                     event: "push".to_string(),
                     started_ms: 0,
                     step: Arc::new(std::sync::Mutex::new(None)),
+                    occupant: Arc::default(),
                     started: Arc::new(AtomicBool::new(false)),
                     cancel: watch::channel(false).0,
                     admitted: Arc::new(AtomicBool::new(false)),
@@ -14891,6 +15052,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -15242,6 +15404,183 @@ pub(crate) mod tests {
             (9, JobPhase::Starting),
         ];
         assert_eq!(phases(orch.view().await), want);
+    }
+
+    /// An in-flight row names the job that occupies its slot, never the job its
+    /// claim was minted for. A JIT runner is not pinned: GitHub hands it a
+    /// sibling while the minted job runs on a peer's runner, or on another
+    /// claim's runner here. The row shows the sibling's identity and live step,
+    /// keeps the minted job as `minted_for`, and the minted job's step (another
+    /// runner's) is shown nowhere. The claims are still reconciled against their
+    /// own jobs: only what is displayed follows the runner.
+    #[tokio::test]
+    async fn a_row_names_the_job_its_runner_was_handed_not_the_one_it_was_minted_for() {
+        let (base, seen) = spawn_routed_api(|request| {
+            if request.starts_with("GET /repos/owner/demo/actions/jobs/7 ") {
+                // Claim 7's own job, running on a peer host's runner.
+                (
+                    "200 OK",
+                    r#"{"id":7,"name":"build","status":"in_progress","runner_name":"faber-7-5555",
+                        "steps":[{"name":"peer step","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/20 ") {
+                // The sibling claim 7's runner was handed.
+                (
+                    "200 OK",
+                    r#"{"id":20,"name":"e2e","status":"in_progress","runner_name":"faber-7-1000",
+                        "steps":[{"name":"Set up job","status":"completed","number":1},
+                                 {"name":"build + test","status":"in_progress","number":2},
+                                 {"name":"Complete job","status":"queued","number":3}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/8 ") {
+                // Claim 8's own job, on its own runner.
+                (
+                    "200 OK",
+                    r#"{"id":8,"name":"build","status":"in_progress","runner_name":"faber-8-2000",
+                        "steps":[{"name":"lint","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/9 ") {
+                // Claim 9's own job, taken by claim 10's runner on this host.
+                (
+                    "200 OK",
+                    r#"{"id":9,"name":"unit","status":"in_progress","runner_name":"faber-10-4000",
+                        "steps":[{"name":"cargo test","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/10 ") {
+                ("200 OK", r#"{"id":10,"name":"build","status":"queued"}"#)
+            } else if request.starts_with("GET /repos/owner/demo/actions/runners?per_page=100 ") {
+                (
+                    "200 OK",
+                    r#"{"total_count":4,"runners":[
+                        {"id":1,"name":"faber-7-1000","status":"online","busy":true,"labels":[]},
+                        {"id":2,"name":"faber-8-2000","status":"online","busy":true,"labels":[]},
+                        {"id":3,"name":"faber-9-3000","status":"online","busy":false,"labels":[]},
+                        {"id":4,"name":"faber-10-4000","status":"online","busy":true,"labels":[]}
+                    ]}"#,
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"stand-in"}"#)
+            }
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        let mut cancels = HashMap::new();
+        for (job, runner) in [
+            (7, "faber-7-1000"),
+            (8, "faber-8-2000"),
+            (9, "faber-9-3000"),
+            (10, "faber-10-4000"),
+        ] {
+            let (tx, rx) = watch::channel(false);
+            cancels.insert(job, rx);
+            let mut claim = drain_claim(tx, true);
+            claim.pr = Some(1);
+            claim.workflow = Some("CI".to_string());
+            *claim.runner_name.lock().unwrap() = Some(runner.to_string());
+            orch.inflight.lock().await.insert(job, claim);
+        }
+        // What the discovery scan harvested: which job each runner was handed,
+        // with the identity of the run it is in.
+        {
+            let mut executed = orch.executed.lock().await;
+            executed.insert(
+                "faber-7-1000".to_string(),
+                ExecutedJob {
+                    job_id: 20,
+                    workflow_id: 2,
+                    workflow_name: Some("E2E".to_string()),
+                    job_name: "e2e".to_string(),
+                    pr: Some(42),
+                    branch: Some("feat/x".to_string()),
+                    event: "pull_request".to_string(),
+                    seen_ms: now_ms(),
+                },
+            );
+            executed.insert(
+                "faber-10-4000".to_string(),
+                ExecutedJob {
+                    job_id: 9,
+                    workflow_id: 1,
+                    workflow_name: Some("CI".to_string()),
+                    job_name: "unit".to_string(),
+                    pr: Some(1),
+                    branch: Some("main".to_string()),
+                    event: "push".to_string(),
+                    seen_ms: now_ms(),
+                },
+            );
+        }
+
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
+        let view = orch.view().await;
+        let row = |minted: u64| {
+            view.inflight
+                .iter()
+                .find(|v| v.minted_for.unwrap_or(v.job_id) == minted)
+                .unwrap_or_else(|| panic!("a row for claim {minted}"))
+        };
+
+        // Claim 7: its runner runs the sibling, so the row is the sibling's.
+        let r = row(7);
+        assert_eq!(r.job_id, 20);
+        assert_eq!(r.minted_for, Some(7));
+        assert_eq!(r.pr, Some(42));
+        assert_eq!(r.branch.as_deref(), Some("feat/x"));
+        assert_eq!(r.workflow.as_deref(), Some("E2E"));
+        assert_eq!(r.job_name, "e2e");
+        assert_eq!(r.event, "pull_request");
+        let step = r.step.as_ref().expect("the sibling's live step");
+        assert_eq!(
+            (step.name.as_str(), step.index, step.total),
+            ("build + test", 2, 3),
+            "never the peer's step of the minted job"
+        );
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Claim 8: its runner runs its own job; the row is unchanged.
+        let r = row(8);
+        assert_eq!((r.job_id, r.minted_for), (8, None));
+        assert_eq!(r.job_name, "build");
+        assert_eq!(r.step.as_ref().map(|s| s.name.as_str()), Some("lint"));
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Claim 9: its own job runs on claim 10's runner, and its own runner is
+        // idle. It is not running here, and the other runner's step is not its.
+        let r = row(9);
+        assert_eq!((r.job_id, r.minted_for), (9, None));
+        assert!(r.step.is_none(), "{:?}", r.step);
+        assert_eq!(r.phase, JobPhase::Starting);
+
+        // Claim 10: its runner runs job 9, so the row is job 9's.
+        let r = row(10);
+        assert_eq!((r.job_id, r.minted_for), (9, Some(10)));
+        assert_eq!(r.job_name, "unit");
+        assert_eq!(r.step.as_ref().map(|s| s.name.as_str()), Some("cargo test"));
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Reconciliation is untouched: every claim is judged on its own job, and
+        // none with a busy runner is reclaimed.
+        let requests = seen.lock().unwrap().clone();
+        for job in [7, 8, 9, 10] {
+            let path = format!("GET /repos/owner/demo/actions/jobs/{job} ");
+            assert!(
+                requests.iter().any(|r| r.starts_with(&path)),
+                "claim {job} polls its own job: {requests:?}"
+            );
+        }
+        for job in [7, 8, 10] {
+            assert!(!*cancels[&job].borrow(), "busy runner {job}: kept");
+        }
+        // One read per crossed claim, for the sibling's step, and none for a
+        // sibling another claim already polled as its own job this pass.
+        for job in [20, 9] {
+            let path = format!("GET /repos/owner/demo/actions/jobs/{job} ");
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with(&path)).count(),
+                1,
+                "job {job} is read once: {requests:?}"
+            );
+        }
     }
 
     /// #105's third rule through adoption itself. The container a `mint` line of
@@ -15902,6 +16241,7 @@ pub(crate) mod tests {
             event: "push".to_string(),
             started_ms: 0,
             step: Arc::new(std::sync::Mutex::new(None)),
+            occupant: Arc::default(),
             started: Arc::new(AtomicBool::new(false)),
             cancel: watch::channel(false).0,
             admitted: Arc::new(AtomicBool::new(true)),
@@ -16212,6 +16552,7 @@ pub(crate) mod tests {
                 workflow_name: Some("ci".to_string()),
                 job_name: "lint".to_string(),
                 seen_ms: now_ms(),
+                ..ExecutedJob::default()
             },
         );
         let ran = orch
@@ -16277,6 +16618,7 @@ pub(crate) mod tests {
                 workflow_name: Some("ci".to_string()),
                 job_name: "lint".to_string(),
                 seen_ms: now_ms(),
+                ..ExecutedJob::default()
             },
         );
         assert_eq!(
@@ -17086,6 +17428,7 @@ pub(crate) mod tests {
             event: "push".to_string(),
             started_ms: 0,
             step: Arc::new(std::sync::Mutex::new(None)),
+            occupant: Arc::default(),
             started: Arc::new(AtomicBool::new(false)),
             cancel,
             admitted: Arc::new(AtomicBool::new(admitted)),
@@ -18009,6 +18352,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -18200,6 +18544,7 @@ pub(crate) mod tests {
                 event: "pull_request".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -18517,6 +18862,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: cancel.clone(),
                 admitted: admitted.clone(),
@@ -21353,6 +21699,43 @@ pub(crate) mod tests {
         assert_eq!(o.branch.as_deref(), Some("main"));
         assert_eq!(o.conclusion.as_deref(), Some("failure"));
         assert!(orch.metrics.lock().await.pending_verdicts.is_empty());
+    }
+
+    /// When the runner→job harvest names the sibling the runner ran, the outcome
+    /// carries that job's own identity, PR included: the one its in-flight row
+    /// showed, so the finished job stays in the group it ran in. Never the
+    /// minted job's.
+    #[tokio::test]
+    async fn an_outcome_of_a_harvested_sibling_carries_the_siblings_own_identity() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        orch.inflight.lock().await.insert(7, pr_claim(2741));
+        orch.executed.lock().await.insert(
+            "faber-7-100".to_string(),
+            ExecutedJob {
+                job_id: 107,
+                workflow_id: 2,
+                workflow_name: Some("E2E".to_string()),
+                job_name: "e2e".to_string(),
+                pr: Some(2750),
+                branch: Some("feat/y".to_string()),
+                event: "pull_request".to_string(),
+                seen_ms: now_ms(),
+            },
+        );
+        orch.record_outcome(verdict_run(7, Some(107)), &RunReport::default())
+            .await;
+        let o = orch.view().await.outcomes[0].clone();
+        assert_eq!(o.job_id, 107);
+        assert_eq!(o.pr, Some(2750), "the sibling's PR, never 2741");
+        assert_eq!(o.branch.as_deref(), Some("feat/y"));
+        assert_eq!(o.workflow.as_deref(), Some("E2E"));
+        assert_eq!(o.job_name.as_deref(), Some("e2e"));
+        assert_eq!(o.event.as_deref(), Some("pull_request"));
+        let m = orch.metrics.lock().await;
+        assert!(
+            m.pending_verdicts.iter().all(|p| !p.identity_from_job),
+            "the verdict fills the conclusion and keeps this identity"
+        );
     }
 
     /// GitHub marks a job completed seconds after its runner exits. A job not
