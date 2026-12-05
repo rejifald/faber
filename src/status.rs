@@ -561,9 +561,11 @@ fn failed_what(f: &Entry) -> String {
             f.runner.as_deref().unwrap_or("?")
         );
     }
+    // `job_id` is the job the runner was minted for; the one it ran, when GitHub
+    // handed it another, is `executed_job_id`.
     f.label
         .clone()
-        .unwrap_or_else(|| format!("{} job {}", f.repo, f.job_id))
+        .unwrap_or_else(|| format!("{} job {}", f.repo, f.executed_job_id.unwrap_or(f.job_id)))
 }
 
 /// The one-line context under a failed run: what faber minted for it, which
@@ -766,6 +768,22 @@ mod tests {
             text.contains("o/r · ci · build"),
             "a found job keeps its label: {text}"
         );
+    }
+
+    /// A failure with no label whose runner ran a sibling is listed as the job
+    /// that ran, never as the job its runner was minted for.
+    #[test]
+    fn an_unlabelled_failure_names_the_job_that_ran() {
+        let crossed = Entry {
+            job_id: 7,
+            executed_job_id: Some(9),
+            runner: Some("faber-7-1000".to_string()),
+            ..outcome("failure", 20)
+        };
+        let s = summarize(vec![crossed], None, 0);
+        let text = render(&s, None, "audit.jsonl", &opts(false), 30);
+        assert!(text.contains("o/r job 9"), "{text}");
+        assert!(!text.contains("o/r job 7"), "{text}");
     }
 
     #[test]

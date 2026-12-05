@@ -42,7 +42,7 @@ function cap(over: Partial<ClassCap> & Pick<ClassCap, 'key' | 'status'>): ClassC
 const MARGIN = 1.15;
 
 function view(c: ClassCap): ClassView {
-  const state = { ...quiet, budget: { ...quiet.budget, margin: MARGIN, classes: [c] }, inflight: [], outcomes: [{ ts_ms: NOW - 360_000, repo: 'acme/web', job_id: 1, job_name: 'build' }] };
+  const state = { ...quiet, budget: { ...quiet.budget, margin: MARGIN, window: 20, classes: [c] }, inflight: [], outcomes: [{ ts_ms: NOW - 360_000, repo: 'acme/web', job_id: 1, job_name: 'build' }] };
   return classViews(state, NOW)[0];
 }
 
@@ -60,6 +60,32 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Learned: Story = {};
+
+/** A full window with no OOM: p75 and p90 are learned figures below the cap, each with how often runs outgrew it. */
+export const ReservationsMeasured: Story = {
+  args: {
+    cls: view(
+      cap({
+        key: 'acme/web::1::build',
+        status: 'learned',
+        samples: 20,
+        runner_mib: 4096,
+        reserve_p75_runner_mib: 3072,
+        reserve_p75_dind_mib: 384,
+        reserve_p75_mib: 3456,
+        p75_runs: 18,
+        p75_trips: 2,
+        reserve_p90_runner_mib: 3482,
+        reserve_p90_dind_mib: 440,
+        reserve_p90_mib: 3922,
+        p90_runs: 18,
+        p90_trips: 0,
+        peaks_runner_mib: spread(20, 2300, 900, 37),
+        peaks_dind_mib: spread(20, 250, 120, 11),
+      }),
+    ),
+  },
+};
 
 export const Pinned: Story = {
   args: { cls: view(cap({ key: 'acme/web::1::build', status: 'pinned', pinned: true, runner_mib: 6144, dind_mib: 512 })) },

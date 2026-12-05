@@ -23,7 +23,13 @@ export interface FrozenView {
 }
 
 export interface Inflight {
+  /** The job in the slot: the one GitHub handed the runner, else the one it was minted for. */
   job_id: number;
+  /**
+   * The job the runner was minted for, when GitHub handed it another (JIT runners are not pinned);
+   * `null` otherwise, and absent from an older daemon. Stable over the row's life: see `slotKey`.
+   */
+  minted_for?: number | null;
   profile?: string;
   repo?: string;
   pr?: number | null;
@@ -39,6 +45,13 @@ export interface Inflight {
   /** `JobPhase` in src/reconcile.rs; absent from an older daemon, which only says `admitted`. */
   phase?: 'queued' | 'starting' | 'running' | 'frozen';
 }
+
+/**
+ * A live row's key: its claim, which never changes, where `job_id` changes once GitHub hands the
+ * runner a sibling, and two rows can then show the same job (the sibling in one runner's slot, and
+ * the claim minted for it, still waiting, in another).
+ */
+export const slotKey = (j: Inflight): number => j.minted_for ?? j.job_id;
 
 /**
  * A finished run (`OutcomeEvent` in src/reconcile.rs). `result` measures the runner container,
@@ -238,6 +251,8 @@ export interface Budget {
   reserved_p75_mib?: number;
   /** What the reservation would be under p90 (ADR-0066): measured, not debited. */
   reserved_p90_mib?: number;
+  /** `[autolimit] window`: the runs a class's window holds when full; an older daemon omits it. */
+  window?: number;
   /** The autolimiter knobs the Limits view steps (settings/anatomy.md § 1); an older daemon omits them. */
   reserve_mib?: number;
   headroom_mib?: number;
