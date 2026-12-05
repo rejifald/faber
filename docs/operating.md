@@ -615,7 +615,9 @@ Until then you update a Mac by hand, from source.
 [docs/manual-update.md](manual-update.md) is the procedure: build `main` in a worktree
 of its own, check your config against the new binary, drain, and run `sudo faber setup`
 from the new build. Setup drains the running daemon again before it swaps anything, and
-puts the previous daemon back if the new one fails to start.
+puts the previous daemon back if the new one fails to start. On a Mac set up with
+`sudo faber setup`, `deploy/update-from-source.sh` runs the whole procedure in one go,
+from the build to the checks afterwards.
 
 ### Once releases install
 

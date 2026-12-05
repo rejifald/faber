@@ -26,6 +26,8 @@ deploy/
                                    `sudo faber setup`
   install-app.sh                  build + install the menu-bar app (no sudo)
   install-all.sh                  install.sh + install-app.sh
+  update-from-source.sh           update a set-up Mac to a build of origin/main in
+                                   one run (docs/manual-update.md)
   uninstall.sh                    wraps `sudo faber uninstall`
   keep-awake.sh                   pmset -a sleep 0 — setup does this too
   release.sh                      cut a release (the designated builder Mac only)
