@@ -46,7 +46,20 @@ const classes: ClassCap[] = [
   cap('e2e', { runner_mib: 6144, status: 'pinned', pinned: true, samples: 89, peaks_runner_mib: spread(89, 5600, 560, 53) }),
   cap('coverage', { runner_mib: 10240, status: 'pinned', pinned: true, samples: 52, peaks_runner_mib: spread(52, 6800, 500, 41) }),
   cap('build', { runner_mib: 2560, status: 'warned', samples: 71, peaks_runner_mib: spread(71, 5600, 1000, 61) }),
-  cap('test', { runner_mib: 1024, samples: 143 }),
+  cap('test', {
+    runner_mib: 1024,
+    samples: 20,
+    reserve_p75_runner_mib: 820,
+    reserve_p75_dind_mib: 210,
+    reserve_p75_mib: 1030,
+    p75_runs: 64,
+    p75_trips: 3,
+    reserve_p90_runner_mib: 900,
+    reserve_p90_dind_mib: 230,
+    reserve_p90_mib: 1130,
+    p90_runs: 64,
+    p90_trips: 1,
+  }),
   cap('lint', { runner_mib: 512, samples: 61 }),
   cap('deploy', { runner_mib: 3072, samples: 47, peaks_runner_mib: bimodalPeaks, censored_runner: bimodalPeaks.map((_, i) => i === 44) }),
   cap('api', { runner_mib: 1536, samples: 34 }),
@@ -69,6 +82,9 @@ const busy: DaemonState = {
     budget_mib: 16 * 1024,
     reserve_mib: 2 * 1024,
     reserved_mib: 12 * 1024,
+    reserved_p75_mib: 9523,
+    reserved_p90_mib: 10854,
+    window: 20,
     docker_inflight: 3,
     margin: 1.15, // eslint-disable-line design-tokens/no-raw-style-number -- the autolimiter's margin, not a style
     classes,
@@ -129,3 +145,4 @@ export const WarningsDismissed: Story = {
     state: { ...keyed, attention: { dismissed: [{ key: 'warning:cpu:acme/web::1::deploy', ident: 'acme/web deploy wants # cores, held at #: pin to allow', at_ms: NOW - 3600_000 }], trust_acked_ms: null } },
   },
 };
+

@@ -284,13 +284,22 @@ The state view adds, all additively (an older client ignores them):
 | Where | Field | Meaning |
 |---|---|---|
 | `budget` | `reserved_p75_mib` | what the running jobs would hold under p75, beside `reserved_mib` |
+| `budget` | `window` | `[autolimit] window`: the runs a full window holds |
 | `budget.classes[]` | `reserve_p75_runner_mib`, `reserve_p75_dind_mib`, `reserve_p75_mib` | the would-be reservation, beside `runner_mib` / `dind_mib` |
 | `budget.classes[]` | `p75_runs`, `p75_trips` | finished runs judged against a p75 reservation below the cap, and how many peaked above it or were OOM-killed |
 
 `p75_trips / p75_runs` is how often `"p75"` would have been outgrown. A run is
 judged only where a p75 reservation was below the cap, since otherwise the two
-modes debit alike. The web dashboard shows both columns and the budget-level total;
-the menu-bar app does not yet.
+modes debit alike. `budget.window` is `[autolimit] window`, the runs a full window
+holds, so a reader can tell how far a filling window is.
+
+The web dashboard's Memory view shows them. A class's panel lists what each mode
+would debit (`max`, the cap; `p75`; `p90`), each with how often runs outgrew it
+(for `max`, the OOM kills in the window). A percentile figure the cap holds reads
+"= cap" with the reason: the class is pinned, its window holds an OOM, or the
+window is still filling ("window 12 of 20 runs"). The budget rail shows, beside
+what is debited now, what the running jobs would hold under the modes not in
+force. The menu-bar app does not show them yet.
 
 **Host OOM versus cap breach (ADR-0033 §5).** faber latches each container's
 hierarchical `memory.events` (`docker exec ... cat /sys/fs/cgroup/memory.events`,
