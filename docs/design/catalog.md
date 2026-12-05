@@ -52,8 +52,8 @@ How many stories show each entry. Counted per story file.
 | TooltipProvider | Kit | 5 |
 | AttentionCard | Blocks | 11 |
 | AttentionRow | Blocks | 12 |
-| BudgetRail | Blocks | 4 |
-| ClassDetail | Blocks | 8 |
+| BudgetRail | Blocks | 5 |
+| ClassDetail | Blocks | 9 |
 | CodeBlock | Blocks | 2 |
 | Command | Blocks | 7 |
 | CompactGroup | Blocks | 5 |
@@ -799,9 +799,9 @@ One active issue in the popover's attention list: a full-bleed band tinted by se
 The memory budget as one segmented rail: a segment per job holding memory, then what is free to admit, then the reserve, with the reserved figure and a legend of the numbers in GiB. Jobs share one colour and are told apart by the legend and each segment's title. Jobs under 1 % merge into one "N more" segment.
 
 - **Use when:** the dashboard Overview shows who is using the memory budget. For the Limits strip's four-part bar use MemoryBar.
-- **States:** default, no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
+- **States:** default, with alternatives (Memory: what p75 and p90 would hold, beside the reserved figure), no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
 - **Source:** `src/blocks/BudgetRail.tsx`
-- **Stories:** 4
+- **Stories:** 5
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -811,15 +811,16 @@ The memory budget as one segmented rail: a segment per job holding memory, then 
 | `admitted` | `number` | Jobs admitted and running. |
 | `parked` | `number` | Jobs waiting for memory. Amber when above zero. |
 | `safetyMargin?` | `number` | The autolimiter's safety margin, the factor learned caps are multiplied by; shown as `margin 1.15`. |
+| `alternatives?` | `Array<{ mode: string; mib: number }>` | What the running jobs would hold under the other reserve modes, beside the reserved figure: `p75 9.5`. |
 
 ### ClassDetail
 
-Memory's side panel for the selected class: its caps and measured peak, why the cap is what it is, how its peaks spread and how the last runs went, and a form to pin its caps.
+Memory's side panel for the selected class: its caps and measured peak, why the cap is what it is, what each reserve mode would debit and how often runs outgrew it, how its peaks spread and how the last runs went, and a form to pin its caps.
 
 - **Use when:** Memory has a class selected. Not a general detail view: it reads one class's view model.
-- **States:** learned, pinned, warned, bimodal, still learning, saving a pin, pin failed
+- **States:** learned, reservations measured, pinned, warned, bimodal, still learning, saving a pin, pin failed
 - **Source:** `src/blocks/ClassDetail.tsx`
-- **Stories:** 8
+- **Stories:** 9
 
 | Prop | Type | Description |
 | --- | --- | --- |

@@ -3836,6 +3836,7 @@ impl Limiter {
             reserved_mib: inner.reserved_mib,
             reserved_p75_mib: inner.shadow_reserved_mib,
             reserved_p90_mib: inner.shadow_reserved_p90_mib,
+            window: cfg.window,
             reserve,
             docker_inflight: inner.docker_inflight,
             frozen: inner.frozen,
@@ -4751,6 +4752,10 @@ pub struct LimiterView {
     /// What the running jobs would hold under ADR-0066's p90 reservation (MiB).
     /// Measured only; no gate reads it.
     pub reserved_p90_mib: u64,
+    /// `[autolimit] window`: how many runs a class's window holds when full. The
+    /// p75 and p90 figures equal the cap until it is, and the dashboard says how
+    /// far along it is. Additive.
+    pub window: usize,
     /// ADR-0033 §2, §4: the configured reserve mode, the one in force, and the
     /// fallback's trips and next re-arm. Additive.
     pub reserve: ReserveView,
@@ -8987,6 +8992,18 @@ mod tests {
             assert!(class.get(key).is_some(), "{key}");
         }
         assert!(json.get("reserved_p90_mib").is_some());
+    }
+
+    #[test]
+    fn the_view_carries_the_window_size() {
+        // The dashboard says how far a filling window is ("12 of 20 runs") while
+        // the p75 and p90 figures still equal the cap, so the view names the size.
+        let mut c = cfg();
+        c.window = 7;
+        let lim = Limiter::new(c, &HashMap::new());
+        assert_eq!(lim.snapshot().window, 7);
+        let json = serde_json::to_value(lim.snapshot()).unwrap();
+        assert_eq!(json["window"], 7);
     }
 
     #[test]
