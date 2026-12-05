@@ -91,7 +91,10 @@ runs-on: [faber, docker, "faber.run-${{ github.run_id }}"]
 - faber accepts the label when `<run id>` is the id of the run the job belongs to, and
   registers the runner with it, as it does a declared need
   (`src/reconcile.rs:6717-6721`). GitHub gives a job only to a runner that carries all of
-  its labels, so that runner can take only jobs of that run.
+  its labels, so no other run's labelled job can land on that runner. The runner still
+  carries its profile's labels, so it can take any of the repo's jobs that carry no run
+  label, whatever run they belong to. The pin holds only once every job of the repo on
+  that profile carries the label.
 - A `faber.run-*` label that names another run is refused, with the reason, like any
   need faber cannot honour.
 - Today the label parses as a need for a tool called `run` at version `<run id>`
@@ -159,8 +162,11 @@ wasted, else the oldest demoted one (`src/limiter.rs:2894-2910`).
 
 After this ADR the operator's tiers still pick the place: the head is found as today.
 When its repo is followed, the claim at that place becomes that repo's best waiting claim
-of the same tier: the lowest order rank, then the oldest ticket. No ticket changes; a
-followed repo's claims fill the places its claims hold, in its order.
+of the same tier: the lowest order rank, then the oldest ticket. When the claim that took
+the place is admitted, it gives its ticket to the claim whose place it took. The place
+used up is then the repo's oldest, and the repo's waiting claims keep its remaining
+places, in its order. Without that exchange the oldest claim would keep the head, and its
+repo would take it again and again ahead of another repo's older claim.
 
 - A repo cannot take a place from another repo's claim. Its order decides only which of
   its own claims holds each place its claims already hold.
@@ -199,9 +205,12 @@ waiting claim's order rank.
 - **Rollout is faber first, the repo second.** A host without decision 1 refuses a job
   that carries `faber.run-*`, so every host serving a repo must run a release with it
   before a workflow adds the label. `.faber/order.toml` can land at any time: a host
-  without decision 2 never reads it.
-- **A runner tied to a run that is cancelled before the runner starts a job cannot take
-  another one,** and idles until faber reclaims it
+  without decision 2 never reads it. A repo gets the pin only once every workflow whose
+  jobs run on that profile adds the label. Until then its unlabelled jobs can still take
+  a labelled run's runners.
+- **A runner tied to a run that is cancelled before the runner starts a job can take only
+  a job of the repo that carries no run label.** In a repo where every job on that
+  profile carries one, it idles until faber reclaims it
   ([ADR-0017](0017-a-reclaim-asks-the-runner.md)). A cancelled run can cost one wasted
   container start per runner minted for it.
 - **A stale label ranks only its own repo's runs.** A merge tool that stops while holding
@@ -237,8 +246,10 @@ waiting claim's order rank.
 
 - Unit: `needs` accepts `faber.run-<id>` only for the job's own run, registers it on the
   runner, and refuses another run's id. The head swap reorders only within one repo and
-  one tier, never across repos, and leaves the waste tier in ticket order. The order
-  file's refusals: an empty rule, `workflow` or `branch` with a pull-request event.
-- On a host: once a followed repo adds the run label to its jobs, `outcome` records whose
-  `executed_job_id` belongs to another run fall to zero, and a run matched by the repo's
-  first rule starts ahead of the repo's older unmatched runs.
+  one tier, never across repos, and leaves the waste tier in ticket order. With repo X
+  holding tickets 1, 3 and 4 and repo Y ticket 2, X's best claim is admitted first, then
+  Y's, then X's other two in X's order. The order file's refusals: an empty rule,
+  `workflow` or `branch` with a pull-request event.
+- On a host: once a followed repo adds the run label to every job on the profile,
+  `outcome` records whose `executed_job_id` belongs to another run fall to zero, and a run
+  matched by the repo's first rule starts ahead of the repo's older unmatched runs.
