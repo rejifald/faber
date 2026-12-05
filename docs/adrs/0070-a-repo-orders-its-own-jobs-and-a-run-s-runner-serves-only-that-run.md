@@ -166,7 +166,11 @@ of the same tier: the lowest order rank, then the oldest ticket. When the claim 
 the place is admitted, it gives its ticket to the claim whose place it took. The place
 used up is then the repo's oldest, and the repo's waiting claims keep its remaining
 places, in its order. Without that exchange the oldest claim would keep the head, and its
-repo would take it again and again ahead of another repo's older claim.
+repo would take it again and again ahead of another repo's older claim. The admitted claim
+then carries the place's ticket. A claim demoted right after admission re-queues on the
+ticket its admission carries (ADR-0063 section 5, `src/reconcile.rs:6991-6992`), so that
+must be the place's ticket, which left the queue with the admission, and never the one it
+gave away, which a waiting claim now holds.
 
 - A repo cannot take a place from another repo's claim. Its order decides only which of
   its own claims holds each place its claims already hold.
@@ -248,7 +252,9 @@ waiting claim's order rank.
   runner, and refuses another run's id. The head swap reorders only within one repo and
   one tier, never across repos, and leaves the waste tier in ticket order. With repo X
   holding tickets 1, 3 and 4 and repo Y ticket 2, X's best claim is admitted first, then
-  Y's, then X's other two in X's order. The order file's refusals: an empty rule,
+  Y's, then X's other two in X's order. A claim admitted through the swap and then demoted
+  re-queues on the place's ticket, and the claim it gave its own ticket to keeps its tier and
+  its place. The order file's refusals: an empty rule,
   `workflow` or `branch` with a pull-request event.
 - On a host: once a followed repo adds the run label to every job on the profile,
   `outcome` records whose `executed_job_id` belongs to another run fall to zero, and a run
