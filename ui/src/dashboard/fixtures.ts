@@ -67,6 +67,7 @@ const healthyBudget: Budget = {
   reserved_mib: 3584,
   reserved_p75_mib: 3072,
   reserved_p90_mib: 3584,
+  window: 20,
   docker_inflight: 1,
   frozen: false,
   reserve_mib: 3072,

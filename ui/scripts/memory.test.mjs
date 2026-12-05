@@ -249,3 +249,76 @@ test('class name: repo:job from the key, the label when the key has no job; one 
   assert.equal(m.classDisplayName({ key: 'acme/web::1::build', label: 'whatever' }), 'acme/web:build');
   assert.equal(m.classDisplayName({ key: 'acme/web', label: 'acme/web' }), 'acme/web');
 });
+
+test('reservations: max, p75 and p90, each with how often runs outgrew it; the mode in force marked', () => {
+  const peaks = Array.from({ length: 20 }, (_, i) => 2000 + i * 40);
+  const [v] = views(
+    [
+      cap('build', {
+        runner_mib: 4 * GIB,
+        reserve_p75_runner_mib: 3000,
+        reserve_p75_dind_mib: 400,
+        p75_runs: 18,
+        p75_trips: 2,
+        reserve_p90_runner_mib: 3400,
+        reserve_p90_dind_mib: 450,
+        p90_runs: 18,
+        p90_trips: 0,
+        peaks_runner_mib: peaks,
+        peaks_dind_mib: peaks.map(() => 300),
+        censored_runner: peaks.map(() => false),
+      }),
+    ],
+    { window: 20 },
+  );
+  assert.deepEqual(
+    v.reservations.map((r) => [r.mode, r.mib, r.atCap, r.inForce, m.reservationValue(r), m.reservationNote(r)]),
+    [
+      ['max', 4 * GIB + GIB / 2, false, true, '4.5G', 'no OOM kill in the last 20 runs'],
+      ['p75', 3400, false, false, '3.32G', 'outgrown by 2 of 18 runs'],
+      ['p90', 3850, false, false, '3.76G', 'outgrown by 0 of 18 runs'],
+    ],
+  );
+  const [p75] = views([cap('build', { reserve_p75_runner_mib: 2000, reserve_p75_dind_mib: 300 })], { window: 20, reserve: { mode: 'p75', in_force: 'p75' } })[0].reservations.filter((r) => r.mode === 'p75');
+  assert.equal(p75.inForce, true);
+  assert.equal(m.reservationNote(p75), 'not outgrown yet, no runs judged');
+});
+
+test('a reservation equal to the cap says so and why, never a learned figure', () => {
+  const atCap = (over, budget = { window: 20 }) => {
+    const c = cap('build', over);
+    const full = { reserve_p75_runner_mib: c.runner_mib, reserve_p75_dind_mib: c.dind_mib, reserve_p90_runner_mib: c.runner_mib, reserve_p90_dind_mib: c.dind_mib };
+    const r = views([{ ...c, ...full }], budget)[0].reservations.find((x) => x.mode === 'p75');
+    return [r.atCap, m.reservationValue(r), m.reservationNote(r)];
+  };
+  // The window is still filling: its progress, against the daemon's window.
+  assert.deepEqual(atCap({}), [true, '= cap', 'window 5 of 20 runs']);
+  // An older daemon that does not send its window: the count alone.
+  assert.deepEqual(atCap({}, { window: undefined }), [true, '= cap', 'window 5 runs']);
+  assert.deepEqual(atCap({ pinned: true, status: 'pinned' }), [true, '= cap', 'pinned']);
+  assert.deepEqual(atCap({ censored_runner: [false, true, false, false, false] }), [true, '= cap', 'an OOM in the window']);
+  assert.deepEqual(atCap({ censored_dind: [true, false, false] }), [true, '= cap', 'an OOM in the window']);
+  // A full, clean window whose p75 × margin reaches the cap.
+  assert.deepEqual(atCap({ peaks_runner_mib: Array(20).fill(3000) }), [true, '= cap', 'the typical peak reaches the cap']);
+});
+
+test('the cap row counts OOM kills in the window; a mode an older daemon omits is left out', () => {
+  const [v] = views([cap('build', { censored_runner: [false, true, false, false, false], censored_dind: [true, false, false] })], { window: 20 });
+  assert.equal(m.reservationNote(v.reservations[0]), '2 OOM kills in the last 5 runs');
+  const old = cap('build');
+  for (const k of ['reserve_p90_runner_mib', 'reserve_p90_dind_mib', 'reserve_p90_mib', 'p90_runs', 'p90_trips']) delete old[k];
+  assert.deepEqual(views([old])[0].reservations.map((r) => r.mode), ['max', 'p75']);
+  assert.equal(m.reservationNote(views([cap('build', { peaks_runner_mib: [], peaks_dind_mib: [], samples: 0 })])[0].reservations[0]), 'no runs yet');
+});
+
+test('rail alternatives: the totals of the modes not in force; none from an older daemon', () => {
+  const budget = (over) => ({ reserved_mib: 12 * GIB, reserved_p75_mib: 9 * GIB, reserved_p90_mib: 10 * GIB, ...over });
+  assert.deepEqual(m.reserveAlternatives(budget({ reserve: { mode: 'max', in_force: 'max' } })), [
+    { mode: 'p75', mib: 9 * GIB },
+    { mode: 'p90', mib: 10 * GIB },
+  ]);
+  assert.deepEqual(m.reserveAlternatives(budget({ reserve: { mode: 'p75', in_force: 'p75' } })), [{ mode: 'p90', mib: 10 * GIB }]);
+  // Fallen back to max while p75 cools off: both figures show.
+  assert.equal(m.reserveAlternatives(budget({ reserve: { mode: 'p75', in_force: 'max' } })).length, 2);
+  assert.deepEqual(m.reserveAlternatives({ reserved_mib: GIB }), []);
+});
