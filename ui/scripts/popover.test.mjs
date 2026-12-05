@@ -47,6 +47,20 @@ test('pips are ordered finished, running, frozen, waiting', () => {
   );
 });
 
+// A JIT runner is not pinned: GitHub hands it a sibling, and the daemon's row then names the job in
+// the slot, with the job it was minted for in `minted_for`. Two rows can show one job (the sibling in
+// one slot, the claim minted for it still starting in another), so a row is keyed by its claim.
+test('a row whose runner took a sibling is keyed by its claim and says what it was minted for', () => {
+  const crossed = fx.job({ job_id: 9, minted_for: 10, job_name: 'unit' });
+  const waiting = fx.job({ job_id: 9, minted_for: null, job_name: 'unit', phase: 'starting', step: null });
+  const g = byName(build({ state: { inflight: [crossed, waiting] } }), 'demo/PR-2741');
+  assert.deepEqual(g.pips.map((p) => p.key).sort(), ['j10', 'j9']);
+  assert.deepEqual(g.jobs.map((j) => j.key).sort(), ['j10', 'j9']);
+  const titles = Object.fromEntries(g.jobs.map((j) => [j.key, j.title]));
+  assert.match(titles.j10, /minted for job 10/);
+  assert.doesNotMatch(titles.j9, /minted for/);
+});
+
 test('more than six jobs keep one pip each, for the overflow bar to draw', () => {
   const g = byName(build(fx.busyOverflow), 'demo/PR-2750');
   assert.equal(g.pips.length, 9);
