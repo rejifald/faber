@@ -57,9 +57,6 @@ pub struct LinkOpts {
 /// Options for `sudo faber auth set`.
 #[derive(Debug, Clone)]
 pub struct SetOpts {
-    /// The expiry date GitHub's token page showed, `YYYY-MM-DD`: the override
-    /// for when GitHub's answer does not carry one. Ignored when it does.
-    pub expires: Option<String>,
     /// The control panel to watch for the daemon picking the token up.
     pub port: u16,
 }
@@ -260,13 +257,6 @@ async fn set_unix(opts: SetOpts) -> Result<()> {
         )
     })?;
     check_binary(record)?;
-    let date =
-        match opts.expires.as_deref() {
-            Some(text) => Some(credential::parse_date(text).ok_or_else(|| {
-                anyhow!("--expires {text:?} is not a date in the form YYYY-MM-DD")
-            })?),
-            None => None,
-        };
 
     let token = read_token().await?;
     credential::check_shape(token.expose()).map_err(|why| anyhow!("{why}"))?;
@@ -283,25 +273,12 @@ async fn set_unix(opts: SetOpts) -> Result<()> {
         bail!("GitHub answered with a login faber cannot use as an owner");
     }
     let now = crate::audit::now_ms();
-    let expiry = expiry_of(header.as_deref(), date)?;
-    let expires_at_ms = expiry.ms();
+    let expires_at_ms = expiry_of(header.as_deref())?;
     check_expiry(expires_at_ms, now)?;
     println!(
         "Token for {login}, expiring {}.",
         credential::date_of(expires_at_ms)
     );
-    match expiry {
-        Expiry::Github(_) if date.is_some() => {
-            println!("--expires ignored: GitHub itself says when this token expires.");
-        }
-        Expiry::Github(_) => {}
-        Expiry::Given(_) => eprintln!(
-            "faber: WARNING: GitHub did not confirm when this token expires. {} is taken from \
-             --expires as given, unchecked. If the token in fact never expires, revoke it on \
-             GitHub and create one that does with `faber auth link`.",
-            credential::date_of(expires_at_ms)
-        ),
-    }
 
     // The topic comes from the running daemon, never from config.toml: root
     // does not read a file faber's own accounts can write. It only labels the
@@ -490,43 +467,27 @@ fn prompt_hidden(prompt: &str) -> Result<Secret> {
     trimmed(line, "the terminal")
 }
 
-/// Where the expiry `auth set` stores came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Expiry {
-    /// GitHub's own `github-authentication-token-expiration` header.
-    Github(u64),
-    /// `--expires`, which GitHub did not confirm.
-    Given(u64),
-}
-
-impl Expiry {
-    fn ms(self) -> u64 {
-        match self {
-            Expiry::Github(ms) | Expiry::Given(ms) => ms,
-        }
-    }
-}
-
-/// When the token expires: GitHub's header, else `--expires`, else a refusal.
-/// GitHub sends the header only for a token that expires, so its absence most
-/// likely means one that never does, which ADR-0027 refuses. `--expires` is
-/// the operator's word against that, for when GitHub's page shows a date.
-fn expiry_of(header: Option<&str>, given: Option<u64>) -> Result<Expiry> {
+/// When the token expires, in ms: GitHub's own
+/// `github-authentication-token-expiration` header, the only source faber
+/// takes it from (ADR-0027, amendment 2026-12-06). GitHub sends the header
+/// only for a token that expires, so its absence most likely means one that
+/// never does, which ADR-0027 refuses; one faber cannot read is refused too,
+/// rather than guessed.
+fn expiry_of(header: Option<&str>) -> Result<u64> {
     if let Some(ms) = header.and_then(credential::parse_expiry_header) {
-        return Ok(Expiry::Github(ms));
+        return Ok(ms);
     }
-    if let Some(ms) = given {
-        return Ok(Expiry::Given(ms));
+    if header.is_some() {
+        bail!(
+            "GitHub sent an expiry for this token, but its answer could not be read, so faber \
+             cannot tell when the token expires. Create a token that expires with `faber auth \
+             link` and run this again"
+        )
     }
-    let said = if header.is_some() {
-        "GitHub sent an expiry for this token that faber could not read"
-    } else {
-        "GitHub reported no expiry for this token, which usually means it never expires, and \
-         faber refuses those (ADR-0027): create one that expires with `faber auth link`"
-    };
     bail!(
-        "{said}. If GitHub's token page does show an expiry date, run this again with \
-         --expires YYYY-MM-DD"
+        "GitHub reported no expiry for this token, which usually means it never expires, and \
+         faber refuses those (ADR-0027). Create a token that expires with `faber auth link` \
+         and run this again"
     )
 }
 
@@ -840,32 +801,26 @@ mod tests {
     }
 
     #[test]
-    fn the_expiry_comes_from_github_first() {
+    fn the_expiry_comes_from_githubs_header() {
         let header = "2026-12-31 23:59:59 UTC";
         let want = credential::parse_expiry_header(header).unwrap();
-        assert_eq!(
-            expiry_of(Some(header), Some(1)).unwrap(),
-            Expiry::Github(want)
-        );
-        assert_eq!(expiry_of(Some(header), None).unwrap(), Expiry::Github(want));
-        assert_eq!(expiry_of(None, Some(7)).unwrap(), Expiry::Given(7));
-        assert_eq!(
-            expiry_of(Some("garbled"), Some(7)).unwrap(),
-            Expiry::Given(7)
-        );
+        assert_eq!(expiry_of(Some(header)).unwrap(), want);
     }
 
-    /// No header most likely means a token that never expires: refused, and
-    /// the refusal names the override rather than asking for a date.
+    /// No header most likely means a token that never expires, and one faber
+    /// cannot read gives no date to trust: both are refused, and the refusal
+    /// sends the operator to `faber auth link`, never to an override.
     #[test]
-    fn no_expiry_from_github_is_refused_without_the_override() {
-        let none = expiry_of(None, None).unwrap_err().to_string();
+    fn no_or_an_unreadable_expiry_from_github_is_refused() {
+        let none = expiry_of(None).unwrap_err().to_string();
         assert!(none.contains("reported no expiry"), "{none}");
         assert!(none.contains("never expires"), "{none}");
-        assert!(none.contains("--expires YYYY-MM-DD"), "{none}");
-        let garbled = expiry_of(Some("garbled"), None).unwrap_err().to_string();
-        assert!(garbled.contains("could not read"), "{garbled}");
-        assert!(garbled.contains("--expires YYYY-MM-DD"), "{garbled}");
+        assert!(none.contains("faber auth link"), "{none}");
+        assert!(!none.contains("--expires"), "{none}");
+        let garbled = expiry_of(Some("garbled")).unwrap_err().to_string();
+        assert!(garbled.contains("could not be read"), "{garbled}");
+        assert!(garbled.contains("faber auth link"), "{garbled}");
+        assert!(!garbled.contains("--expires"), "{garbled}");
     }
 
     #[test]

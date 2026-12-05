@@ -31,6 +31,7 @@ releases anonymously from the start. The upgrade sitting drops `faber auth set
   that never does. `sudo faber auth set --expires YYYY-MM-DD` overrides that,
   with a warning that GitHub did not confirm the date. The cut sitting confirms
   the header on the first real token; if GitHub sends it, the override goes.
+  (Confirmed, and the override removed, 2026-12-06, below.)
 - **Linux uses the same file as macOS.** systemd's encrypted credentials
   wait until a Linux host runs faber (#214).
 - **A token that acts as another account is refused**, at boot and on reload.
@@ -95,6 +96,22 @@ the token, which carries Administration: write on every served repository.
   earlier file form: refusing it would stop a host that updated unattended
   (AGENTS.md). Turning that into a refusal is a future, release-noted change.
   The control socket is the operator group's, given it at every bind.
+
+**Amended 2026-12-06: the expiry comes from GitHub only
+([#13](https://github.com/rejifald/faber/issues/13)).** `sudo faber auth set`
+has since accepted a real fine-grained token without `--expires`, and it refuses
+any token that lacks the expiry header, so GitHub does send the header for
+fine-grained tokens. The override could from then on only let a wrong date in.
+
+- **`--expires` is gone.** `faber auth set` has no option to give a date, and
+  passing one is a usage error. There is no unconfirmed-date warning any more.
+- **The header is the only source.** A token whose header faber reads is stored
+  with that date, as before. A token with no header, or one whose header faber
+  cannot read, is refused, and the refusal says to create a token that expires
+  with `faber auth link`. This replaces "otherwise `auth set` asks for the date
+  GitHub showed" under *Tokens expire, and faber says so first*.
+- **The bounds stay.** A date already past, or further out than GitHub's 366
+  days, is still refused.
 
 accepted (2026-09-28). Closes [#73](https://github.com/rejifald/faber-legacy/issues/73).
 Depends on ADR-0025 for the `_faber` account that holds the token. ADR-0028
