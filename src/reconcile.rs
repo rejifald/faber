@@ -2782,7 +2782,19 @@ impl Orchestrator {
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => None,
-            run = self.limiter.vm_admit(image, profile_mib, |w| publish_wait(waiting, w.view())) => Some(run),
+            run = self.limiter.vm_admit(image, profile_mib, |w| {
+                publish_wait(waiting, stalled_view(&self.limiter, waiting, w))
+            }) => Some(self.limiter_run_for_repo(waiting, run)),
+        }
+    }
+
+    /// `run`, counted under the claim's repository once its provision told the
+    /// cell which (#80).
+    fn limiter_run_for_repo(&self, waiting: &std::sync::Mutex<Parking>, run: VmRun) -> VmRun {
+        let repo = waiting.lock().unwrap().claim().map(|(r, _)| r.to_string());
+        match repo {
+            Some(repo) => run.for_repo(&repo),
+            None => run,
         }
     }
 
@@ -6927,6 +6939,7 @@ fn spawn_provision(
             // ADR-0056 §2: the image is settled, so `prepare` ends and `parked`
             // begins.
             footprint.lock().unwrap().prepared_ms = Some(now_ms());
+            waiting.lock().unwrap().set_claim(&repo, reservation.mib);
             let guard = loop {
                 if !orch
                     .await_repo_clear(&repo, &labels, &mut cancel, &waiting)
@@ -6945,10 +6958,12 @@ fn spawn_provision(
                     biased;
                     _ = wait_cancelled(&mut cancel) => None,
                     g = orch.limiter.admit_ranked(reservation, rank, |w| {
-                        publish_wait(&waiting, wasted_wait(demoted.as_ref(), pr, w.view()))
+                        let view = stalled_view(&orch.limiter, &waiting, w);
+                        publish_wait(&waiting, wasted_wait(demoted.as_ref(), pr, view))
                     }) => Some(g),
                 };
                 let Some(g) = g else { break None };
+                let g = g.for_repo(&repo);
                 if orch.repo_block(&repo, &labels).await.is_some()
                     || orch.image_block(&profile_name, &start_image).is_some()
                 {
@@ -7237,6 +7252,7 @@ fn spawn_provision(
                     Backend::MacosVm(vm) => Some(vm),
                     Backend::Docker(_) => None,
                 };
+                waiting.lock().unwrap().set_claim(&repo, u64::MAX);
                 let slot = orch.vm_slot(vm, &mut cancel, &waiting).await;
                 match slot {
                     Some(p) if orch.repo_block(&repo, &labels).await.is_some() => drop(p),
@@ -7376,6 +7392,26 @@ fn admit_claim(
     *runner_name.lock().unwrap() = Some(name.clone());
     admitted.store(true, Ordering::SeqCst);
     (name, parked)
+}
+
+/// A refusal as the parked claim should publish it (#80): once the claim has
+/// been parked for [`crate::limiter::PARKED_LONG_MS`] at a machine hold that only
+/// its own repository's jobs hold the floor of, it names the possible wait-on
+/// cycle ([`Limiter::stall`]); otherwise it is the gate's own line.
+fn stalled_view(
+    limiter: &Limiter,
+    waiting: &std::sync::Mutex<Parking>,
+    wait: &crate::limiter::Wait,
+) -> WaitView {
+    let claim = {
+        let cell = waiting.lock().unwrap();
+        cell.claim()
+            .map(|(repo, cap)| (repo.to_string(), cap, cell.parked_ms(now_ms())))
+    };
+    match claim {
+        Some((repo, cap, parked_ms)) => limiter.stall(wait, &repo, cap, parked_ms).view(),
+        None => wait.view(),
+    }
 }
 
 /// Say why a parked claim is waiting, overwriting whatever it said before.
