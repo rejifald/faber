@@ -1013,15 +1013,24 @@ mod tests {
         };
         let (gate, detail) = refusal(36 * GIB, 28 * GIB).describe();
         assert_eq!(gate, "vm_memory");
-        assert!(detail.contains("lower [linux_vm] memory_mib"), "{detail}");
+        assert!(
+            detail.contains("lower [linux_vm] memory_mib"),
+            "unexpected refusal text"
+        );
         assert!(
             detail.contains("still runs at 36 GiB, above the 28 GiB configured, until it restarts"),
-            "{detail}"
+            "unexpected refusal text"
         );
-        assert!(detail.contains("faber engine stop"), "{detail}");
+        assert!(
+            detail.contains("faber engine stop"),
+            "unexpected refusal text"
+        );
         let (_, detail) = refusal(36 * GIB, 36 * GIB).describe();
-        assert!(!detail.contains("still runs at"), "{detail}");
-        assert!(detail.contains("restart the Linux VM"), "{detail}");
+        assert!(!detail.contains("still runs at"), "unexpected refusal text");
+        assert!(
+            detail.contains("restart the Linux VM"),
+            "unexpected refusal text"
+        );
     }
 
     /// #21: the charges of the VMs running add up, whatever size each is.

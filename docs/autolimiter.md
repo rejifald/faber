@@ -782,8 +782,8 @@ machine itself. Here is the short version.
   ends it. But a claim parked at `machine-pressure` or `swap` for 10 minutes
   (`PARKED_LONG`, a constant) while every job holding the floor is of its own
   repository adds to its `waiting.detail` that a running job of that repository may be
-  waiting on it, how many minutes it has been parked, and the fix: cancel the waiting
-  run, or, for a claim capped at 1 GiB or less while `machine_hold_light_extras` is
+  waiting on it, how many minutes it has been parked, and the fix: cancel the run of
+  the job that waits on this one, or, for a claim capped at 1 GiB or less while `machine_hold_light_extras` is
   off, turn that key on. Before 10 minutes, or with a floor job of another repository
   (or one whose repository is not known, such as an adopted one), the detail is the
   generic hold line. Any claim, at any gate, parked for 10 minutes logs one `warn`

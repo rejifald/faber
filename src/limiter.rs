@@ -5169,7 +5169,7 @@ impl Wait {
                 let fix = if *key_would_help {
                     "turn on [host] machine_hold_light_extras so this light job can run beside it"
                 } else {
-                    "cancel the waiting run"
+                    "cancel the run of the job that waits on this one"
                 };
                 (
                     gate,
@@ -7954,13 +7954,17 @@ mod tests {
         let stalled = lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS + 60_000);
         let view = stalled.view();
         assert_eq!(view.gate, "machine-pressure");
-        assert!(view.detail.starts_with(&generic.detail), "{}", view.detail);
+        assert!(
+            view.detail.starts_with(&generic.detail),
+            "the long-park detail must extend the generic line"
+        );
         assert!(
             view.detail
                 .contains("may be waiting on this one (parked 11 min)")
-                && view.detail.ends_with("cancel the waiting run"),
-            "{}",
-            view.detail
+                && view
+                    .detail
+                    .ends_with("cancel the run of the job that waits on this one"),
+            "the long-park detail must name the wait and the fix"
         );
         // Admission is the same either way.
         assert!(machine_parked(lim.try_admit(NO_TICKET, 4096)));
@@ -7993,9 +7997,12 @@ mod tests {
                 .detail
         };
         assert!(fix(LIGHT_EXTRA_MAX_MIB).ends_with("so this light job can run beside it"));
-        assert!(fix(LIGHT_EXTRA_MAX_MIB + 1).ends_with("cancel the waiting run"));
+        assert!(fix(LIGHT_EXTRA_MAX_MIB + 1)
+            .ends_with("cancel the run of the job that waits on this one"));
         lim.set_light_extras(true);
-        assert!(fix(LIGHT_EXTRA_MAX_MIB).ends_with("cancel the waiting run"));
+        assert!(
+            fix(LIGHT_EXTRA_MAX_MIB).ends_with("cancel the run of the job that waits on this one")
+        );
     }
 
     #[test]
