@@ -119,13 +119,15 @@ faber-vm supervise --socket PATH --peer-uid N --state-dir DIR --image-dir DIR \
   and its `addr`. vmnet's gateway is always the subnet's second address, so a plan that
   names another gateway, or lacks the slot, fails that `start` with `start_failed`.
 - **A child's exit** (waitpid for its own children, kqueue `NOTE_EXIT` for adopted ones):
-  `requested` if faber asked; else `wall_violation` on exit 4; `agent_error` on exit 5;
-  `runner_exited_without_job` on exit 6; `guest_shutdown` on exit 0;
+  `requested` if faber asked; else `wall_violation` on exit 4; `agent_error` on exit 5,
+  with the code the child left in `slot-N.violation` when it is exactly one of
+  `AgentViolation`'s words (`agent_violation`); `runner_exited_without_job` on exit 6;
+  `guest_shutdown` on exit 0;
   `start_failed` if it never reached `booting`; otherwise, and for any adopted child, whose
   exit status is unknowable, `launcher_exited`. Once the slot lock is free, a clone is
   deleted (only inside `--clone-dir`, carrying `faber-clone`, and named by no other live
-  marker), the child's socket and the marker are removed, and the slot reports `stopped`
-  until it is started again.
+  marker), the child's socket, the violation report and the marker are removed, and the slot
+  reports `stopped` until it is started again.
 - **The supervisor owns the state machine.** A child runs as the account a VM escape lands
   in, so its word is checked. `status` may only move starting → booting → ready,
   in_service → job_finished, or any state → stopping; repeating the current state is no

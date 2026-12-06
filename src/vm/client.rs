@@ -808,6 +808,7 @@ mod tests {
             claim: claim(claim_id),
             state,
             stop_reason: None,
+            agent_violation: None,
             failed: None,
             started_unix: 1_760_700_000u64.try_into().unwrap(),
             disk_bytes: None,

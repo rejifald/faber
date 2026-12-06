@@ -75,8 +75,8 @@ use tokio::time::{sleep, Instant};
 
 use super::client::{Endpoint, SupervisorClient};
 use super::proto::{
-    Adopted, Check, ClaimId, ErrorCode, Expect, ImageName, JitConfig, ProtoError, Slot, Start,
-    StopReason, VmKind, VmRecord, VmState, SLOTS,
+    Adopted, AgentViolation, Check, ClaimId, ErrorCode, Expect, ImageName, JitConfig, ProtoError,
+    Slot, Start, StopReason, VmKind, VmRecord, VmState, SLOTS,
 };
 use super::revive::{revive_decision, Revive, RevivePolicy};
 use super::wall_proof::CounterWall;
@@ -880,7 +880,7 @@ enum End {
 
 enum Wait {
     Reached,
-    Stopped(Option<StopReason>),
+    Stopped(Option<StopReason>, Option<AgentViolation>),
     Gone,
     TimedOut,
     Cancelled,
@@ -1036,7 +1036,9 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                             return Wait::Reached;
                         }
                         match v.state {
-                            VmState::Stopped => return Wait::Stopped(v.stop_reason),
+                            VmState::Stopped => {
+                                return Wait::Stopped(v.stop_reason, v.agent_violation)
+                            }
                             // A stop we asked for passes through `stopping`; the
                             // slot is free only at `stopped`. `unmanaged` holds its
                             // slot until its process exits, so it is never "gone".
@@ -1047,12 +1049,12 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                             VmState::Stopping => {
                                 let since = *stopping.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= self.timeouts.stop {
-                                    return Wait::Stopped(None);
+                                    return Wait::Stopped(None, None);
                                 }
                                 self.nap(self.timeouts.poll).await;
                                 continue;
                             }
-                            VmState::Unmanaged => return Wait::Stopped(None),
+                            VmState::Unmanaged => return Wait::Stopped(None, None),
                             _ => {}
                         }
                     }
@@ -1375,10 +1377,17 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         match w {
             Wait::Cancelled => End::Reclaimed("while waiting for the VM to progress"),
             Wait::TimedOut => End::Failed(anyhow!("the VM did not {what} in time")),
-            Wait::Stopped(Some(r)) => {
+            Wait::Stopped(Some(r), violation) => {
                 // The guest agent's closed word that the runner never took a job: not a
                 // VM that broke, so it is said as what happened (#392).
                 let no_job = r == StopReason::RunnerExitedWithoutJob;
+                // How the agent broke its protocol, from the launcher's closed set: the
+                // one thing that tells a slow agent from a lost connection without the
+                // root-owned launcher log (rejifald/faber#83). The record carries it only with
+                // `agent_error`.
+                let agent = violation
+                    .map(|v| format!(", agent={}", v.as_str()))
+                    .unwrap_or_default();
                 let mut msg = if no_job {
                     format!(
                         "the JIT runner exited without taking a job (stop_reason={})",
@@ -1386,7 +1395,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                     )
                 } else {
                     format!(
-                        "the VM stopped (stop_reason={}) before it could {what}",
+                        "the VM stopped (stop_reason={}{agent}) before it could {what}",
                         r.as_str()
                     )
                 };
@@ -1404,7 +1413,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                 }
                 End::Failed(anyhow!(msg))
             }
-            Wait::Stopped(None) => End::Failed(anyhow!("the VM stopped before it could {what}")),
+            Wait::Stopped(None, _) => End::Failed(anyhow!("the VM stopped before it could {what}")),
             Wait::Gone => End::Failed(anyhow!("the supervisor no longer lists the VM")),
             Wait::Failed(e) => {
                 End::Failed(anyhow!(e).context(format!("waiting for the VM to {what}")))
@@ -1952,6 +1961,8 @@ mod tests {
         /// After `begin`, the child stops the VM itself (an agent error): `stopping`
         /// for a few `list`s, then `stopped` with `agent_error`.
         agent_error_after_begin: bool,
+        /// The violation code that agent error's `stopped` record carries (rejifald/faber#83).
+        agent_violation: Option<AgentViolation>,
         /// After `begin`, the runner exits without taking a job: the child stops the
         /// VM itself, `stopping` and then `stopped` with `runner_exited_without_job`.
         runner_exits_without_job: bool,
@@ -2013,6 +2024,7 @@ mod tests {
             claim,
             state,
             stop_reason: reason,
+            agent_violation: None,
             failed: None,
             started_unix: UnixSecs::try_from(1_760_000_000).unwrap(),
             disk_bytes: None,
@@ -2146,6 +2158,7 @@ mod tests {
             } else {
                 StopReason::Requested
             };
+            let violation = w.script.agent_violation;
             let mut bump = false;
             if let Some(vm) = w.vm.as_mut() {
                 if Some(vm.state) != stall {
@@ -2163,6 +2176,9 @@ mod tests {
                         }
                         VmState::Stopping if !stop_never => {
                             vm.stop_reason = Some(reason);
+                            vm.agent_violation = (reason == StopReason::AgentError)
+                                .then_some(violation)
+                                .flatten();
                             vm.failed = None;
                             VmState::Stopped
                         }
@@ -2866,12 +2882,39 @@ mod tests {
             ..Default::default()
         });
         let err = format!("{:#}", rig.ok().await.unwrap_err());
-        assert!(err.contains("stop_reason=agent_error"), "{err}");
+        assert!(err.contains("stop_reason=agent_error)"), "{err}");
         assert!(err.contains("before it could finish the job"), "{err}");
         assert!(
             err.contains("`sudo cat -v /var/db/faber-mac/state/job-macos-27-failed-latest.log`"),
             "{err}"
         );
+    }
+
+    /// The launcher's code for how the agent broke its protocol reaches the run's
+    /// cause (rejifald/faber#83): a slow agent and a lost connection read apart without the
+    /// root-owned launcher log.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_error_names_its_violation_in_the_cause() {
+        for (v, word) in [
+            (AgentViolation::Timeout, "timeout"),
+            (AgentViolation::ConnectionLost, "connection_lost"),
+        ] {
+            let rig = Rig::new(Script {
+                agent_error_after_begin: true,
+                agent_violation: Some(v),
+                stopping_polls: 2,
+                ..Default::default()
+            });
+            let err = format!("{:#}", rig.ok().await.unwrap_err());
+            assert!(
+                err.contains(&format!(
+                    "the VM stopped (stop_reason=agent_error, agent={word}) before it could \
+                     finish the job"
+                )),
+                "{err}"
+            );
+            assert!(err.contains("job-macos-27-failed-latest.log"), "{err}");
+        }
     }
 
     /// A runner that exits without ever taking a job is not a finished job (#392):

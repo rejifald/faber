@@ -16,7 +16,8 @@ func testAgent(_ t: Harness, _ scratch: Scratch) {
     testAgentCore(t)
     testAgentChannel(t)
     testAgentChannelNoJob(t)
-    testAgentViolations(t)
+    testAgentViolations(t, scratch)
+    testViolationReport(t, scratch)
     testAgentStatusSilence(t)
     testGuestPieces(t)
     testHandoffGate(t, scratch)
@@ -484,6 +485,33 @@ private func testAgentChannel(_ t: Harness) {
     close(guest)
 }
 
+/// The child's violation report (rejifald/faber#83): the code and an LF, replacing whatever is at the path and
+/// never written through a symlink; nothing without a place to report to.
+@MainActor
+private func testViolationReport(_ t: Harness, _ scratch: Scratch) {
+    do {
+        let dir = try scratch.dir("violation-report")
+        let report = dir.appendingPathComponent(agentViolationFileName(slot: 3))
+        t.check("the report sits beside the slot's socket", report.lastPathComponent == "slot-3.violation")
+        ChildStatus().recordViolation(.timeout)  // no report location: nothing written, nothing thrown
+        let target = try scratch.write(dir.appendingPathComponent("target"), Data("keep".utf8))
+        guard symlink(target.path, report.path) == 0 else { throw Failure("symlink: \(errnoText(errno))") }
+        let status = ChildStatus()
+        status.reportViolations(to: report)
+        status.recordViolation(.connectionLost)
+        var st = stat()
+        t.check("a symlink at the report's path is replaced, not followed",
+                lstat(report.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG
+                    && (try? String(contentsOf: target, encoding: .utf8)) == "keep")
+        t.check("the report is the code and an LF", (try? Data(contentsOf: report)) == Data("connection_lost\n".utf8))
+        t.check("the report is this account's alone", st.st_mode & 0o777 == 0o600, String(st.st_mode & 0o777, radix: 8))
+        status.recordViolation(.timeout)
+        t.check("a later report replaces the earlier", (try? Data(contentsOf: report)) == Data("timeout\n".utf8))
+    } catch {
+        t.check("violation report fixtures", false, "\(error)")
+    }
+}
+
 /// A runner that exits without ever taking a job is not a job that finished: the channel asks
 /// for the no-job stop, once, and the child never says `job_finished`.
 @MainActor
@@ -635,7 +663,7 @@ private func testAgentStatusSilence(_ t: Harness) {
 }
 
 @MainActor
-private func testAgentViolations(_ t: Harness) {
+private func testAgentViolations(_ t: Harness, _ scratch: Scratch) {
     func run(_ name: String, want: AgentViolation, deadlines: AgentDeadlines = wideDeadlines, hello: String? = nil,
              drive: ((AgentChannel) -> Void)? = nil, closeGuest: Bool = false,
              _ script: @escaping @Sendable (Int, AgentRequestFrame) -> [UInt8]?) {
@@ -647,6 +675,8 @@ private func testAgentViolations(_ t: Harness) {
         let calls = Box(0)
         let status = ChildStatus()
         _ = status.move(from: .starting, to: .booting)
+        let report = scratch.url.appendingPathComponent("violation-\(UUID().uuidString)")
+        status.reportViolations(to: report)
         scripted(guest, hello: hello, script)
         let channel = AgentChannel(status: status, probeTarget: "192.168.64.1", deadlines: deadlines) {
             violation.set($0)
@@ -664,6 +694,11 @@ private func testAgentViolations(_ t: Harness) {
         t.check("\(name): \(want.rawValue)", seen && violation.get == want, "\(String(describing: violation.get))")
         usleep(100_000)
         t.check("\(name): reported once, and polling stopped", calls.get == 1 && channel.hasFailed)
+        // The code the supervisor reads at the child's exit 5 (rejifald/faber#83), and takes as this one.
+        let reported = (try? Data(contentsOf: report)).map(Array.init)
+        t.check("\(name): the report the supervisor reads says \(want.rawValue)",
+                agentViolationForExit(reason: .agentError, exitCode: 5, reported: reported) == want,
+                reported.map { String(decoding: $0, as: UTF8.self).debugDescription } ?? "no report")
         close(host)
         close(guest)
     }

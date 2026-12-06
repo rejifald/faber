@@ -39,6 +39,7 @@ final class ChildStatus: @unchecked Sendable {
     private let lock = NSLock()
     private var current: VmState = .starting
     private var failedChecks: [CheckCode]?
+    private var violationReport: URL?
 
     var state: VmState {
         lock.lock()
@@ -78,6 +79,52 @@ final class ChildStatus: @unchecked Sendable {
         current = next
         return true
     }
+
+    /// Where recordViolation leaves its code: set by the ChildServer serving this status.
+    func reportViolations(to url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        violationReport = url
+    }
+
+    /// The guest agent broke its protocol and the VM is about to stop, exit 5: leave the code
+    /// where the supervisor reads it at that exit (rejifald/faber#83). It cannot be a `status` reply: the
+    /// child exits before the supervisor would ask again.
+    func recordViolation(_ v: AgentViolation) {
+        lock.lock()
+        let url = violationReport
+        lock.unlock()
+        if let url { writeAgentViolation(v, to: url) }
+    }
+}
+
+// MARK: - The agent violation report
+
+/// The file a child leaves its agent violation's code in, beside its socket in the state
+/// directory: one of AgentViolation's words and an LF, nothing else. The supervisor reads it
+/// only after the child exited 5, keeps it only if it is one of those words
+/// (agentViolationForExit), and removes it at every teardown.
+func agentViolationFileName(slot: Int) -> String { "slot-\(slot).violation" }
+
+/// Write `v`'s code to `url`, replacing a file left there, never through a symlink. Best
+/// effort: a child that cannot say still stops the VM, and the record carries `agent_error`
+/// without a code.
+func writeAgentViolation(_ v: AgentViolation, to url: URL) {
+    if unlink(url.path) != 0, errno != ENOENT {
+        warn("\(url.path): \(errnoText(errno))")
+        return
+    }
+    let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+        warn("\(url.path): \(errnoText(errno))")
+        return
+    }
+    defer { close(fd) }
+    do {
+        try writeAll(fd, Array((v.rawValue + "\n").utf8))
+    } catch {
+        warn("\(url.path): \(error)")
+    }
 }
 
 // MARK: - The child's server
@@ -105,6 +152,8 @@ final class ChildServer: @unchecked Sendable {
         self.status = status
         self.agent = agent
         self.onStop = onStop
+        // The supervisor gives the socket's path in its state directory (childArguments).
+        status.reportViolations(to: path.deletingLastPathComponent().appendingPathComponent(agentViolationFileName(slot: slot)))
     }
 
     func start() {
