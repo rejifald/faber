@@ -65,6 +65,20 @@ func stopReasonForExit(requested: Bool, exitCode: Int32?, everBooted: Bool) -> S
     }
 }
 
+/// The agent violation a stopped VM's record carries (rejifald/faber#83), from the child's report
+/// (agentViolationFileName). Pure.
+///
+/// The child runs as the account a VM escape lands in, so its report is taken only where the
+/// supervisor can check it: with `agent_error` from this supervisor's own wait for an exit 5,
+/// and only as exactly one of AgentViolation's words and an LF. Anything else is no code, and
+/// the record says `agent_error` alone.
+func agentViolationForExit(reason: StopReason, exitCode: Int32?, reported: [UInt8]?) -> AgentViolation? {
+    guard reason == .agentError, exitCode == 5, let reported, reported.last == 0x0A else { return nil }
+    let word = reported.dropLast()
+    guard word.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x5F }) else { return nil }
+    return AgentViolation(rawValue: String(decoding: word, as: UTF8.self))
+}
+
 // MARK: - Claim marker files
 
 func markerName(slot: Int) -> String { "slot-\(slot).claim" }
@@ -150,6 +164,8 @@ final class SupervisedVM {
     /// log is deleted at teardown.
     private(set) var jobFinished = false
     var stopReason: StopReason?
+    /// How the guest agent broke its protocol, with `agent_error` only (agentViolationForExit).
+    var agentViolation: AgentViolation?
     /// The checks a verification found failed (ADR-0049 §7), taken when the child moved
     /// `verifying` → `verified` and kept from then on.
     var failed: [CheckCode]?
@@ -180,10 +196,11 @@ final class SupervisedVM {
     var isLive: Bool { state != .stopped }
 
     var record: VmRecord {
-        VmRecord(slot: marker.slot, kind: marker.kind, claim: marker.claim, state: state,
-                 stopReason: state == .stopped ? stopReason ?? .launcherExited : nil,
-                 failed: state == .verified ? failed ?? CheckCode.allCases : nil, startedUnix: marker.startedUnix,
-                 disk: marker.kind == .linux ? disk.flatMap(diskSize) : nil)
+        let reason = state == .stopped ? stopReason ?? .launcherExited : nil
+        return VmRecord(slot: marker.slot, kind: marker.kind, claim: marker.claim, state: state, stopReason: reason,
+                        agentViolation: reason == .agentError ? agentViolation : nil,
+                        failed: state == .verified ? failed ?? CheckCode.allCases : nil, startedUnix: marker.startedUnix,
+                        disk: marker.kind == .linux ? disk.flatMap(diskSize) : nil)
     }
 }
 
@@ -656,6 +673,8 @@ final class Supervisor: @unchecked Sendable {
         }
         // A macOS child appends its console to console-slot<N>-<image>.log: start it empty.
         if s.kind == .macos { removeConsoleLogs(dirFD: stateFD, dir: stateDir, slot: s.slot) }
+        // A violation report is the child's of this start only.
+        unlinkat(stateFD, agentViolationFileName(slot: s.slot), 0)
         let docker = s.kind == .linux ? (socket: config.dockerSocketPath, peerUID: config.peerUID) : nil
         let args = childArguments(executable: config.executable, bundle: bundle, start: s, stateDir: stateDir,
                                   tools: tools, toolsOwner: config.peerUID, network: network, docker: docker)
@@ -705,6 +724,13 @@ final class Supervisor: @unchecked Sendable {
         let reason = vm.unmanaged
             ? StopReason.launcherExited
             : stopReasonForExit(requested: vm.stopRequested, exitCode: vm.exitCode, everBooted: vm.everBooted)
+        // Read before the slot can start again, and removed whatever the reason.
+        let violationFile = agentViolationFileName(slot: slot)
+        if reason == .agentError {
+            vm.agentViolation = agentViolationForExit(reason: reason, exitCode: vm.exitCode,
+                                                      reported: readMarkerFile(dirFD: stateFD, name: violationFile))
+        }
+        unlinkat(stateFD, violationFile, 0)
         if vm.marker.kind == .macos {
             switch consoleLogDisposition(verifyRan: vm.verifyRan, jobFinished: vm.jobFinished, reason: reason) {
             case .keepVerify: keepConsoleLog(.verify, dirFD: stateFD, dir: stateDir, slot: slot)
@@ -720,7 +746,7 @@ final class Supervisor: @unchecked Sendable {
         unlinkat(stateFD, markerName(slot: slot), 0)
         vm.stopReason = reason
         vm.state = .stopped
-        warn("slot \(slot): stopped reason=\(vm.stopReason?.rawValue ?? "")")
+        warn("slot \(slot): stopped reason=\(vm.stopReason?.rawValue ?? "")\(vm.agentViolation.map { " agent=\($0.rawValue)" } ?? "")")
     }
 
     private func tick() {

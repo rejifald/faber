@@ -1828,6 +1828,7 @@ mod tests {
             claim: c,
             state: crate::vm::proto::VmState::Verified,
             stop_reason: None,
+            agent_violation: None,
             failed: Some(vec![]),
             started_unix: 1.try_into().unwrap(),
             disk_bytes: None,

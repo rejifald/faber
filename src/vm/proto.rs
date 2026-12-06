@@ -11,7 +11,8 @@
 //! - **Validated where it is read.** The newtypes check their range or grammar as
 //!   they deserialize, so a bad value never becomes a `Slot` or a `ClaimId`. The
 //!   rules that span fields (a `tools` disk only on macOS, a `stop_reason` only on
-//!   a stopped VM, no repeated slot in a list) run in the `decode_*` functions.
+//!   a stopped VM, an `agent_violation` only with `agent_error`, no repeated slot in
+//!   a list) run in the `decode_*` functions.
 //! - **Silent about the peer.** [`ProtoError`] names a category and, for a parse
 //!   failure, a line and column. It never quotes the frame: serde's own messages
 //!   repeat field names and values, which here come from the other side of the wall.
@@ -28,8 +29,9 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializ
 
 /// The one protocol version this build speaks. There is no negotiation. Version 3
 /// added the stop reason [`StopReason::RunnerExitedWithoutJob`]; version 4 added
-/// `start.disk_bytes` and a Linux record's disk size (ADR-0061 §4).
-pub const PROTOCOL_VERSION: u16 = 4;
+/// `start.disk_bytes` and a Linux record's disk size (ADR-0061 §4); version 5 added
+/// an `agent_error` record's [`AgentViolation`] (rejifald/faber#83).
+pub const PROTOCOL_VERSION: u16 = 5;
 /// The largest frame, its LF included.
 pub const MAX_FRAME: usize = 16384;
 /// How many launcher slots exist (`0..SLOTS`).
@@ -480,6 +482,67 @@ impl StopReason {
     }
 }
 
+/// How the guest agent broke its protocol, when the launcher stopped the VM for it
+/// (`agent_error`). The launcher's own closed set (`AgentViolation` in
+/// `launcher/Sources/Agent.swift`), never a guest's word: a code outside it is
+/// refused with the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentViolation {
+    /// The connection closed or failed after the handshake.
+    ConnectionLost,
+    /// The agent speaks another agent protocol version.
+    VersionMismatch,
+    /// A reply the agent protocol does not decode, or one over its cap.
+    BadReply,
+    /// A well-formed reply to another request.
+    WrongReply,
+    /// An error reply.
+    ErrorReply,
+    /// Bytes with no request outstanding.
+    Unasked,
+    /// A phase change the agent protocol does not allow.
+    BadPhase,
+    /// The agent reported that the runner could not be started.
+    StartFailed,
+    /// The wall probe was not sent in full.
+    ProbeFailed,
+    /// A deadline passed: ready, a reply, a silence in service, or the runner starting.
+    Timeout,
+}
+
+impl AgentViolation {
+    /// Every code, in the launcher's order.
+    pub const ALL: [AgentViolation; 10] = [
+        AgentViolation::ConnectionLost,
+        AgentViolation::VersionMismatch,
+        AgentViolation::BadReply,
+        AgentViolation::WrongReply,
+        AgentViolation::ErrorReply,
+        AgentViolation::Unasked,
+        AgentViolation::BadPhase,
+        AgentViolation::StartFailed,
+        AgentViolation::ProbeFailed,
+        AgentViolation::Timeout,
+    ];
+
+    /// The wire's word for it, as the supervisor sends it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentViolation::ConnectionLost => "connection_lost",
+            AgentViolation::VersionMismatch => "version_mismatch",
+            AgentViolation::BadReply => "bad_reply",
+            AgentViolation::WrongReply => "wrong_reply",
+            AgentViolation::ErrorReply => "error_reply",
+            AgentViolation::Unasked => "unasked",
+            AgentViolation::BadPhase => "bad_phase",
+            AgentViolation::StartFailed => "start_failed",
+            AgentViolation::ProbeFailed => "probe_failed",
+            AgentViolation::Timeout => "timeout",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -662,6 +725,15 @@ pub struct VmRecord {
         deserialize_with = "non_null"
     )]
     pub stop_reason: Option<StopReason>,
+    /// How the guest agent broke its protocol (v5, rejifald/faber#83). Only with `stop_reason`
+    /// `agent_error`, and optional even then: a launcher child that could not say
+    /// leaves it out.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null"
+    )]
+    pub agent_violation: Option<AgentViolation>,
     /// Present exactly when `state` is `verified`: the checks that failed, each
     /// once, in [`Check::ALL`]'s order. Empty is a pass.
     #[serde(
@@ -794,6 +866,9 @@ impl VmRecord {
     pub fn validate(&self) -> Result<(), ProtoError> {
         if (self.state == VmState::Stopped) != self.stop_reason.is_some() {
             return Err(ProtoError::Invalid("vm: stop_reason"));
+        }
+        if self.agent_violation.is_some() && self.stop_reason != Some(StopReason::AgentError) {
+            return Err(ProtoError::Invalid("vm: agent_violation"));
         }
         if (self.state == VmState::Verified) != self.failed.is_some() {
             return Err(ProtoError::Invalid("vm: failed"));
@@ -1109,6 +1184,7 @@ mod tests {
             claim: claim(&format!("c{slot}")),
             state,
             stop_reason: reason,
+            agent_violation: None,
             failed: None,
             started_unix: UnixSecs::try_from(1_760_700_000).unwrap(),
             disk_bytes: None,
@@ -1485,6 +1561,64 @@ mod tests {
         assert!(a(vec![claim("a"), claim("a")]).is_err());
         assert!(a((0..17).map(|i| claim(&format!("a{i}"))).collect()).is_err());
         assert!(a((0..16).map(|i| claim(&format!("a{i}"))).collect()).is_ok());
+    }
+
+    /// An `agent_error` stop may say how the agent broke its protocol (rejifald/faber#83): a
+    /// code from the launcher's closed set, with that reason and no other.
+    #[test]
+    fn an_agent_violation_rides_only_on_agent_error() {
+        let stopped = |reason: StopReason, v: Option<AgentViolation>| VmRecord {
+            agent_violation: v,
+            ..record(0, VmState::Stopped, Some(reason))
+        };
+        for v in AgentViolation::ALL {
+            let r = stopped(StopReason::AgentError, Some(v));
+            assert!(r.validate().is_ok(), "{v:?}");
+            let line = encode_response(&ResponseFrame {
+                id: id(1),
+                reply: Reply::Vm(r.clone()),
+            })
+            .unwrap();
+            let text = std::str::from_utf8(&line).unwrap();
+            assert!(
+                text.contains(&format!(
+                    r#""stop_reason":"agent_error","agent_violation":"{}","#,
+                    v.as_str()
+                )),
+                "{text}"
+            );
+            assert_eq!(decode_response(&line).unwrap().reply, Reply::Vm(r));
+        }
+        // Without one: a launcher child that could not say.
+        assert!(stopped(StopReason::AgentError, None).validate().is_ok());
+        // With any other reason, or on a VM not stopped, it is refused.
+        for reason in [
+            StopReason::Requested,
+            StopReason::GuestShutdown,
+            StopReason::StartFailed,
+            StopReason::WallViolation,
+            StopReason::LauncherExited,
+            StopReason::RunnerExitedWithoutJob,
+        ] {
+            assert!(
+                stopped(reason, Some(AgentViolation::Timeout))
+                    .validate()
+                    .is_err(),
+                "{reason:?}"
+            );
+        }
+        let running = VmRecord {
+            agent_violation: Some(AgentViolation::Timeout),
+            ..record(0, VmState::InService, None)
+        };
+        assert!(running.validate().is_err());
+        // A code outside the closed set is refused as it is read.
+        let line = concat!(
+            r#"{"id":1,"reply":{"vm":{"slot":0,"kind":"macos","claim":"c0","state":"stopped","#,
+            r#""stop_reason":"agent_error","agent_violation":"slow","started_unix":1760700000}}}"#,
+            "\n"
+        );
+        assert!(decode_response(line.as_bytes()).is_err());
     }
 
     #[test]

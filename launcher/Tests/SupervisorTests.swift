@@ -340,6 +340,34 @@ private func testPureDecisions(_ t: Harness) {
             stopReasonForExit(requested: false, exitCode: noJobExitCode, everBooted: true) == .runnerExitedWithoutJob)
     t.check("exit 6 asked for: requested", stopReasonForExit(requested: true, exitCode: noJobExitCode, everBooted: true) == .requested)
     t.check("the no-job stop's wire word", StopReason.runnerExitedWithoutJob.rawValue == "runner_exited_without_job")
+
+    // The child's violation report (rejifald/faber#83): kept only with agent_error from an exit 5, and only as
+    // one of the closed set's words and an LF.
+    let said = { (s: String) in Array(s.utf8) }
+    for v in AgentViolation.allCases {
+        t.check("exit 5 reporting \(v.rawValue): agent_error with it",
+                agentViolationForExit(reason: .agentError, exitCode: 5, reported: said(v.rawValue + "\n")) == v)
+    }
+    t.check("exit 5 reporting nothing: no code", agentViolationForExit(reason: .agentError, exitCode: 5, reported: nil) == nil)
+    t.check("a word outside the closed set: no code",
+            agentViolationForExit(reason: .agentError, exitCode: 5, reported: said("slow\n")) == nil)
+    for bad in ["timeout", "timeout\n\n", "Timeout\n", " timeout\n", "timeout \n", "timeout\r\n", "time\u{0}out\n", ""] {
+        t.check("a report not exactly a word and an LF (\(bad.debugDescription)): no code",
+                agentViolationForExit(reason: .agentError, exitCode: 5, reported: said(bad)) == nil)
+    }
+    t.check("a report with any other reason: no code",
+            StopReason.allCases.filter { $0 != .agentError }.allSatisfy {
+                agentViolationForExit(reason: $0, exitCode: 5, reported: said("timeout\n")) == nil
+            })
+    t.check("agent_error without this supervisor's exit 5: no code",
+            [nil, 0, 1, 4, 6].allSatisfy { agentViolationForExit(reason: .agentError, exitCode: $0, reported: said("timeout\n")) == nil })
+    let stoppedVM = SupervisedVM(marker: marker(slot: 2, kind: .macos, claim: "v", pid: 1, startedUs: 1), state: .stopped, ownChild: true)
+    stoppedVM.agentViolation = .timeout
+    stoppedVM.stopReason = .agentError
+    t.check("a VM the child stopped for a violation is listed stopped, agent_error, with the code",
+            stoppedVM.record.state == .stopped && stoppedVM.record.stopReason == .agentError && stoppedVM.record.agentViolation == .timeout)
+    stoppedVM.stopReason = .requested
+    t.check("... and the code never rides on another reason", stoppedVM.record.agentViolation == nil)
     t.check("a tools name resolves to <name>.img in the cache",
             toolsDiskURL(toolsDir: URL(fileURLWithPath: "/c/tools"), name: "runner-2.330.0-agent-0.4.0").path == "/c/tools/runner-2.330.0-agent-0.4.0.img")
     t.check("exit 0: guest_shutdown", stopReasonForExit(requested: false, exitCode: 0, everBooted: false) == .guestShutdown)
@@ -851,6 +879,36 @@ private func testStartAndExit(_ t: Harness) {
         let failed = waitForList(dirs.socket) { $0.first { $0.slot == 7 }?.state == .stopped }
         t.check("exiting 1 before booting is start_failed", failed?.first { $0.slot == 7 }?.stopReason == .startFailed, "\(String(describing: failed))")
         running.stop()
+
+        // A child that stops its VM for an agent violation (rejifald/faber#83): it leaves the code, exits 5,
+        // and the record carries both. What it says is checked, never passed through.
+        let report = dirs.state.appendingPathComponent(agentViolationFileName(slot: 8))
+        func reporting(_ word: String, exit code: Int) throws -> String {
+            let path = bin.appendingPathComponent("report-\(code)-\(word)").path
+            try Data("#!/bin/sh\nprintf '%s\\n' '\(word)' > '\(report.path)'\nexit \(code)\n".utf8).write(to: URL(fileURLWithPath: path))
+            chmod(path, 0o700)
+            return path
+        }
+        func stopsWith(_ executable: String, _ claim: String) throws -> VmRecord? {
+            let r = try Running(dirs.config(executable: executable))
+            defer { r.stop() }
+            _ = request(dirs.socket, start(8, claim))
+            return waitForList(dirs.socket) { $0.first { $0.slot == 8 }?.state == .stopped }?.first { $0.slot == 8 }
+        }
+        let timedOut = try stopsWith(try reporting("timeout", exit: 5), "violation")
+        t.check("exit 5 with a report: stopped, agent_error, with the code",
+                timedOut?.stopReason == .agentError && timedOut?.agentViolation == .timeout, "\(String(describing: timedOut))")
+        t.check("the report is removed at teardown", !pathExists(report))
+        let unknown = try stopsWith(try reporting("slow", exit: 5), "unknown-word")
+        t.check("a word outside the closed set: agent_error alone",
+                unknown?.stopReason == .agentError && unknown?.agentViolation == nil, "\(String(describing: unknown))")
+        let wall = try stopsWith(try reporting("timeout", exit: 4), "wall")
+        t.check("a report with another exit is ignored",
+                wall?.stopReason == .wallViolation && wall?.agentViolation == nil && !pathExists(report), "\(String(describing: wall))")
+        try Data("timeout\n".utf8).write(to: report)
+        let stale = try stopsWith(try sleeperScript(bin, exitCode: 5), "stale")
+        t.check("a report left before the start is not this child's",
+                stale?.stopReason == .agentError && stale?.agentViolation == nil, "\(String(describing: stale))")
 
         let plan = try NetworkPlan.parse(Array(#"{"networks":[{"id":1,"gateway":"192.168.100.1","subnet":"192.168.100.0/24","slots":[{"id":9,"addr":"192.168.100.2"}]}]}"#.utf8))
         running = try Running(dirs.config(executable: failing, plan: plan))

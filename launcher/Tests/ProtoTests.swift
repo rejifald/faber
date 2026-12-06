@@ -11,10 +11,11 @@ func decodeResponseForTest(_ line: [UInt8]) throws -> ResponseFrame {
     let id = UInt32(try top.int("id", 1...UInt64(UInt32.max)))
     let (op, body) = try singleMember(top.value("reply")!, "reply")
     func record(_ v: JSON) throws -> VmRecord {
-        let f = try Fields(v, "vm", required: ["slot", "kind", "claim", "state", "started_unix"], optional: ["stop_reason", "failed", "disk_bytes", "disk_allocated_bytes"])
+        let f = try Fields(v, "vm", required: ["slot", "kind", "claim", "state", "started_unix"], optional: ["stop_reason", "agent_violation", "failed", "disk_bytes", "disk_allocated_bytes"])
         return VmRecord(slot: Int(try f.int("slot", 0...15)), kind: try f.enumValue("kind", VmKind.self),
                         claim: try f.string("claim", isClaim), state: try f.enumValue("state", VmState.self),
                         stopReason: f.has("stop_reason") ? try f.enumValue("stop_reason", StopReason.self) : nil,
+                        agentViolation: f.has("agent_violation") ? try f.enumValue("agent_violation", AgentViolation.self) : nil,
                         failed: f.has("failed") ? try decodeCheckList(f.array("failed"), "vm.failed") : nil,
                         startedUnix: try f.int("started_unix", 0...maxUnix),
                         disk: f.has("disk_bytes") || f.has("disk_allocated_bytes")
@@ -185,6 +186,30 @@ private func testEncoderAndChildProtocol(_ t: Harness) {
     }
     t.check("a stopped record without a reason is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .vm(rec(0, .stopped, nil))))) == nil)
     t.check("a reason on a running record is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .vm(rec(0, .ready, .requested))))) == nil)
+    // v5 (rejifald/faber#83): the agent's violation rides on agent_error only.
+    for reason in StopReason.allCases {
+        var r = rec(0, .stopped, reason)
+        r.agentViolation = .timeout
+        let line = try? encodeResponse(ResponseFrame(id: 1, reply: .vm(r)))
+        if reason == .agentError {
+            t.check("agent_error with its violation encodes in the document's order",
+                    line.map { String(decoding: $0, as: UTF8.self) } == #"{"id":1,"reply":{"vm":{"slot":0,"kind":"macos","claim":"c0","state":"stopped","stop_reason":"agent_error","agent_violation":"timeout","started_unix":1760700000}}}"# + "\n")
+        } else {
+            t.check("a violation with \(reason.rawValue) is refused", line == nil)
+        }
+    }
+    var running = rec(0, .inService, nil)
+    running.agentViolation = .connectionLost
+    t.check("a violation on a running record is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .vm(running)))) == nil)
+    for v in AgentViolation.allCases {
+        var r = rec(0, .stopped, .agentError)
+        r.agentViolation = v
+        let back = (try? encodeResponse(ResponseFrame(id: 1, reply: .vm(r)))).flatMap { try? decodeResponseForTest($0) }
+        t.check("violation \(v.rawValue) round-trips", back.map {
+            if case .vm(let b) = $0.reply { return b == r }
+            return false
+        } ?? false)
+    }
     t.check("a version_mismatch without protocol is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .error(.versionMismatch)))) == nil)
     t.check("protocol on another error is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .error(.internal, protocol: 1)))) == nil)
     t.check("a list out of slot order is refused", (try? encodeResponse(ResponseFrame(id: 1, reply: .vms([rec(1, .ready, nil), rec(0, .ready, nil)])))) == nil)
