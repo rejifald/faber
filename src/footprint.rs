@@ -35,6 +35,8 @@ enum Rule {
     /// A run step GitHub named from its command: `Run <command>`, alone or with
     /// arguments after a space.
     Command(&'static str),
+    /// A checkout step: see [`is_checkout`].
+    Checkout,
 }
 
 impl Rule {
@@ -46,6 +48,7 @@ impl Rule {
                 .strip_prefix("Run ")
                 .and_then(|rest| rest.strip_prefix(cmd))
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with(' ')),
+            Rule::Checkout => is_checkout(name),
         }
     }
 }
@@ -60,7 +63,7 @@ const TABLE: &[(Rule, Bucket)] = &[
     (Rule::Exact("Complete job"), Bucket::Teardown),
     (Rule::Exact("Set up job"), Bucket::Setup),
     (Rule::Exact("Initialize containers"), Bucket::Setup),
-    (Rule::Prefix("Run actions/checkout@"), Bucket::Setup),
+    (Rule::Checkout, Bucket::Setup),
     (Rule::Prefix("Run actions/setup-"), Bucket::Setup),
     (Rule::Prefix("Run actions/cache@"), Bucket::Setup),
     (Rule::Prefix("Run actions/cache/restore@"), Bucket::Setup),
@@ -73,6 +76,21 @@ const TABLE: &[(Rule, Bucket)] = &[
     (Rule::Command("go mod download"), Bucket::Setup),
     (Rule::Command("bundle install"), Bucket::Setup),
 ];
+
+/// The name GitHub gives a checkout step that has none of its own.
+const CHECKOUT_ACTION: &str = "Run actions/checkout@";
+
+/// Whether GitHub's step `name` is a checkout (ADR-0068): the action's own
+/// name, or a name a workflow gave it whose first word is `Checkout`. The one
+/// rule for the setup bucket and the git-mirror hint. A workflow that calls its
+/// checkout step something else is not counted, so the figure can only be low.
+pub fn is_checkout(name: &str) -> bool {
+    name.starts_with(CHECKOUT_ACTION)
+        || name
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("checkout"))
+}
 
 /// The bucket a step named `name` lands in.
 pub fn bucket_of(name: &str) -> Bucket {
@@ -501,6 +519,24 @@ mod tests {
     }
 
     #[test]
+    fn a_named_checkout_is_setup_and_look_alikes_are_not() {
+        for name in ["Checkout", "checkout code", "Checkout owner/demo"] {
+            assert_eq!(step(name), Bucket::Setup, "{name}");
+        }
+        assert_eq!(step("Post Checkout"), Bucket::Teardown);
+        for name in ["Checkouts report", "Run git checkout main"] {
+            assert_eq!(step(name), Bucket::Steps, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_named_setup_or_cache_step_is_a_job_step() {
+        // The step list carries names, not `uses:` (ADR-0056 section 3).
+        assert_eq!(step("Setup Node"), Bucket::Steps);
+        assert_eq!(step("Cache dependencies"), Bucket::Steps);
+    }
+
+    #[test]
     fn setup_actions_are_setup() {
         assert_eq!(step("Run actions/setup-node@v4"), Bucket::Setup);
         assert_eq!(step("Run actions/setup-python@v5"), Bucket::Setup);
@@ -576,6 +612,7 @@ mod tests {
                 Rule::Exact(s) => s.to_string(),
                 Rule::Prefix(s) => format!("{s}x"),
                 Rule::Command(c) => format!("Run {c}"),
+                Rule::Checkout => "Checkout".to_string(),
             };
             assert_eq!(bucket_of(&name), *bucket, "{name}");
         }
