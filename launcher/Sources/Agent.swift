@@ -4,8 +4,8 @@
 // Everything the agent sends is hostile input. A reply this side does not expect, in shape,
 // order or time, is a violation: the child logs `event=agent-error what=<code>` with one of the
 // fixed codes below, never a guest byte, and force-stops the VM with exit code 5, which the
-// supervisor reports as `agent_error`. Nothing the agent sends is forwarded; the supervisor
-// only ever sees the child's own states.
+// supervisor reports as `agent_error`, with the code (ChildStatus.recordViolation). Nothing the
+// agent sends is forwarded; the supervisor only ever sees the child's own states and codes.
 
 import Darwin
 import Foundation
@@ -321,6 +321,8 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
         stateLock.unlock()
         guard first, status.state != .stopping else { return }
         say("event=agent-error what=\(v.rawValue)")
+        // Before the stop, so the code is there when the supervisor sees the exit (rejifald/faber#83).
+        status.recordViolation(v)
         onViolation(v)
     }
 

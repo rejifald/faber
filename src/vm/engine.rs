@@ -1008,6 +1008,7 @@ mod tests {
             claim: claim(),
             state,
             stop_reason: (state == VmState::Stopped).then_some(StopReason::Requested),
+            agent_violation: None,
             failed: None,
             started_unix: UnixSecs::try_from(1_760_000_000).unwrap(),
             disk_bytes: None,

@@ -25,7 +25,8 @@ compromised. So **everything the agent sends is hostile input to the launcher.**
   request that was not asked, or a phase change this document does not allow.
 - **A violation stops the VM.** The child logs a fixed code (`event=agent-error
   what=<code>`), never the guest's bytes, force-stops the VM and exits with 5.
-  The supervisor reports that as `stop_reason: agent_error`. The codes, the
+  The supervisor reports that as `stop_reason: agent_error`, with the code as
+  the record's `agent_violation` ([vm-supervisor-protocol.md](vm-supervisor-protocol.md#agent-violation-codes)). The codes, the
   launcher's own words (`AgentViolation` in `launcher/Sources/Agent.swift`):
   `connection_lost`, `version_mismatch`, `bad_reply` (a frame this document does
   not decode, or one over the cap), `wrong_reply` (a reply under another `id`, or
