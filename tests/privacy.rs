@@ -16,7 +16,13 @@
 //! and passes, except in CI, which sets `FABER_PRIVACY_KEY_REQUIRED=true` so
 //! that a missing key fails it.
 //!
-//! A failure reports the file and line and **never the token that matched**,
+//! A binary file is not skipped: it is scanned as its printable runs, each a
+//! line of its own, and a PNG whose text chunk is compressed is refused (see
+//! `scan_binary` in `src/privacy.rs`). Its pixels are not read; AGENTS.md
+//! covers screenshots.
+//!
+//! A failure reports the file and line (for a binary, the byte offset of the
+//! run) and **never the token that matched**,
 //! and any part of a file name that matched prints as `***`: printing it into a
 //! public CI log would leak exactly what the gate is for. Open the file and look.
 //!
@@ -31,7 +37,8 @@ use std::process::Command;
 
 use faber::privacy::{
     announce_skip, carries_personal_path, carries_secret, denylist_from_env, key_from_env,
-    name_token, words, MAX_JOIN, MIN_TOKEN, SKIP_ENTRIES,
+    name_token, scan_binary, words, Denylist, Key, Kind, MAX_JOIN, MIN_KEY_BYTES, MIN_TOKEN,
+    SKIP_ENTRIES,
 };
 
 fn repo_root() -> PathBuf {
@@ -115,27 +122,64 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// What publishing `path` publishes, as text.
+/// What publishing a file publishes, in the form the gate scans it in.
+enum Published {
+    /// Scanned line by line.
+    Text(String),
+    /// Scanned as its printable runs ([`scan_binary`]), never skipped.
+    Binary(Vec<u8>),
+}
+
+/// What publishing `path` publishes.
 ///
 /// For a symbolic link that is the path it holds: git stores the link, not
 /// what it points at. Reading through the link would scan a file that is not
 /// published, or, where the target is absent (as in CI), nothing at all.
 ///
-/// Otherwise, text is anything without a NUL byte near the front — which keeps
-/// icons, `.icns` bundles and lockfile binaries out of the scan without
-/// maintaining an extension list. Bytes that are not UTF-8 are replaced, as
+/// Otherwise, text is anything without a NUL byte near the front, and the rest
+/// (icons, fonts, screenshots, `.icns` bundles) is binary, without maintaining
+/// an extension list. Bytes in text that are not UTF-8 are replaced, as
 /// `examples/privacy_scan.rs` does, so one stray Latin-1 byte cannot hide a
-/// whole file.
-fn read_text(path: &Path) -> Option<String> {
+/// whole file. `None` only for a file that cannot be read.
+fn read_published(path: &Path) -> Option<Published> {
     if let Ok(target) = std::fs::read_link(path) {
-        return Some(target.to_string_lossy().into_owned());
+        return Some(Published::Text(target.to_string_lossy().into_owned()));
     }
     let bytes = std::fs::read(path).ok()?;
     if bytes.iter().take(8192).any(|b| *b == 0) {
-        return None;
+        return Some(Published::Binary(bytes));
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(Published::Text(
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
 }
+
+/// `path` as text, for the tests of text: `None` when it is binary.
+fn read_text(path: &Path) -> Option<String> {
+    match read_published(path)? {
+        Published::Text(text) => Some(text),
+        Published::Binary(_) => None,
+    }
+}
+
+/// The findings of `kinds` in a binary file's printable runs, one line each:
+/// the file as `shown` (masked by the caller), the byte offset of the run, and
+/// the kind. Never the run's text: this output reaches a public CI log.
+fn binary_findings(
+    shown: &str,
+    bytes: &[u8],
+    names: Option<&mut Denylist>,
+    kinds: &[Kind],
+) -> Vec<String> {
+    scan_binary(bytes, names)
+        .into_iter()
+        .filter(|(_, kind)| kinds.contains(kind))
+        .map(|(at, kind)| format!("{shown} at byte {at} — {}", kind.describe()))
+        .collect()
+}
+
+/// What the tree gate checks without the key.
+const UNKEYED: &[Kind] = &[Kind::Credential, Kind::PersonalPath, Kind::CompressedText];
 
 #[test]
 fn a_file_that_is_not_utf8_is_still_scanned() {
@@ -160,6 +204,60 @@ fn a_file_that_is_not_utf8_is_still_scanned() {
         text.lines().any(carries_personal_path),
         "the home path is scanned"
     );
+}
+
+#[test]
+fn a_binary_file_is_scanned_as_its_printable_runs() {
+    // Assembled at run time: spelled out, these would trip the gate.
+    let credential = format!("token = {}{}", "ghp_", "0123456789abcdefghijklmnopqrstuv");
+    let home = format!("see /Users/{}/notes", "adalovelace");
+    let name = "owner/FixtureCorp-runner";
+    // A NUL up front makes it binary; more binary bytes between the strings.
+    let mut bytes = vec![0x89, 0x00, 0xff, 0x01];
+    let mut offsets = Vec::new();
+    for text in [credential.as_str(), home.as_str(), name] {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(&[0x00, 0xfe, 0x07]);
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("privacy-binary-{}.bin", std::process::id()));
+    std::fs::write(&path, &bytes).expect("write the fixture");
+    let published = read_published(&path);
+    std::fs::remove_file(&path).expect("remove the fixture");
+
+    let Some(Published::Binary(bytes)) = published else {
+        panic!("a NUL near the front makes a file binary");
+    };
+    // A test key and a fixture name digested under it: nothing real here.
+    let key = Key::from_hex(&"6d".repeat(MIN_KEY_BYTES)).expect("a well-formed test key");
+    let mut names = Denylist::new(key.clone(), &[key.digest("fixturecorp").as_str()]);
+    let shown = "docs/fixture.bin";
+    let mut findings = binary_findings(shown, &bytes, None, UNKEYED);
+    findings.extend(binary_findings(
+        shown,
+        &bytes,
+        Some(&mut names),
+        &[Kind::PrivateName],
+    ));
+
+    assert_eq!(
+        findings,
+        [
+            format!("{shown} at byte {} — looks like a credential", offsets[0]),
+            format!(
+                "{shown} at byte {} — absolute path into someone's home",
+                offsets[1]
+            ),
+            format!("{shown} at byte {} — private name", offsets[2]),
+        ]
+    );
+    for finding in &findings {
+        let finding = finding.to_lowercase();
+        assert!(!finding.contains("ghp_"), "{finding}");
+        assert!(!finding.contains("adalovelace"), "{finding}");
+        assert!(!finding.contains("fixturecorp"), "{finding}");
+    }
 }
 
 #[cfg(unix)]
@@ -246,8 +344,19 @@ fn tree_names_no_private_project() {
             findings.push(format!("{} (in the file name)", names.mask(&rel)));
         }
 
-        let Some(text) = read_text(&path) else {
-            continue;
+        let text = match read_published(&path) {
+            Some(Published::Text(text)) => text,
+            Some(Published::Binary(bytes)) => {
+                let shown = names.mask(&rel);
+                findings.extend(binary_findings(
+                    &shown,
+                    &bytes,
+                    Some(&mut names),
+                    &[Kind::PrivateName],
+                ));
+                continue;
+            }
+            None => continue,
         };
         for (n, line) in text.lines().enumerate() {
             if names.names_any(line) {
@@ -283,8 +392,13 @@ fn tree_carries_no_credentials_or_personal_paths() {
             .to_string_lossy()
             .into_owned();
         let shown = names.as_mut().map_or_else(|| rel.clone(), |n| n.mask(&rel));
-        let Some(text) = read_text(&path) else {
-            continue;
+        let text = match read_published(&path) {
+            Some(Published::Text(text)) => text,
+            Some(Published::Binary(bytes)) => {
+                findings.extend(binary_findings(&shown, &bytes, None, UNKEYED));
+                continue;
+            }
+            None => continue,
         };
         for (n, line) in text.lines().enumerate() {
             if carries_secret(line) {
