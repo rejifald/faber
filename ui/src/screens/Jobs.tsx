@@ -304,8 +304,8 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
             strong ink its steps.
           </li>
           <li>
-            <span className="text-fg">Setup is a fixed list:</span> GitHub’s set up job, checkout, setup and cache actions, and installs GitHub named from
-            their command. An install inside a step named test counts as a job step.
+            <span className="text-fg">Setup is a fixed list:</span> GitHub’s set up job, checkout steps, unnamed setup and cache actions, and installs GitHub named from
+            their command. A setup or cache step a workflow named, or an install inside a step named test, counts as a job step.
           </li>
           <li>
             <span className="text-fg">A class under {view?.profiling_runs ?? PROFILING_RUNS} runs is profiling.</span> Its numbers show, but two runs must not rank the levers.

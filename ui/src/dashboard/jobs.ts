@@ -241,7 +241,7 @@ const PHASE_TONE: Record<PhaseId, PhaseTone> = {
 };
 
 const SPLIT_SEGMENTS = [
-  { key: 'setup', label: 'Setup', tone: 'setup', note: 'set up job, checkout, setup and cache actions, listed installs' },
+  { key: 'setup', label: 'Setup', tone: 'setup', note: 'set up job, checkout, unnamed setup and cache actions, listed installs' },
   { key: 'steps', label: 'Job steps', tone: 'work', note: 'every other step, installs inside them included' },
   { key: 'post', label: 'Post steps', tone: 'post', note: 'post steps and GitHub’s cleanup' },
 ] as const;
