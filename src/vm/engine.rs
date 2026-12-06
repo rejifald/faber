@@ -1246,6 +1246,29 @@ mod tests {
         assert_eq!(sink.last().0, EngineStatus::InService);
     }
 
+    /// #81: an engine adopted in service reports the configured size, and the
+    /// limiter, as the sink, charges what the running VM holds when that is larger.
+    #[tokio::test(start_paused = true)]
+    async fn an_adopted_engine_is_charged_what_the_running_vm_holds() {
+        let tuning =
+            crate::config::AutoLimitFile::default().resolve(&crate::config::Overrides::default());
+        let limiter = crate::limiter::Limiter::new(tuning, &std::collections::HashMap::new());
+        limiter.set_vm_total_for_test(24 * 1024);
+        let fake = Fake::holding(VmState::InService);
+        Engine {
+            supervisor: fake.clone(),
+            wall: Wall(WallVerdict::Held),
+            sink: limiter.clone(),
+            cfg: cfg(),
+            grow: super::super::grow::Grow::new(128, 25),
+        }
+        .bring_up()
+        .await
+        .unwrap();
+        // The configured size is 16 GiB; the adopted VM reads 24.
+        assert_eq!(limiter.snapshot().vm.linux_vm_mib, 24 * 1024);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_engine_found_probe_sent_is_stopped_never_begun() {
         let fake = Fake::holding(VmState::ProbeSent);

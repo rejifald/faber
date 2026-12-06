@@ -380,6 +380,9 @@ pub enum VmRefusal {
         need_mib: u64,
         held_mib: u64,
         linux_mib: u64,
+        /// The Linux VM's configured size, below `linux_mib` when the running VM
+        /// still holds an older, larger one (#81).
+        linux_configured_mib: u64,
         left_mib: u64,
     },
 }
@@ -442,19 +445,45 @@ impl VmRefusal {
                 need_mib,
                 held_mib,
                 linux_mib,
+                linux_configured_mib,
                 left_mib,
             } => (
                 "vm_memory",
                 format!(
                     "a macOS VM needs {} GiB, and the share leaves {} GiB, of which the Linux \
-                     VM holds {} GiB and running macOS VMs {} GiB",
+                     VM holds {} GiB and running macOS VMs {} GiB: lower [linux_vm] \
+                     memory_mib, host.keep_memory_gib or the macOS VM size{}",
                     fmt_gib(*need_mib),
                     fmt_gib(*left_mib),
                     fmt_gib(*linux_mib),
-                    fmt_gib(*held_mib)
+                    fmt_gib(*held_mib),
+                    if linux_mib > linux_configured_mib {
+                        format!(
+                            ". The Linux VM still runs at {} GiB, above the {} GiB configured, \
+                             until it restarts (drain faber, then faber engine stop as _faber)",
+                            fmt_gib(*linux_mib),
+                            fmt_gib(*linux_configured_mib)
+                        )
+                    } else {
+                        ", then restart the Linux VM (drain faber, then faber engine stop \
+                         as _faber) if you lowered its size"
+                            .to_string()
+                    }
                 ),
             ),
         }
+    }
+}
+
+/// What the share charges for the Linux VM while one is held: the larger of the
+/// configured size and the `MemTotal` the running VM reads (`running_mib`, 0 when
+/// unread), because the VM takes a new size only when it next starts (#81). Zero
+/// when no VM is held (`configured_mib` 0).
+pub fn linux_vm_charge_mib(configured_mib: u64, running_mib: u64) -> u64 {
+    if configured_mib == 0 {
+        0
+    } else {
+        configured_mib.max(running_mib)
     }
 }
 
@@ -485,6 +514,9 @@ pub struct MacosInput<'a> {
     /// The long-lived Linux VM's memory, reserved inside the share. Zero while
     /// Docker Desktop's VM serves Docker: it is outside the share.
     pub linux_vm_mib: u64,
+    /// The size `[linux_vm] memory_mib` asks for: `linux_vm_mib` unless the
+    /// running VM still holds a larger one (#81). Zero with no VM held.
+    pub linux_vm_configured_mib: u64,
     /// What the running macOS VMs are charged against the share, in total: the
     /// sum of their own charges, which differ when profiles do (#21).
     pub macos_charged_mib: u64,
@@ -554,6 +586,7 @@ pub fn decide_macos(i: &MacosInput) -> Result<(), VmRefusal> {
             need_mib: i.vm_mib,
             held_mib,
             linux_mib: i.linux_vm_mib,
+            linux_configured_mib: i.linux_vm_configured_mib,
             left_mib,
         });
     }
@@ -586,6 +619,7 @@ mod tests {
             macos_cap: MACOS_VM_CAP,
             share_left_mib: Some(32 * GIB),
             linux_vm_mib: 16 * GIB,
+            linux_vm_configured_mib: 16 * GIB,
             macos_charged_mib: 0,
             vm_mib: MACOS_VM_MIB,
         }
@@ -955,6 +989,48 @@ mod tests {
                 held_mib, linux_mib, ..
             }) if held_mib == 8 * GIB && linux_mib == 16 * GIB
         ));
+    }
+
+    /// #81: the charge is the larger of the configured size and what the running
+    /// VM reads; none while no VM is held, the configured size while unread.
+    #[test]
+    fn the_linux_vm_charge_is_the_larger_of_configured_and_running() {
+        assert_eq!(linux_vm_charge_mib(28 * GIB, 36 * GIB), 36 * GIB);
+        assert_eq!(linux_vm_charge_mib(36 * GIB, 28 * GIB), 36 * GIB);
+        assert_eq!(linux_vm_charge_mib(28 * GIB, 0), 28 * GIB);
+        assert_eq!(linux_vm_charge_mib(0, 36 * GIB), 0);
+    }
+
+    /// #81: the refusal says the restart, and when the VM still runs larger.
+    #[test]
+    fn the_vm_memory_refusal_names_the_restart() {
+        let refusal = |linux_mib, linux_configured_mib| VmRefusal::Memory {
+            need_mib: 8 * GIB,
+            held_mib: 0,
+            linux_mib,
+            linux_configured_mib,
+            left_mib: 40 * GIB,
+        };
+        let (gate, detail) = refusal(36 * GIB, 28 * GIB).describe();
+        assert_eq!(gate, "vm_memory");
+        assert!(
+            detail.contains("lower [linux_vm] memory_mib"),
+            "unexpected refusal text"
+        );
+        assert!(
+            detail.contains("still runs at 36 GiB, above the 28 GiB configured, until it restarts"),
+            "unexpected refusal text"
+        );
+        assert!(
+            detail.contains("faber engine stop"),
+            "unexpected refusal text"
+        );
+        let (_, detail) = refusal(36 * GIB, 36 * GIB).describe();
+        assert!(!detail.contains("still runs at"), "unexpected refusal text");
+        assert!(
+            detail.contains("restart the Linux VM"),
+            "unexpected refusal text"
+        );
     }
 
     /// #21: the charges of the VMs running add up, whatever size each is.

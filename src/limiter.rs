@@ -482,6 +482,11 @@ struct Inner {
     /// lock, beside the floor's count, so two claims arriving at once cannot
     /// both take the last place.
     light_extras: usize,
+    /// How many of the jobs holding a slot (Docker and macOS VM) are known to
+    /// belong to each repository, lowercased (#80). A job whose repository was
+    /// never told (an adoption) is absent, so a count short of the running total
+    /// reads as "not all of one repository".
+    repo_running: BTreeMap<String, usize>,
     /// Gate 2 freeze hysteresis: once available < headroom, stay frozen until it
     /// climbs back above headroom + band.
     frozen: bool,
@@ -592,9 +597,17 @@ pub struct VmRun {
     ramp: Option<u64>,
     /// What this VM is charged against the share, MiB (#21); returned on drop.
     charge_mib: u64,
+    /// The repository told with [`Self::for_repo`] (#80).
+    repo: Option<String>,
 }
 
 impl VmRun {
+    /// Say which repository this job serves ([`AdmissionGuard::for_repo`]).
+    pub fn for_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(self.limiter.count_repo(repo));
+        self
+    }
+
     /// The macOS VM supervisor this admission was let through to did not answer
     /// when its VM was to start, `why` (#393). Where the "no VM session" gate is
     /// in force (ADR-0051) it closes at once, so the claims behind this one wait
@@ -617,11 +630,24 @@ impl Drop for VmRun {
             let mut inner = self.limiter.inner.lock().unwrap();
             inner.vm.macos_running = inner.vm.macos_running.saturating_sub(1);
             inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_sub(self.charge_mib);
+            if let Some(repo) = &self.repo {
+                uncount_repo(&mut inner.repo_running, repo);
+            }
             if let Some(ramp) = self.ramp {
                 inner.disk.release(ramp);
             }
         }
         self.limiter.wake.notify_waiters();
+    }
+}
+
+/// Take one job off `repo`'s count in [`Inner::repo_running`].
+fn uncount_repo(counts: &mut BTreeMap<String, usize>, repo: &str) {
+    if let Some(n) = counts.get_mut(repo) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            counts.remove(repo);
+        }
     }
 }
 
@@ -869,6 +895,12 @@ pub fn learnable_under(mode: ReserveMode, report: &RunReport) -> Option<RunRepor
 /// 2026-11-28). A constant, not a key, as that ADR's figures are.
 pub const LIGHT_EXTRA_MAX_MIB: u64 = 1024;
 
+/// How long a claim parks before faber says so out loud (#80): one `warn` line
+/// for any gate, and, at a machine hold with only its own repository's jobs
+/// holding the floor, the possible wait-on cycle in `waiting.detail`. A
+/// constant, as [`LIGHT_EXTRA_MAX_MIB`] is.
+pub const PARKED_LONG_MS: u64 = 10 * 60 * 1000;
+
 /// How many light extras may run at once beside a machine hold's one job
 /// (ADR-0021, amendment of 2026-11-28).
 pub const LIGHT_EXTRAS_MAX: usize = 2;
@@ -1042,9 +1074,19 @@ pub struct AdmissionGuard {
     /// [`Inner::light_extras`] as well as the inflight count. Never for an
     /// adoption, which counts as a job of its own.
     extra: bool,
+    /// The repository told with [`Self::for_repo`], counted in
+    /// [`Inner::repo_running`] until the guard drops.
+    repo: Option<String>,
 }
 
 impl AdmissionGuard {
+    /// Say which repository this job serves, so a claim parked at a machine hold
+    /// can tell that every job holding the floor is its own (#80).
+    pub fn for_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(self.limiter.count_repo(repo));
+        self
+    }
+
     /// The ticket this admission queued on, which a demote keeps (ADR-0063 §5).
     pub fn ticket(&self) -> Option<u64> {
         self.ticket
@@ -1073,6 +1115,9 @@ impl Drop for AdmissionGuard {
             inner.docker_inflight = inner.docker_inflight.saturating_sub(1);
             if self.extra {
                 inner.light_extras = inner.light_extras.saturating_sub(1);
+            }
+            if let Some(repo) = &self.repo {
+                uncount_repo(&mut inner.repo_running, repo);
             }
             if let Some(id) = self.ramp {
                 inner.disk.release(id);
@@ -1468,6 +1513,7 @@ impl Limiter {
                         ramp: Some(admitted.ramp),
                         ticket: Some(ticket.id),
                         extra: admitted.extra,
+                        repo: None,
                     }
                 }
                 Err(wait) => on_wait(&wait),
@@ -1631,6 +1677,7 @@ impl Limiter {
             ramp: None,
             ticket: None,
             extra: false,
+            repo: None,
         }
     }
 
@@ -2084,6 +2131,14 @@ impl Limiter {
         self.wake.notify_waiters();
     }
 
+    /// What the share charges for the Linux VM: the larger of the size the engine
+    /// reports (the configured one) and the `MemTotal` the running VM reads, since
+    /// a VM takes a new `[linux_vm] memory_mib` only when it next starts (#81).
+    /// Zero while no VM is held; the configured size while `MemTotal` is unread.
+    fn linux_charge_mib(&self, configured_mib: u64) -> u64 {
+        admit::linux_vm_charge_mib(configured_mib, self.mem_total_mib.load(Ordering::SeqCst))
+    }
+
     /// Record whether a `macos-vm` profile is configured, read from the config at
     /// boot. Unset, the share counts no macOS VMs beside the Linux VM.
     pub fn set_runs_macos_vms(&self, runs: bool) {
@@ -2219,7 +2274,8 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: charge_mib,
         })
@@ -2232,6 +2288,7 @@ impl Limiter {
             limiter: self.clone(),
             ramp: Some(ramp),
             charge_mib,
+            repo: None,
         })
     }
 
@@ -2279,6 +2336,7 @@ impl Limiter {
             limiter: self.clone(),
             ramp: None,
             charge_mib,
+            repo: None,
         }
     }
 
@@ -2317,7 +2375,8 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: inner.vm.layout.macos_vm_mib,
         })
@@ -2332,12 +2391,22 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             macos_vm_mib: inner.vm.layout.macos_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
             refusal: refusal.map(|r| {
                 let (gate, detail) = r.describe();
                 WaitView::new(gate, detail)
             }),
-            vms: inner.vm.vms.clone(),
+            vms: {
+                // The Linux VM's row shows the figure the share charges (#81).
+                let mut rows = inner.vm.vms.clone();
+                let charged = self.linux_charge_mib(inner.vm.linux_vm_mib);
+                for row in rows.iter_mut().filter(|r| r.kind == VmKind::Linux) {
+                    if let Some(m) = row.memory_mib.as_mut() {
+                        *m = (*m).max(u32::try_from(charged).unwrap_or(u32::MAX));
+                    }
+                }
+                rows
+            },
             // The OLDEST kind that has listed: any stale supervisor dims the section.
             listed_age_s: inner
                 .vm
@@ -2358,6 +2427,53 @@ impl Limiter {
                 })
                 .collect(),
             runner_image: inner.vm.runner_image.clone(),
+        }
+    }
+
+    /// Count a running job under `repo` (lowercased, as it is keyed) and hand
+    /// back the key to uncount on drop.
+    fn count_repo(&self, repo: &str) -> String {
+        let key = repo.trim().to_ascii_lowercase();
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .repo_running
+            .entry(key.clone())
+            .or_default() += 1;
+        key
+    }
+
+    /// `wait`, said as a claim of `repo` capped at `cap_mib` that has been parked
+    /// for `parked_ms` should say it (#80). A machine hold that has lasted
+    /// [`PARKED_LONG_MS`], with every job holding the floor known to be of `repo`
+    /// itself, becomes [`Wait::Stalled`]: a running job of that repository may be
+    /// waiting on this claim, and the fix is named. Anything else comes back
+    /// unchanged. Admission is neither consulted nor changed.
+    pub fn stall(&self, wait: &Wait, repo: &str, cap_mib: u64, parked_ms: u64) -> Wait {
+        let machine = matches!(wait, Wait::Machine(_) | Wait::MachineVm { .. });
+        if !machine || parked_ms < PARKED_LONG_MS {
+            return wait.clone();
+        }
+        let all_own = {
+            let inner = self.inner.lock().unwrap();
+            let running = inner.docker_inflight + inner.vm.macos_running;
+            let own = inner
+                .repo_running
+                .get(&repo.trim().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0);
+            running > 0 && own == running
+        };
+        if !all_own {
+            return wait.clone();
+        }
+        let key_would_help =
+            cap_mib <= LIGHT_EXTRA_MAX_MIB && !self.light_extras_on.load(Ordering::SeqCst);
+        Wait::Stalled {
+            inner: Box::new(wait.clone()),
+            parked_min: parked_ms / 60_000,
+            key_would_help,
         }
     }
 
@@ -2749,6 +2865,7 @@ impl Limiter {
                 ramp: Some(admitted.ramp),
                 ticket: None,
                 extra: admitted.extra,
+                repo: None,
             })
     }
 
@@ -5011,6 +5128,18 @@ pub enum Wait {
     /// A VM gate (ADR-0026): the wall, the macOS class cap, or a VM's share of
     /// memory and disk.
     Vm(VmRefusal),
+    /// [`Wait::Machine`] or [`Wait::MachineVm`] for a claim parked past
+    /// [`PARKED_LONG_MS`] while every job holding the floor is of its own
+    /// repository (#80): it says what the hold says, then that one of those jobs
+    /// may be waiting on this claim. Only the text differs; admission is the same.
+    Stalled {
+        inner: Box<Wait>,
+        /// Whole minutes parked.
+        parked_min: u64,
+        /// The claim is light and `[host] machine_hold_light_extras` is off, so
+        /// turning it on lets the claim run beside the floor's job.
+        key_would_help: bool,
+    },
 }
 
 impl Wait {
@@ -5027,6 +5156,29 @@ impl Wait {
                 .to_string(),
             ),
             Wait::Machine(hold) => hold.view(),
+            Wait::Stalled {
+                inner,
+                parked_min,
+                key_would_help,
+            } => {
+                let detail = inner.view().detail;
+                let gate = match inner.as_ref() {
+                    Wait::Machine(hold) => hold.view().0,
+                    _ => "machine-pressure",
+                };
+                let fix = if *key_would_help {
+                    "turn on [host] machine_hold_light_extras so this light job can run beside it"
+                } else {
+                    "cancel the run of the job that waits on this one"
+                };
+                (
+                    gate,
+                    format!(
+                        "{detail}. A running job of this repository may be waiting on this one \
+                         (parked {parked_min} min): {fix}"
+                    ),
+                )
+            }
             Wait::MachineVm {
                 level,
                 vm_mib,
@@ -7777,6 +7929,91 @@ mod tests {
         lim
     }
 
+    /// A limiter under pressure `warn` with one job of `repo` holding the floor.
+    fn floor_held_by(repo: &str) -> (Arc<Limiter>, AdmissionGuard) {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(12 * 1024);
+        lim.set_machine_share(example_share());
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        let floor = lim.try_admit_guard(4096).expect("the floor").for_repo(repo);
+        (lim, floor)
+    }
+
+    #[test]
+    fn a_claim_parked_long_at_the_floor_of_its_own_repo_names_the_cycle() {
+        let (lim, _floor) = floor_held_by("Owner/Demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        assert!(machine_parked(Err(wait.clone())));
+        let generic = wait.view();
+        // Before `PARKED_LONG_MS`: today's line, to the character.
+        assert_eq!(
+            lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS - 1)
+                .view(),
+            generic
+        );
+        let stalled = lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS + 60_000);
+        let view = stalled.view();
+        assert_eq!(view.gate, "machine-pressure");
+        assert!(
+            view.detail.starts_with(&generic.detail),
+            "the long-park detail must extend the generic line"
+        );
+        assert!(
+            view.detail
+                .contains("may be waiting on this one (parked 11 min)")
+                && view
+                    .detail
+                    .ends_with("cancel the run of the job that waits on this one"),
+            "the long-park detail must name the wait and the fix"
+        );
+        // Admission is the same either way.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 4096)));
+    }
+
+    #[test]
+    fn a_floor_job_of_another_repo_or_of_none_keeps_the_generic_line() {
+        let (lim, _floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        let long = PARKED_LONG_MS * 3;
+        assert_eq!(lim.stall(&wait, "owner/other", 4096, long), wait);
+        // A second job whose repo is not known shares the floor's slot count.
+        let _other = lim.adopt(100.into());
+        assert_eq!(lim.stall(&wait, "owner/demo", 4096, long), wait);
+        // No gate but the machine's is ever rewritten.
+        let ceiling = Wait::Ceiling {
+            inflight: 1,
+            max: 1,
+        };
+        assert_eq!(lim.stall(&ceiling, "owner/demo", 4096, long), ceiling);
+    }
+
+    #[test]
+    fn the_fix_named_is_the_light_extras_key_only_for_a_light_claim_with_it_off() {
+        let (lim, _floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        let fix = |cap| {
+            lim.stall(&wait, "owner/demo", cap, PARKED_LONG_MS)
+                .view()
+                .detail
+        };
+        assert!(fix(LIGHT_EXTRA_MAX_MIB).ends_with("so this light job can run beside it"));
+        assert!(fix(LIGHT_EXTRA_MAX_MIB + 1)
+            .ends_with("cancel the run of the job that waits on this one"));
+        lim.set_light_extras(true);
+        assert!(
+            fix(LIGHT_EXTRA_MAX_MIB).ends_with("cancel the run of the job that waits on this one")
+        );
+    }
+
+    #[test]
+    fn a_floor_job_counts_for_its_repo_until_it_ends() {
+        let (lim, floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        assert_ne!(lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS), wait);
+        drop(floor);
+        assert!(lim.inner.lock().unwrap().repo_running.is_empty());
+    }
+
     /// Parked behind the machine hold, in either of its wordings.
     fn machine_parked(w: Result<(), Wait>) -> bool {
         matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }))
@@ -9880,6 +10117,55 @@ mod vm_admission_tests {
         l.set_linux_vm_mib(8 * 1024);
         let _a = l.vm_begin(None).expect("first");
         assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a lowered key does not free the share while the VM runs larger. The
+    /// share leaves 16 GiB, the key says 4, the running VM reads 12: a macOS VM
+    /// of 8 GiB is refused (12 + 8 > 16), though 4 + 8 would fit.
+    #[test]
+    fn a_lowered_linux_vm_size_is_charged_at_the_size_the_vm_runs_at() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(4 * 1024);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        let view = l.snapshot().vm;
+        assert_eq!(view.linux_vm_mib, 12 * 1024);
+        assert!(view.refusal.is_some_and(|r| r.gate == "vm_memory"));
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a raised key charges the configured size; an unread `MemTotal`
+    /// charges the configured size; no held VM charges nothing.
+    #[test]
+    fn the_linux_vm_charge_follows_the_configured_size_when_it_is_larger_or_unread() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(12 * 1024);
+        l.mem_total_mib.store(4 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+        l.mem_total_mib.store(0, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        l.set_linux_vm_mib(0);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 0);
+        assert!(l.vm_begin(None).is_ok());
+    }
+
+    /// #81: the Linux VM's `/api/state` row shows the figure the share charges.
+    #[test]
+    fn the_linux_vm_row_shows_the_charged_memory() {
+        let l = lim();
+        l.set_linux_vm_size(6, 4096);
+        l.set_linux_vm_mib(4096);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        l.observe_vms(&[vm_record(VmKind::Linux, 0, "linux-engine", 1_761_700_000)]);
+        let v = l.snapshot().vm;
+        assert_eq!(v.vms[0].memory_mib, Some(12 * 1024));
+        assert_eq!(
+            v.vms[0].memory_mib,
+            Some(u32::try_from(v.linux_vm_mib).unwrap())
+        );
     }
 
     #[test]

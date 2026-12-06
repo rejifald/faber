@@ -447,6 +447,12 @@ pub fn dry_run_report(status: u16, body: &str) -> anyhow::Result<DryRun> {
     Ok(DryRun { widened, base })
 }
 
+/// What a save of a Linux VM size answers: a running VM keeps its size through a
+/// daemon restart, so restarting faber does not apply it (#81).
+const LINUX_VM_SIZE_SAVED: &str = "saved; applies when the Linux VM next starts, and restarting \
+faber does not apply it: run faber drain, then faber engine stop as _faber (docs/manual-update.md, \
+--restart-vm)";
+
 /// What a save's answer means, as lines to print (`Ok`) or the refusal to
 /// exit with (`Err`). `key` is the one key changed (`None`: a whole file),
 /// `root` whether this ran as root. Every string from the daemon is
@@ -482,6 +488,9 @@ pub fn save_report(
             let pending = strings(&json["settings"]["pending_restart"]);
             out.push(match key {
                 Some(k) if crate::settings::is_live_key(k) => "applied live".to_string(),
+                Some(k) if crate::settings::is_linux_vm_size_key(k) => {
+                    LINUX_VM_SIZE_SAVED.to_string()
+                }
                 Some(k) => {
                     let waiting: Vec<&String> = pending
                         .iter()
@@ -974,6 +983,26 @@ mod tests {
             save_report(200, &none, None, false).unwrap(),
             "saved and applied live"
         );
+    }
+
+    #[test]
+    fn a_linux_vm_size_says_it_applies_when_the_vm_next_starts() {
+        let ok = body(serde_json::json!({
+            "saved": true, "errors": [],
+            "settings": {"pending_restart": ["linux_vm"]},
+        }));
+        for key in ["linux_vm.memory_mib", "linux_vm.cpus"] {
+            let out = save_report(200, &ok, Some(key), false).unwrap();
+            assert!(
+                out.contains("applies when the Linux VM next starts"),
+                "{out}"
+            );
+            assert!(out.contains("faber engine stop"), "{out}");
+            assert!(!out.contains("restart faber to apply"), "{out}");
+        }
+        assert!(save_report(200, &ok, Some("linux_vm.enabled"), false)
+            .unwrap()
+            .contains("restart faber to apply: linux_vm"));
     }
 
     #[test]
