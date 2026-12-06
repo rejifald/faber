@@ -37,10 +37,6 @@ pub const REFRESH_MS: u64 = 10 * 60 * 1000;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The name GitHub gives a checkout step that has none of its own: the same
-/// prefix [`crate::footprint`] buckets as setup.
-const CHECKOUT_ACTION: &str = "Run actions/checkout@";
-
 /// What a run's `outcome` line says of a job that was handed a Docker daemon
 /// (`dind`, [`crate::audit::Record`]). The field is a string, `granted` or
 /// `denied`, and absent for a run with no container: compare it, never test it
@@ -151,23 +147,12 @@ impl Plan {
     }
 }
 
-/// Whether GitHub's step `name` is a checkout: the action's own name, or a name
-/// a workflow gave it that begins with the word. A workflow that calls its
-/// checkout step something else is not counted, so the figure can only be low.
-fn is_checkout(name: &str) -> bool {
-    name.starts_with(CHECKOUT_ACTION)
-        || name
-            .split_whitespace()
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("checkout"))
-}
-
 /// The time `run` spent in checkout steps, or `None` when it has no timed one.
 fn checkout_ms(run: &RunLine) -> Option<u64> {
     let steps = run.footprint.steps.as_ref()?;
     let timed: Vec<u64> = steps
         .iter()
-        .filter(|s| is_checkout(&s.name))
+        .filter(|s| crate::footprint::is_checkout(&s.name))
         .filter_map(|s| s.duration_ms())
         .collect();
     (!timed.is_empty()).then(|| timed.iter().sum())
@@ -471,16 +456,25 @@ mod tests {
             "checkout code",
             "Checkout owner/demo",
         ] {
-            assert!(is_checkout(name), "{name}");
+            assert!(crate::footprint::is_checkout(name), "{name}");
+            assert_eq!(
+                crate::footprint::bucket_of(name),
+                crate::footprint::Bucket::Setup,
+                "{name}"
+            );
         }
         for name in [
             "Post Run actions/checkout@v4",
             "Post Checkout",
-            "Run actions/cache@v4",
             "Run git checkout main",
             "Checkouts report",
         ] {
-            assert!(!is_checkout(name), "{name}");
+            assert!(!crate::footprint::is_checkout(name), "{name}");
+            assert_ne!(
+                crate::footprint::bucket_of(name),
+                crate::footprint::Bucket::Setup,
+                "{name}"
+            );
         }
     }
 

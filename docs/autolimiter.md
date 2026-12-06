@@ -756,8 +756,10 @@ machine itself. Here is the short version.
   memory it limits CI's share of the VM, not the VM's footprint.
 - **The VM check.** A VM larger than the share leaves CI is warned about at boot
   and on every re-probe, shown on the dashboard and in the tray, and worded as
-  its fix, for example "set [linux_vm] memory_mib to 16384 or less". faber never
-  resizes the VM.
+  its fix, for example "set [linux_vm] memory_mib to 16384 or less, then restart the
+  Linux VM". faber never resizes the VM: a running VM keeps its size until it restarts
+  (`faber drain`, then `faber engine stop` as `_faber`), and until then the macOS VM
+  gate charges the larger of the configured size and the VM's own `MemTotal`.
 - **The pressure gate.** With `keep_memory_gib` above 0, no more than one job
   runs — Docker or native, counted together — while macOS reports `warn` or
   `critical`, or while swap use has grown, net, by 5% of the machine's memory
@@ -774,6 +776,18 @@ machine itself. Here is the short version.
   next claim takes the floor when they have finished. Every gate after the
   machine's still binds them, and a macOS VM job still needs nothing running.
   Absent or `false`: one job, as before.
+- **A long park (#80).** A job that waits on another job of the same host (a deploy
+  gate polling for a check faber must run) can hold the floor while the job it polls
+  for is parked behind it. Admission does not change: the waiter's own timeout still
+  ends it. But a claim parked at `machine-pressure` or `swap` for 10 minutes
+  (`PARKED_LONG`, a constant) while every job holding the floor is of its own
+  repository adds to its `waiting.detail` that a running job of that repository may be
+  waiting on it, how many minutes it has been parked, and the fix: cancel the run of
+  the job that waits on this one, or, for a claim capped at 1 GiB or less while `machine_hold_light_extras` is
+  off, turn that key on. Before 10 minutes, or with a floor job of another repository
+  (or one whose repository is not known, such as an adopted one), the detail is the
+  generic hold line. Any claim, at any gate, parked for 10 minutes logs one `warn`
+  line with its gate and detail, once however long it stays.
 - **Three states.** Absent is *unstated*: no share and no pressure gate, the
   behaviour before ADR-0021, warned about at every boot with the measured split
   (e.g. "the Docker VM holds 20 of this machine's 32 GiB, leaving it 12"), shown as

@@ -360,7 +360,11 @@ pub fn encroachment_with(
                 )
             };
             let fix = match left.checked_sub(macos_mib).filter(|fit| *fit > 0) {
-                Some(fit) => format!("set [linux_vm] memory_mib to {fit} or less"),
+                Some(fit) => format!(
+                    "set [linux_vm] memory_mib to {fit} or less, then restart the Linux VM \
+                     (drain faber, then faber engine stop as _faber), since a running VM \
+                     keeps its size"
+                ),
                 None => format!(
                     "the macOS VMs alone may take {} GiB of it, so lower host.keep_memory_gib",
                     fmt_gib(macos_mib)
@@ -381,7 +385,8 @@ pub fn encroachment_with(
             out.push(format!(
                 "the Docker VM has {vm_ncpu} of this machine's {} cores, more than the {left} \
                  that host.keep_cpus = {keep} leaves CI: set [linux_vm] cpus to {left} or \
-                 less. faber plans within {left} meanwhile (ADR-0021)",
+                 less, then restart the Linux VM (drain faber, then faber engine stop as \
+                 _faber). faber plans within {left} meanwhile (ADR-0021)",
                 machine.cpus
             ));
         }
@@ -992,13 +997,15 @@ mod tests {
             [
                 "the Docker VM holds 24 GiB of this machine's 32 GiB, more than the 16 GiB that \
                  host.keep_memory_gib = 16 leaves CI: set [linux_vm] memory_mib to 16384 or \
-                 less. The Linux VM never gives memory back to the machine, so its size is the \
+                 less, then restart the Linux VM (drain faber, then faber engine stop as \
+                 _faber), since a running VM keeps its size. The Linux VM never gives memory back to the machine, so its size is the \
                  machine's only memory reservation, and macOS memory pressure will not clear \
                  while it is larger: faber runs one Docker job at a time meanwhile (ADR-0021, \
                  ADR-0026)",
                 "the Docker VM has 10 of this machine's 10 cores, more than the 8 that \
-                 host.keep_cpus = 2 leaves CI: set [linux_vm] cpus to 8 or less. faber plans \
-                 within 8 meanwhile (ADR-0021)",
+                 host.keep_cpus = 2 leaves CI: set [linux_vm] cpus to 8 or less, then \
+                 restart the Linux VM (drain faber, then faber engine stop as _faber). faber \
+                 plans within 8 meanwhile (ADR-0021)",
             ]
         );
         // A VM resized to what the share leaves, 16 GiB / 8 vCPU, fits: the guest

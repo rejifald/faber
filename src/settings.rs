@@ -819,7 +819,11 @@ const LINUX_VM_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         min: Some(1.0),
         optional: true,
-        hint: Some("vCPUs for the Linux VM that runs Docker. Blank = 6."),
+        hint: Some(
+            "vCPUs for the Linux VM that runs Docker. Blank = 6. A running VM keeps its \
+             size, so a new value applies when the Linux VM next starts: drain faber, then \
+             stop the VM (faber engine stop, as _faber).",
+        ),
         ..f("linux_vm.cpus", "Linux VM vCPUs", "int")
     },
     FieldSpec {
@@ -829,7 +833,9 @@ const LINUX_VM_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Memory for the Linux VM that runs Docker. It keeps what it takes while it runs, \
              so this comes out of what the machine share leaves CI, beside two macOS VMs. \
-             Blank = 16384.",
+             Blank = 16384. A running VM keeps its size, so a new value applies when the \
+             Linux VM next starts: drain faber, then stop the VM (faber engine stop, as \
+             _faber). Until then the share charges the larger size.",
         ),
         ..f("linux_vm.memory_mib", "Linux VM memory", "int")
     },
@@ -1301,6 +1307,12 @@ impl SettingsStore {
     pub fn pending_restart(&self, cfg: &FileConfig) -> Vec<String> {
         pending_restart(&self.boot, cfg)
     }
+}
+
+/// The two settings a running Linux VM does not take until it next starts: a
+/// daemon restart adopts the VM at the size it booted with (#81).
+pub fn is_linux_vm_size_key(key: &str) -> bool {
+    matches!(key, "linux_vm.memory_mib" | "linux_vm.cpus")
 }
 
 /// The changed-key diff, as config-file key paths (`topic`, `autolimit.window`,

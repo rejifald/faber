@@ -511,6 +511,16 @@ Settings page lists the keys the running daemon hasn't taken yet. A few apply at
 the autolimiter's `reserve_mib`, `headroom_mib`, `margin` and `hard_ceiling`, and every
 `[update]` key.
 
+Two keys wait for more than a restart of faber: `[linux_vm] memory_mib` and `cpus`. The
+Linux VM takes them only when it starts, and a restarted faber adopts the running VM at the
+size it booted with. Until the VM restarts, the share charges the larger of the configured
+size and the size the VM runs at, so a lowered key frees nothing yet and a raised one
+charges only what the VM holds or the new size, whichever is more. To restart it without
+killing jobs, run `faber drain`, wait until no claim is admitted, then run `faber engine
+stop` as `_faber`; faber starts the VM again at the configured size. For a source update,
+`deploy/update-from-source.sh --restart-vm` does both
+([manual-update.md](manual-update.md)).
+
 The new process also judges each adopted Docker job again, as it judges a job that
 starts ([ADR-0059](adrs/0059-the-gate-runs-again-when-a-job-starts.md)). A job in
 mid-run has no hook waiting, because its hook let it through before the restart. faber
@@ -601,6 +611,8 @@ it is read when faber starts
 Every VM faber runs comes out of the rest: the Linux VM (`[linux_vm] memory_mib`, 16384
 unless set) and each macOS VM. On macOS a VM never gives memory back, so a bigger VM is
 not spare capacity. It is memory the Mac loses for as long as the VM runs.
+A new `memory_mib` applies when the Linux VM next starts, not when faber restarts. Until
+then the share charges the larger of the old and the new size.
 
 ## Updating
 
