@@ -610,6 +610,8 @@ pub enum Kind {
     PrivateName,
     Credential,
     PersonalPath,
+    /// A PNG chunk whose text is compressed ([`compressed_text_chunks`]).
+    CompressedText,
 }
 
 impl Kind {
@@ -618,6 +620,7 @@ impl Kind {
             Kind::PrivateName => "private name",
             Kind::Credential => "looks like a credential",
             Kind::PersonalPath => "absolute path into someone's home",
+            Kind::CompressedText => "compressed text chunk: export it without metadata",
         }
     }
 }
@@ -639,6 +642,106 @@ pub fn scan_text(text: &str, mut names: Option<&mut Denylist>) -> Vec<(usize, Ki
             out.push((n, Kind::PersonalPath));
         }
     }
+    out
+}
+
+/// Shortest run of printable bytes that [`printable_runs`] reports from a
+/// binary file.
+///
+/// Eight, not the four `strings` defaults to. Every shape the gate looks for
+/// still fits: a home path is at least `/Users/` and one more byte, a
+/// credential is a prefix and a body of 16 or more, and a name that leaks
+/// through metadata travels inside a path, a slug, an image tag or a URL. What
+/// eight shuts out is noise. Compressed data (PNG pixels, fonts) is close to
+/// random, and a random byte is printable about three times in eight, so each
+/// byte a run must add makes it rarer still: when this was written the tree's
+/// binaries held about 3,500 runs of eight or more, against 94,000 of four.
+/// Every word in those runs is digested, and a short listed
+/// name that random bytes happened to spell would fail the gate with nothing
+/// to point at but an offset into a picture.
+///
+/// The cost: a name standing alone between non-printable bytes, in fewer than
+/// eight of them, is not seen.
+pub const MIN_RUN: usize = 8;
+
+/// The runs of at least [`MIN_RUN`] printable ASCII bytes (space to `~`, and
+/// tab) in `bytes`, each with the byte offset it starts at. What `strings`
+/// prints. A binary file is scanned as these, each run a line of its own: run
+/// together, the words at the end of one and the start of the next would join
+/// into tokens neither holds ([`MAX_JOIN`]).
+pub fn printable_runs(bytes: &[u8]) -> Vec<(usize, &str)> {
+    let printable = |b: &u8| matches!(b, b' '..=b'~' | b'\t');
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = bytes[at..].iter().take_while(|b| printable(b)).count();
+        if len >= MIN_RUN {
+            let run = std::str::from_utf8(&bytes[at..at + len]).expect("printable ASCII is UTF-8");
+            out.push((at, run));
+        }
+        // Past the run and the byte that ended it, which is not printable.
+        at += len + 1;
+    }
+    out
+}
+
+/// What every PNG starts with (ISO/IEC 15948, 5.2).
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// The byte offsets of the PNG chunks in `bytes` whose text is compressed: every
+/// `zTXt`, and every `iTXt` with its compression flag set. Empty for anything
+/// that is not a PNG.
+///
+/// The gate cannot read such text without an inflate dependency, so it refuses
+/// the chunk instead, and no tracked file has one. A `tEXt`, an uncompressed
+/// `iTXt` and an `eXIf` need nothing of their own: their text is printable runs.
+pub fn compressed_text_chunks(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return out;
+    }
+    // Each chunk: a 4-byte big-endian length, a 4-byte type, the data, a 4-byte CRC.
+    let mut at = PNG_SIGNATURE.len();
+    while let Some(head) = bytes.get(at..at + 8) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let kind = &head[4..8];
+        let start = at + 8;
+        let data = &bytes[start..start.saturating_add(len).min(bytes.len())];
+        let compressed = match kind {
+            b"zTXt" => true,
+            // A keyword, a NUL, then the compression flag: 0 is plain text.
+            b"iTXt" => data
+                .iter()
+                .position(|b| *b == 0)
+                .and_then(|nul| data.get(nul + 1))
+                .is_some_and(|flag| *flag != 0),
+            _ => false,
+        };
+        if compressed {
+            out.push(at);
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        at = start.saturating_add(len).saturating_add(4);
+    }
+    out
+}
+
+/// Scan a binary file: each of its [`printable_runs`] as a line of
+/// [`scan_text`], and each of its [`compressed_text_chunks`]. Returns `(byte
+/// offset, kind)` pairs in offset order, never the matched text.
+pub fn scan_binary(bytes: &[u8], mut names: Option<&mut Denylist>) -> Vec<(usize, Kind)> {
+    let mut out: Vec<(usize, Kind)> = compressed_text_chunks(bytes)
+        .into_iter()
+        .map(|at| (at, Kind::CompressedText))
+        .collect();
+    for (at, run) in printable_runs(bytes) {
+        for (_, kind) in scan_text(run, names.as_deref_mut()) {
+            out.push((at, kind));
+        }
+    }
+    out.sort_by_key(|(at, _)| *at);
     out
 }
 
@@ -942,6 +1045,139 @@ mod tests {
         assert_eq!(scan_text(&text, Some(&mut names)), want);
         // Without the key, credentials and paths are still checked.
         assert_eq!(scan_text(&text, None), want);
+    }
+
+    #[test]
+    fn binary_scan_finds_each_kind_between_binary_bytes_and_reports_only_the_offset() {
+        let mut names = listing(&key("6d"), &["fixturecorp"]);
+        // Assembled at run time: spelled out, these would trip the gate.
+        let credential = format!("token={}{}", "ghp_", "0123456789abcdefghijklmnopqrstuv");
+        let home = format!("/Users/{}/notes", "adalovelace");
+        let name = "owner/FixtureCorp-runner";
+        let mut bytes = vec![0x89, 0, 0xff, 0x01];
+        let mut offsets = Vec::new();
+        for text in [credential.as_str(), home.as_str(), name] {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(&[0, 0xfe, 0x07]);
+        }
+        let hits = scan_binary(&bytes, Some(&mut names));
+        assert_eq!(
+            hits,
+            vec![
+                (offsets[0], Kind::Credential),
+                (offsets[1], Kind::PersonalPath),
+                (offsets[2], Kind::PrivateName),
+            ]
+        );
+        assert!(!format!("{hits:?}").to_lowercase().contains("fixturecorp"));
+        // Without the key, credentials and paths are still checked.
+        assert_eq!(scan_binary(&bytes, None).len(), 2);
+    }
+
+    #[test]
+    fn binary_runs_are_lines_of_their_own() {
+        let mut names = listing(&key("5e"), &["fixturecorp"]);
+        // Read as one line, the word ending one run and the word starting the
+        // next would join into the listed name.
+        let bytes = b"\x01see a fixture\x00corp runner\x02";
+        assert_eq!(printable_runs(bytes).len(), 2);
+        assert!(scan_binary(bytes, Some(&mut names)).is_empty());
+        assert!(names.names_any("see a fixture corp runner"));
+    }
+
+    #[test]
+    fn a_binary_with_no_run_long_enough_has_no_finding() {
+        let mut names = listing(&key("4f"), &["fixturecorp"]);
+        // A home path cut one byte short of a run.
+        let path = format!("/home/{}", "adalovelace");
+        let mut bytes = vec![0u8, 0x80];
+        bytes.extend_from_slice(&path.as_bytes()[..MIN_RUN - 1]);
+        bytes.push(0);
+        bytes.extend(0u8..32);
+        bytes.extend(0x7fu8..=0xff);
+        assert!(printable_runs(&bytes).is_empty());
+        assert!(scan_binary(&bytes, Some(&mut names)).is_empty());
+        assert!(scan_binary(&[], Some(&mut names)).is_empty());
+        // One byte more, and it is a run, at the offset it starts.
+        let run = "x".repeat(MIN_RUN);
+        let parts: [&[u8]; 3] = [&[0, 0x80], run.as_bytes(), &[0]];
+        let bytes = parts.concat();
+        assert_eq!(printable_runs(&bytes), vec![(2, run.as_str())]);
+    }
+
+    /// A PNG of `chunks`, with the byte offset each chunk starts at. Every CRC
+    /// is zero: the scan never checks one.
+    fn png(chunks: &[(&[u8; 4], Vec<u8>)]) -> (Vec<u8>, Vec<usize>) {
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        let mut offsets = Vec::new();
+        for (kind, data) in chunks {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(*kind);
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&[0; 4]);
+        }
+        (bytes, offsets)
+    }
+
+    /// A 1x1 image's header and pixels: no text in either.
+    fn ihdr() -> (&'static [u8; 4], Vec<u8>) {
+        (b"IHDR", vec![0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+    }
+
+    fn idat() -> (&'static [u8; 4], Vec<u8>) {
+        (
+            b"IDAT",
+            vec![0x78, 0x9c, 0x63, 0xf8, 0x0f, 0x00, 0x01, 0x01, 0x01, 0x00],
+        )
+    }
+
+    fn iend() -> (&'static [u8; 4], Vec<u8>) {
+        (b"IEND", Vec::new())
+    }
+
+    /// An `iTXt` chunk's data: a keyword, the compression flag and method, an
+    /// empty language tag and translated keyword, then the text.
+    fn itxt(flag: u8, text: &[u8]) -> Vec<u8> {
+        let parts: [&[u8]; 4] = [b"Comment\0", &[flag, 0], b"\0\0", text];
+        parts.concat()
+    }
+
+    #[test]
+    fn a_compressed_png_text_chunk_is_a_finding() {
+        // A keyword, a NUL, the compression method, then deflated bytes.
+        let deflated: [u8; 9] = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        let parts: [&[u8]; 2] = [b"Comment\0\0", &deflated];
+        let ztxt = parts.concat();
+        for chunk in [(b"zTXt", ztxt), (b"iTXt", itxt(1, &deflated))] {
+            let (bytes, offsets) = png(&[ihdr(), chunk, idat(), iend()]);
+            assert_eq!(
+                scan_binary(&bytes, None),
+                vec![(offsets[1], Kind::CompressedText)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_png_without_compressed_text_is_not_a_finding() {
+        // A textless eXIf: a big-endian TIFF header and an empty directory.
+        let exif = vec![b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0];
+        let (bytes, _) = png(&[ihdr(), (b"eXIf", exif), idat(), iend()]);
+        assert!(compressed_text_chunks(&bytes).is_empty());
+        assert!(scan_binary(&bytes, None).is_empty());
+        // Uncompressed text is read as printable runs instead.
+        let home = format!("/Users/{}/notes", "adalovelace");
+        let (bytes, offsets) = png(&[ihdr(), (b"iTXt", itxt(0, home.as_bytes())), iend()]);
+        assert!(compressed_text_chunks(&bytes).is_empty());
+        let text_at = offsets[1] + 8 + itxt(0, b"").len();
+        assert_eq!(
+            scan_binary(&bytes, None),
+            vec![(text_at, Kind::PersonalPath)]
+        );
+        // Not a PNG: no chunks to read.
+        let (bytes, _) = png(&[(b"zTXt", vec![0; 4])]);
+        assert!(compressed_text_chunks(&bytes[1..]).is_empty());
     }
 
     #[test]
