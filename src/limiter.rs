@@ -2131,6 +2131,14 @@ impl Limiter {
         self.wake.notify_waiters();
     }
 
+    /// What the share charges for the Linux VM: the larger of the size the engine
+    /// reports (the configured one) and the `MemTotal` the running VM reads, since
+    /// a VM takes a new `[linux_vm] memory_mib` only when it next starts (#81).
+    /// Zero while no VM is held; the configured size while `MemTotal` is unread.
+    fn linux_charge_mib(&self, configured_mib: u64) -> u64 {
+        admit::linux_vm_charge_mib(configured_mib, self.mem_total_mib.load(Ordering::SeqCst))
+    }
+
     /// Record whether a `macos-vm` profile is configured, read from the config at
     /// boot. Unset, the share counts no macOS VMs beside the Linux VM.
     pub fn set_runs_macos_vms(&self, runs: bool) {
@@ -2266,7 +2274,8 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: charge_mib,
         })
@@ -2366,7 +2375,8 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: inner.vm.layout.macos_vm_mib,
         })
@@ -2381,12 +2391,22 @@ impl Limiter {
             macos_cap: inner.vm.layout.macos_vms,
             macos_vm_mib: inner.vm.layout.macos_vm_mib,
             macos_charged_mib: inner.vm.macos_charged_mib,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
             refusal: refusal.map(|r| {
                 let (gate, detail) = r.describe();
                 WaitView::new(gate, detail)
             }),
-            vms: inner.vm.vms.clone(),
+            vms: {
+                // The Linux VM's row shows the figure the share charges (#81).
+                let mut rows = inner.vm.vms.clone();
+                let charged = self.linux_charge_mib(inner.vm.linux_vm_mib);
+                for row in rows.iter_mut().filter(|r| r.kind == VmKind::Linux) {
+                    if let Some(m) = row.memory_mib.as_mut() {
+                        *m = (*m).max(u32::try_from(charged).unwrap_or(u32::MAX));
+                    }
+                }
+                rows
+            },
             // The OLDEST kind that has listed: any stale supervisor dims the section.
             listed_age_s: inner
                 .vm
@@ -10090,6 +10110,55 @@ mod vm_admission_tests {
         l.set_linux_vm_mib(8 * 1024);
         let _a = l.vm_begin(None).expect("first");
         assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a lowered key does not free the share while the VM runs larger. The
+    /// share leaves 16 GiB, the key says 4, the running VM reads 12: a macOS VM
+    /// of 8 GiB is refused (12 + 8 > 16), though 4 + 8 would fit.
+    #[test]
+    fn a_lowered_linux_vm_size_is_charged_at_the_size_the_vm_runs_at() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(4 * 1024);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        let view = l.snapshot().vm;
+        assert_eq!(view.linux_vm_mib, 12 * 1024);
+        assert!(view.refusal.is_some_and(|r| r.gate == "vm_memory"));
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a raised key charges the configured size; an unread `MemTotal`
+    /// charges the configured size; no held VM charges nothing.
+    #[test]
+    fn the_linux_vm_charge_follows_the_configured_size_when_it_is_larger_or_unread() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(12 * 1024);
+        l.mem_total_mib.store(4 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+        l.mem_total_mib.store(0, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        l.set_linux_vm_mib(0);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 0);
+        assert!(l.vm_begin(None).is_ok());
+    }
+
+    /// #81: the Linux VM's `/api/state` row shows the figure the share charges.
+    #[test]
+    fn the_linux_vm_row_shows_the_charged_memory() {
+        let l = lim();
+        l.set_linux_vm_size(6, 4096);
+        l.set_linux_vm_mib(4096);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        l.observe_vms(&[vm_record(VmKind::Linux, 0, "linux-engine", 1_761_700_000)]);
+        let v = l.snapshot().vm;
+        assert_eq!(v.vms[0].memory_mib, Some(12 * 1024));
+        assert_eq!(
+            v.vms[0].memory_mib,
+            Some(u32::try_from(v.linux_vm_mib).unwrap())
+        );
     }
 
     #[test]

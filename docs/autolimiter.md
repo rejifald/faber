@@ -756,8 +756,10 @@ machine itself. Here is the short version.
   memory it limits CI's share of the VM, not the VM's footprint.
 - **The VM check.** A VM larger than the share leaves CI is warned about at boot
   and on every re-probe, shown on the dashboard and in the tray, and worded as
-  its fix, for example "set [linux_vm] memory_mib to 16384 or less". faber never
-  resizes the VM.
+  its fix, for example "set [linux_vm] memory_mib to 16384 or less, then restart the
+  Linux VM". faber never resizes the VM: a running VM keeps its size until it restarts
+  (`faber drain`, then `faber engine stop` as `_faber`), and until then the macOS VM
+  gate charges the larger of the configured size and the VM's own `MemTotal`.
 - **The pressure gate.** With `keep_memory_gib` above 0, no more than one job
   runs — Docker or native, counted together — while macOS reports `warn` or
   `critical`, or while swap use has grown, net, by 5% of the machine's memory
