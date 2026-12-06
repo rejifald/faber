@@ -774,6 +774,18 @@ machine itself. Here is the short version.
   next claim takes the floor when they have finished. Every gate after the
   machine's still binds them, and a macOS VM job still needs nothing running.
   Absent or `false`: one job, as before.
+- **A long park (#80).** A job that waits on another job of the same host (a deploy
+  gate polling for a check faber must run) can hold the floor while the job it polls
+  for is parked behind it. Admission does not change: the waiter's own timeout still
+  ends it. But a claim parked at `machine-pressure` or `swap` for 10 minutes
+  (`PARKED_LONG`, a constant) while every job holding the floor is of its own
+  repository adds to its `waiting.detail` that a running job of that repository may be
+  waiting on it, how many minutes it has been parked, and the fix: cancel the waiting
+  run, or, for a claim capped at 1 GiB or less while `machine_hold_light_extras` is
+  off, turn that key on. Before 10 minutes, or with a floor job of another repository
+  (or one whose repository is not known, such as an adopted one), the detail is the
+  generic hold line. Any claim, at any gate, parked for 10 minutes logs one `warn`
+  line with its gate and detail, once however long it stays.
 - **Three states.** Absent is *unstated*: no share and no pressure gate, the
   behaviour before ADR-0021, warned about at every boot with the measured split
   (e.g. "the Docker VM holds 20 of this machine's 32 GiB, leaving it 12"), shown as
