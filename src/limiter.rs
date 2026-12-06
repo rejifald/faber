@@ -7909,7 +7909,6 @@ mod tests {
         lim
     }
 
-    /// Parked behind the machine hold, in either of its wordings.
     /// A limiter under pressure `warn` with one job of `repo` holding the floor.
     fn floor_held_by(repo: &str) -> (Arc<Limiter>, AdmissionGuard) {
         let lim = Limiter::new(cfg(), &HashMap::new());
@@ -7988,6 +7987,7 @@ mod tests {
         assert!(lim.inner.lock().unwrap().repo_running.is_empty());
     }
 
+    /// Parked behind the machine hold, in either of its wordings.
     fn machine_parked(w: Result<(), Wait>) -> bool {
         matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }))
     }
