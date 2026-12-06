@@ -353,11 +353,6 @@ enum AuthCommand {
     /// Store the token for the daemon. Run it with sudo. The token is read from
     /// a hidden prompt, or from stdin when it is piped, never from an argument.
     Set {
-        /// The expiry date GitHub's token page shows, YYYY-MM-DD. Only for when
-        /// GitHub's answer reports no expiry, which otherwise is refused as a
-        /// token that never expires; ignored when GitHub reports one.
-        #[arg(long, value_name = "YYYY-MM-DD")]
-        expires: Option<String>,
         /// Control-panel port to watch for the daemon picking the token up.
         #[arg(long, default_value_t = 8787)]
         port: u16,
@@ -1574,8 +1569,8 @@ async fn cli() -> anyhow::Result<()> {
                 })
                 .await?;
             }
-            AuthCommand::Set { expires, port } => {
-                faber::auth::set(faber::auth::SetOpts { expires, port }).await?;
+            AuthCommand::Set { port } => {
+                faber::auth::set(faber::auth::SetOpts { port }).await?;
             }
         },
         Command::UpgradeCli { yes } => {
@@ -1750,6 +1745,23 @@ mod tests {
             _ => panic!("parsed as another command"),
         }
         assert!(Cli::try_parse_from(["faber", "drop-vm-tuning"]).is_err());
+    }
+
+    /// `auth set` takes the token's expiry from GitHub's header only
+    /// (ADR-0027, amendment 2026-12-06): there is no option to give a date.
+    #[test]
+    fn auth_set_takes_no_expiry_date() {
+        let parsed = Cli::try_parse_from(["faber", "auth", "set"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Auth {
+                command: AuthCommand::Set { port: 8787 }
+            }
+        ));
+        let err = Cli::try_parse_from(["faber", "auth", "set", "--expires", "2027-01-01"])
+            .err()
+            .expect("--expires is refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
     }
 
     /// `--color` is global (ADR-0050): before or after any subcommand, `auto`
