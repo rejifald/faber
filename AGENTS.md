@@ -61,6 +61,9 @@ when you turn a real failure into a test fixture, an ADR or a bug report especia
   `cargo run --example privacy_scan -- <file>...`.
 - If you need real details to debug, keep them in local, untracked files or in the
   conversation, never in the tree or on GitHub.
+- Render a tracked screenshot from fixtures with placeholder names, never from a live
+  host, and read it yourself before it merges: the gate scans a binary's text, not its
+  pixels.
 - If something private is already published, stop and tell the owner. Don't try to
   rewrite history or delete it quietly yourself; the owner decides on rotation and
   clean-up.
