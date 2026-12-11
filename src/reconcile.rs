@@ -55,6 +55,16 @@ use crate::runner_retirement::{self, Candidate, Change, Retirements};
 /// running multi-job run is only found by scanning both.
 const ACTIVE_STATUSES: [&str; 2] = ["queued", "in_progress"];
 
+/// How long a job routed to a profile may sit `queued` with no decision recorded
+/// for it before the scan names it as a fault (`stale_queued`). Long enough that a
+/// healthy job (claimed, throttled, covered by a registered runner, refused) has
+/// always left a mark by then; short enough to be seen long before GitHub cancels
+/// the run after 24 h waiting for a runner.
+const STALE_QUEUED_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How many stale jobs the `stale_queued` fault names; the rest are counted.
+const STALE_QUEUED_NAMED: usize = 3;
+
 /// How many recent decisions the dashboard keeps in memory.
 const RECENT_CAP: usize = 50;
 
@@ -1191,6 +1201,13 @@ impl Metrics {
                 st.misses <= PRUNE_MISS_GRACE
             }
         });
+    }
+
+    /// Whether the scan has already made a decision about `job_id`: a recorded
+    /// verdict, or the provision throttle's state, which every job that reaches the
+    /// claim step (including one a registered runner covers) leaves behind.
+    fn has_decision(&self, job_id: u64) -> bool {
+        self.jobs.contains_key(&job_id)
     }
 
     /// Fault transition gate. Returns `true` only when `failed` differs from the
@@ -5333,6 +5350,106 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     Ok(spawned)
 }
 
+/// Fold the runs of the created-since listing into `runs`: unfinished ones only
+/// (a `completed` run holds no job waiting for a runner, so it costs no jobs
+/// fetch), and none already there, by run id.
+fn merge_backstop_runs(runs: &mut Vec<WorkflowRun>, listed: Vec<WorkflowRun>) {
+    let mut have: HashSet<u64> = runs.iter().map(|r| r.id).collect();
+    runs.extend(
+        listed
+            .into_iter()
+            .filter(|r| r.status.as_deref() != Some("completed") && have.insert(r.id)),
+    );
+}
+
+/// A job `queued` past [`STALE_QUEUED_AFTER`] that faber routes and has no
+/// decision for.
+#[derive(Debug, PartialEq, Eq)]
+struct StaleQueued {
+    run_id: u64,
+    job_id: u64,
+    job_name: String,
+    queued_mins: u64,
+}
+
+/// The jobs in `run_jobs` that faber routes to a profile, that GitHub reports
+/// `queued` for longer than [`STALE_QUEUED_AFTER`], and for which `decided` says
+/// no decision exists (no claim, no recorded verdict, no throttle state). A job
+/// the gate says is not targeted at faber is a decision in itself, not a miss.
+fn stale_undecided(
+    rc: &ReconcileCtx<'_>,
+    run_jobs: &[(WorkflowRun, Vec<Job>)],
+    now: u64,
+    decided: impl Fn(u64) -> bool,
+) -> Vec<StaleQueued> {
+    let limit = STALE_QUEUED_AFTER.as_millis() as u64;
+    let mut out = Vec::new();
+    for (run, jobs) in run_jobs {
+        for job in jobs {
+            if job.status != "queued" || decided(job.id) {
+                continue;
+            }
+            let Some((_, profile)) = match_profile(rc.profiles, &job.labels) else {
+                continue;
+            };
+            let since = job
+                .created_at
+                .as_deref()
+                .or(run.created_at.as_deref())
+                .and_then(crate::retry::parse_rfc3339_to_ms);
+            let Some(age) = since.map(|t| now.saturating_sub(t)) else {
+                continue;
+            };
+            if age < limit {
+                continue;
+            }
+            let ctx = job_context(run, job, Code::Own);
+            if matches!(
+                gate::evaluate(&ctx, &profile.policy),
+                Verdict::Skip(SkipReason::NotTargeted)
+            ) {
+                continue;
+            }
+            out.push(StaleQueued {
+                run_id: run.id,
+                job_id: job.id,
+                job_name: job.name.clone(),
+                queued_mins: age / 60_000,
+            });
+        }
+    }
+    out
+}
+
+/// The fault text for `stale`: `None` when there is nothing to say.
+fn stale_queued_summary(stale: &[StaleQueued]) -> Option<String> {
+    if stale.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = stale
+        .iter()
+        .take(STALE_QUEUED_NAMED)
+        .map(|s| {
+            format!(
+                "run {} job {} ({}), queued {} min",
+                s.run_id, s.job_id, s.job_name, s.queued_mins
+            )
+        })
+        .collect();
+    let more = stale.len().saturating_sub(STALE_QUEUED_NAMED);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} job(s) queued over {} min with no decision recorded: {}{tail}",
+        stale.len(),
+        STALE_QUEUED_AFTER.as_secs() / 60,
+        named.join("; ")
+    ))
+}
+
 /// Scan one repo and spawn provision tasks for its gated, queued jobs. All the
 /// network I/O lives here; the route → gate → record decision is delegated to
 /// the pure, spawn-free [`process_run_jobs`] seam so it can be unit-tested.
@@ -5351,6 +5468,25 @@ async fn reconcile_repo(
     // A run can surface under both statuses across the two calls; de-dup by id.
     let mut seen_runs = HashSet::new();
     runs.retain(|r| seen_runs.insert(r.id));
+    // Backstop: GitHub can list a run whose jobs are `queued` under a run-level
+    // status that is neither of the two above (`pending`, `waiting`, `requested`),
+    // and the two listings never show it: the job then waits for its 24 h
+    // cancellation with no decision and no fault. Also list the runs created in the
+    // last day, whatever their status, and judge the unfinished ones through the
+    // same path. The listing is cut to the hour, so ETag caching answers the
+    // repeats with a `304` that is not billed. A failure here is its own fault and
+    // never costs the primary listings' scan.
+    let since = now_ms().saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
+    let (listed, backstop_err) = match orch.gh.runs_created_since(repo, since).await {
+        Ok(listed) => (listed, None),
+        Err(e) => {
+            warn!("{repo}: backstop run listing failed ({e}); scanning the status listings only");
+            (Vec::new(), Some(e.to_string()))
+        }
+    };
+    orch.observe_fault(repo, "backstop_scan", backstop_err)
+        .await;
+    merge_backstop_runs(&mut runs, listed);
     // A new push or pull_request run is the event that refreshes the repo's git
     // mirror (ADR-0035 §1): faber has no webhook. A no-op with mirrors off.
     crate::git_mirror::global().observe_runs(repo, runs.iter().map(|r| (r.id, r.event.as_str())));
@@ -5466,6 +5602,18 @@ async fn reconcile_repo(
     for intent in intents {
         spawned.push(spawn_provision(orch.clone(), repo.to_string(), intent));
     }
+
+    // A job that stayed queued past the threshold with no decision at all means
+    // some part of the pipeline is blind to it: say so, by name.
+    let stale = {
+        let m = orch.metrics.lock().await;
+        let inflight = orch.inflight.lock().await;
+        stale_undecided(&rc, &run_jobs, now_ms(), |id| {
+            inflight.contains_key(&id) || m.has_decision(id)
+        })
+    };
+    orch.observe_fault(repo, "stale_queued", stale_queued_summary(&stale))
+        .await;
 
     // Self-heal the runner list: deregister JIT runners stuck `offline` past the
     // stale TTL (their container died or never started). Done after spawning this
@@ -19076,6 +19224,172 @@ pub(crate) mod tests {
             !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
             "a completed run's job cannot be waiting in the hook: {seen:?}"
         );
+    }
+
+    /// The blind spot the backstop closes: a run GitHub lists as `pending`,
+    /// under neither `queued` nor `in_progress`, holds a queued job. The scan
+    /// finds it through the created-since listing and judges it like any other,
+    /// and reads no jobs of a run that is completed.
+    #[tokio::test]
+    async fn a_queued_job_in_a_pending_run_is_decided_through_the_backstop_listing() {
+        let (base, seen) = spawn_routed_api(|request| {
+            let run = |id: u64, status: &str| {
+                format!(
+                    r#"{{"id":{id},"event":"push","name":"CI","status":"{status}","head_branch":"main","actor":{{"login":"owner"}},"triggering_actor":{{"login":"owner"}},"repository":{{"full_name":"owner/demo","private":true}}}}"#
+                )
+            };
+            let body = if request.contains("/actions/runs?status=") {
+                r#"{"workflow_runs":[]}"#.to_string()
+            } else if request.contains("/actions/runs?created=") {
+                format!(
+                    r#"{{"workflow_runs":[{},{}]}}"#,
+                    run(70, "pending"),
+                    run(80, "completed")
+                )
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued","labels":["self-hosted","docker"]}]}"#.to_string()
+            } else {
+                r#"{"jobs":[]}"#.to_string()
+            };
+            ("200 OK", Box::leak(body.into_boxed_str()))
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        let (mut spawned, mut seen_jobs, mut live, mut started) =
+            (Vec::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        reconcile_repo(
+            &orch,
+            "owner/demo",
+            &mut spawned,
+            &mut seen_jobs,
+            &mut live,
+            &mut started,
+        )
+        .await
+        .expect("the scan succeeds");
+        for h in &spawned {
+            h.abort();
+        }
+
+        assert_eq!(spawned.len(), 1, "the pending run's job is provisioned");
+        assert!(seen_jobs.contains(&7) && live.contains(&7));
+        assert_eq!(orch.metrics.lock().await.counts.provisioned, 1);
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
+            "a completed run's jobs are not fetched: {seen:?}"
+        );
+    }
+
+    /// A run both listings return is read once.
+    #[test]
+    fn the_backstop_merge_skips_completed_and_known_runs() {
+        let run = |id: u64, status: &str| {
+            let (mut r, _) = run_with_job(1, "queued");
+            r.id = id;
+            r.status = Some(status.to_string());
+            r
+        };
+        let mut runs = vec![run(1, "queued")];
+        merge_backstop_runs(
+            &mut runs,
+            vec![
+                run(1, "queued"),
+                run(2, "completed"),
+                run(3, "pending"),
+                run(3, "pending"),
+            ],
+        );
+        let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    /// A job queued past the threshold that routes to a profile and has no
+    /// decision is named; one inside the threshold, one with a decision, one the
+    /// gate does not target, and one no profile routes are not.
+    #[tokio::test]
+    async fn the_stale_queued_check_names_only_undecided_jobs_past_the_threshold() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        let profiles = profiles();
+        let rc = ReconcileCtx {
+            profiles: &profiles,
+            services: &orch.cfg.services,
+            metrics: &orch.metrics,
+            inflight: &orch.inflight,
+            audit: &orch.audit,
+        };
+        let now = crate::retry::parse_rfc3339_to_ms("2026-03-02T10:30:00Z").unwrap();
+        let job_at = |id: u64, at: &str| {
+            let (run, mut jobs) = run_with_job(id, "queued");
+            jobs[0].created_at = Some(at.to_string());
+            (run, jobs)
+        };
+        let mut scan = vec![
+            job_at(1, "2026-03-02T10:00:00Z"), // 30 min: stale
+            job_at(2, "2026-03-02T10:25:00Z"), // 5 min: young
+            job_at(3, "2026-03-02T10:00:00Z"), // 30 min but decided
+        ];
+        let (run4, mut jobs4) = job_at(4, "2026-03-02T10:00:00Z");
+        jobs4[0].labels = vec!["ubuntu-latest".to_string()]; // not ours
+        scan.push((run4, jobs4));
+        let (run5, mut jobs5) = job_at(5, "2026-03-02T10:00:00Z");
+        jobs5[0].status = "in_progress".to_string(); // not queued
+        scan.push((run5, jobs5));
+
+        let stale = stale_undecided(&rc, &scan, now, |id| id == 3);
+        assert_eq!(
+            stale,
+            vec![StaleQueued {
+                run_id: 900,
+                job_id: 1,
+                job_name: "build".to_string(),
+                queued_mins: 30,
+            }]
+        );
+        assert_eq!(stale_queued_summary(&[]), None);
+        let text = stale_queued_summary(&stale).unwrap();
+        for part in ["run 900", "job 1", "build", "30 min", "10 min"] {
+            assert!(text.contains(part), "{part:?} missing from: {text}");
+        }
+    }
+
+    /// The fault reaches the feed and the audit log, once, and a later clean
+    /// scan records its recovery.
+    #[tokio::test]
+    async fn a_stale_queued_job_is_recorded_as_a_fault_once_and_recovers() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        let stale = vec![StaleQueued {
+            run_id: 70,
+            job_id: 7,
+            job_name: "build".to_string(),
+            queued_mins: 42,
+        }];
+        for _ in 0..3 {
+            orch.observe_fault("owner/demo", "stale_queued", stale_queued_summary(&stale))
+                .await;
+        }
+        orch.observe_fault("owner/demo", "stale_queued", stale_queued_summary(&[]))
+            .await;
+        let m = orch.metrics.lock().await;
+        let faults: Vec<(&str, &str)> = m
+            .recent_faults
+            .iter()
+            .map(|f| (f.scope.as_str(), f.action.as_str()))
+            .collect();
+        assert_eq!(
+            faults,
+            vec![("stale_queued", "failed"), ("stale_queued", "recovered")]
+        );
+        assert!(m.recent_faults[0].cause.contains("run 70 job 7"));
+    }
+
+    /// A job that has a claim or a recorded verdict is decided; a stranger is not.
+    #[test]
+    fn a_job_with_throttle_state_has_a_decision() {
+        let mut m = Metrics::default();
+        assert!(!m.has_decision(7));
+        m.provision_gate(7, 1_000);
+        assert!(m.has_decision(7));
     }
 
     fn bypass_profiles(on_bypass: OnBypass) -> Vec<Profile> {
