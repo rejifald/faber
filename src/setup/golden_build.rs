@@ -1614,7 +1614,7 @@ mod mac {
             let disk = staging.join(SETUP_DISK);
             let built = tokio::time::timeout(
                 HDIUTIL_LIMIT,
-                crate::vm::tools_disk::build_volume(&work.join("setup"), &disk, SETUP_VOLUME),
+                crate::vm::hfs_volume::build_volume(&work.join("setup"), &disk, SETUP_VOLUME),
             )
             .await
             .map_err(|_| GoldenError::SetupDisk("hdiutil took over two hours".into()))?;
