@@ -2497,7 +2497,7 @@ mod mac {
                 }
             }
             let built =
-                tokio::runtime::Handle::current().block_on(crate::vm::tools_disk::build_volume(
+                tokio::runtime::Handle::current().block_on(crate::vm::hfs_volume::build_volume(
                     &dir,
                     &disk,
                     super::super::golden_build::SETUP_VOLUME,

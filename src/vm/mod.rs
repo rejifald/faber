@@ -9,6 +9,7 @@ pub mod adopt;
 pub mod client;
 pub mod engine;
 pub mod grow;
+pub mod hfs_volume;
 pub mod job;
 pub mod proto;
 pub mod restart;
