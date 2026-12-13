@@ -3424,7 +3424,8 @@ impl Limiter {
 
     /// [`Self::seed`], told which replayed samples were censored by an OOM
     /// (ADR-0033 §1: without it a restart would forget the OOM and drop straight
-    /// to p75). The peaks themselves replay raw, exactly as before.
+    /// to p75). Each peak is pushed as given, so a censored one should be the
+    /// sample the live run learned ([`replayed_sample`]), not the raw reading.
     pub fn seed_censored(
         &self,
         class: &str,
@@ -4081,6 +4082,14 @@ fn apply_want(
             (false, false) => {}
         }
     }
+    // A container killed below the profiling ceiling runs its next runs at the
+    // ceiling, as a new class would, until one of them measures what it needs.
+    if reprofiles(&entry.peaks_runner, &entry.censored_runner) {
+        runner = runner.max(profiling_cap);
+    }
+    if reprofiles(&entry.peaks_dind, &entry.censored_dind) {
+        dind = dind.max(profiling_cap);
+    }
     entry.runner_mib = runner;
     entry.dind_mib = dind;
     entry.oom_held = false;
@@ -4119,6 +4128,29 @@ fn apply_want(
     }
     entry.status = CapStatus::Learned;
     None
+}
+
+/// Whether a container's last OOM is still unexplained, so it should be profiled
+/// again at the ceiling rather than climb towards its need one OOM at a time.
+///
+/// The OOM must be among the container's last [`RECENT_OOM_RUNS`] samples, and no
+/// run since may have measured a peak above the cap it was killed at (its
+/// censored sample is that cap × [`OOM_BUMP`]). Such a peak is the measurement
+/// the profiling run exists to take: the window then holds it, and the cap is
+/// learned from it again. A window of small peaks says nothing about the run that
+/// was killed: a job whose earlier runs skipped their heavy steps learns a cap
+/// near the floor, and bumping that by a factor per OOM cost one failed run per
+/// step of the climb.
+fn reprofiles(peaks: &VecDeque<u64>, censored: &VecDeque<bool>) -> bool {
+    let mut since = 0u64;
+    let newest_first = peaks.iter().rev().zip(censored.iter().rev());
+    for (peak, oom) in newest_first.take(RECENT_OOM_RUNS) {
+        if *oom {
+            return since as f64 * OOM_BUMP <= *peak as f64;
+        }
+        since = since.max(*peak);
+    }
+    false
 }
 
 /// Recompute a class's caps from its windows as they stand, outside a live run
@@ -4409,6 +4441,19 @@ fn sample_for(measured: Option<u64>, oom: bool, cap: u64) -> Option<u64> {
         Some(measured.unwrap_or(0).max((cap as f64 * OOM_BUMP) as u64))
     } else {
         measured
+    }
+}
+
+/// The sample a replayed outcome line stands for: what [`sample_for`] learned
+/// from the run when it ended. A censored line that records the limit its
+/// container ran under is bumped from that limit, as the live run was. A line
+/// without one, written before the limit was recorded, replays its raw peak: a
+/// lower bound below the cap the job was killed at, so a restart that replayed
+/// raw peaks undid each OOM's bump and the cap climbed by the margin alone.
+pub fn replayed_sample(peak: Option<u64>, oom: bool, limit: Option<u64>) -> Option<u64> {
+    match limit {
+        Some(cap) if oom => sample_for(peak, true, cap),
+        _ => peak,
     }
 }
 
@@ -6176,7 +6221,11 @@ mod tests {
         // OOM is then evidence of a peak ≥ *that* ceiling; censoring at the class's
         // own cap would "learn" a value the job has already been shown to exceed,
         // and the very next run would OOM again.
-        let lim = Limiter::new(cfg(), &HashMap::new());
+        // A ceiling below the 2700 learned here, so the profiling run an OOM
+        // under the ceiling buys does not hide the figure this test is about.
+        let mut c = cfg();
+        c.profiling_cap_mib = 2048;
+        let lim = Limiter::new(c, &HashMap::new());
         lim.mem_total_mib.store(40960, Ordering::SeqCst);
         lim.recompute_budget();
         let k = "repo::1::light";
@@ -6462,6 +6511,152 @@ mod tests {
         // 4090 × margin 1.5 = 6135: past the ceiling, under the 10240 threshold.
         assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 6135);
         assert_eq!(lim.snapshot().classes[0].status, CapStatus::Learned);
+    }
+
+    // --- an OOM below the profiling ceiling profiles the job again -----------
+
+    /// A run of a class that runs without a daemon: its runner peaked at `peak`
+    /// under a `limit` MiB cap, and was OOM-killed there if `oom`.
+    fn runner_run(peak: u64, limit: u64, oom: bool) -> RunReport {
+        RunReport {
+            job_ok: !oom,
+            oom_runner: oom,
+            runner_peak_mib: Some(peak),
+            applied_runner_mib: limit,
+            dind: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// Run a job that needs `need` MiB until it passes, each run at the cap the
+    /// class holds then, and return the caps of the runs that were OOM-killed.
+    fn killed_caps_until_it_passes(lim: &Limiter, k: &str, need: u64) -> Vec<u64> {
+        let mut killed = Vec::new();
+        for _ in 0..10 {
+            let cap = lim.limits_for(k, false).0.runner.memory_mib;
+            if need <= cap {
+                lim.record_run(k, "core", &runner_run(need, cap, false));
+                return killed;
+            }
+            killed.push(cap);
+            lim.record_run(k, "core", &runner_run(cap - 1, cap, true));
+        }
+        panic!("still killed after 10 runs, at {killed:?}");
+    }
+
+    /// The defaults' margin and window over the test ceiling of 4096 MiB.
+    fn default_learning() -> AutoLimitConfig {
+        let mut c = cfg();
+        c.margin = 1.4;
+        c.window = 20;
+        c
+    }
+
+    #[test]
+    fn a_class_learned_from_light_runs_climbs_out_of_an_oom_in_one_step() {
+        // A watched repo's job skipped its heavy steps on its first two runs (peaks
+        // near 100 MiB), so it learned the 256 MiB floor. The first run that built
+        // was killed there, and every OOM after it bumped the cap by OOM_BUMP ×
+        // margin: killed at 256, 538 and 752 MiB, about six failed runs short of
+        // the few GiB a build needs. Profiling it again at the ceiling measures the
+        // need on the next run.
+        let lim = budgeted(default_learning(), 20480); // ceiling 4096, threshold 10240
+        let k = "owner/demo::1::core";
+        lim.record_run(k, "core", &runner_run(106, 4096, false));
+        lim.record_run(k, "core", &runner_run(112, 4096, false));
+        assert_eq!(lim.limits_for(k, false).0.runner.memory_mib, 256);
+
+        assert_eq!(killed_caps_until_it_passes(&lim, k, 3000), vec![256]);
+        // The measured 3000 × margin 1.4 is learned; the OOM in the window lets it
+        // past the ceiling (ADR-0053).
+        assert_eq!(lim.limits_for(k, false).0.runner.memory_mib, 4200);
+        let snap = lim.snapshot();
+        assert_eq!(snap.classes[0].status, CapStatus::Learned);
+        assert!(snap.oom_held.is_empty());
+    }
+
+    #[test]
+    fn a_job_that_outgrows_the_ceiling_too_fails_twice_not_six_times() {
+        // Profiled at the ceiling and killed there: ADR-0053 grows it on the next run.
+        let lim = budgeted(default_learning(), 20480);
+        let k = "owner/demo::1::core";
+        lim.record_run(k, "core", &runner_run(106, 4096, false));
+        assert_eq!(killed_caps_until_it_passes(&lim, k, 6000), vec![256, 4096]);
+    }
+
+    #[test]
+    fn a_light_run_after_the_oom_keeps_the_ceiling_until_the_need_is_measured() {
+        // A run that skips the heavy steps again measures nothing about the one
+        // that was killed, so it does not drop the cap back to the floor.
+        let lim = budgeted(default_learning(), 20480);
+        let k = "owner/demo::1::core";
+        lim.record_run(k, "core", &runner_run(106, 4096, false));
+        lim.record_run(k, "core", &runner_run(250, 256, true));
+        for _ in 0..RECENT_OOM_RUNS - 1 {
+            lim.record_run(k, "core", &runner_run(110, 4096, false));
+            assert_eq!(lim.limits_for(k, false).0.runner.memory_mib, 4096);
+        }
+        // RECENT_OOM_RUNS runs later the OOM is history: the bumped sample rules.
+        lim.record_run(k, "core", &runner_run(110, 4096, false));
+        assert_eq!(lim.limits_for(k, false).0.runner.memory_mib, 538);
+    }
+
+    #[test]
+    fn a_dind_killed_below_the_ceiling_is_profiled_again_and_then_learned() {
+        let lim = budgeted(default_learning(), 20480);
+        let k = "owner/demo::1::e2e";
+        lim.record_run(k, "e2e", &report(1000, 100));
+        assert_eq!(lim.limits_for(k, true).0.dind.memory_mib, 256);
+        lim.record_run(
+            k,
+            "e2e",
+            &RunReport {
+                applied_dind_mib: 256,
+                ..oom_run(false, true, 1000, 250)
+            },
+        );
+        let (limits, _) = lim.limits_for(k, true);
+        assert_eq!(limits.dind.memory_mib, 4096);
+        assert_eq!(
+            limits.runner.memory_mib, 1400,
+            "the runner is not dragged up"
+        );
+        // The profiling run measures 300, above the 256 it was killed at.
+        lim.record_run(k, "e2e", &report(1000, 300));
+        // max(the bumped 384, 300) × margin 1.4.
+        assert_eq!(lim.limits_for(k, true).0.dind.memory_mib, 538);
+    }
+
+    #[test]
+    fn a_restart_keeps_an_oom_bumped_and_profiles_the_class_again() {
+        // The same history replayed after a restart. Raw peaks replayed as the
+        // censored samples undid every bump: 537 × margin gave the 752 MiB cap the
+        // job was killed at next. Bumped from the recorded limit, the replay learns
+        // what the live runs learned, and the last OOM still sends the class to
+        // the ceiling.
+        assert_eq!(replayed_sample(Some(537), true, Some(538)), Some(807));
+        assert_eq!(replayed_sample(Some(537), true, None), Some(537));
+        assert_eq!(replayed_sample(Some(537), false, Some(538)), Some(537));
+        assert_eq!(replayed_sample(None, true, Some(538)), Some(807));
+        assert_eq!(replayed_sample(None, false, Some(538)), None);
+
+        for limits in [[None; 3], [Some(256), Some(538), Some(752)]] {
+            let lim = Limiter::new(default_learning(), &HashMap::new());
+            let k = "owner/demo::1::core";
+            lim.seed_censored(k, "core", (Some(106), false), (None, false));
+            lim.seed_censored(k, "core", (Some(112), false), (None, false));
+            for (peak, limit) in [224, 537, 752].into_iter().zip(limits) {
+                let sample = replayed_sample(Some(peak), true, limit);
+                lim.seed_censored(k, "core", (sample, true), (None, false));
+            }
+            lim.mem_total_mib.store(20480 + 2048, Ordering::SeqCst);
+            lim.recompute_budget();
+            assert_eq!(
+                lim.limits_for(k, false).0.runner.memory_mib,
+                4096,
+                "limits {limits:?}"
+            );
+        }
     }
 
     #[test]
