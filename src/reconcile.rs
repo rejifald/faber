@@ -40,7 +40,8 @@ use crate::host;
 use crate::image::{VariantCache, VariantDisk};
 use crate::instance::{self, PeerView, Peers};
 use crate::limiter::{
-    class_key, fmt_cores, Limiter, LimiterView, Pause, Rank, Reservation, VmRun, WaitView,
+    class_key, fmt_cores, replayed_sample, Limiter, LimiterView, Pause, Rank, Reservation, VmRun,
+    WaitView,
 };
 use crate::needs;
 use crate::parking::{Parked, Parking, NOT_PARKED};
@@ -7843,12 +7844,9 @@ fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
             .clone()
             .unwrap_or_else(|| o.class.replace("::", " · "));
         let (oom_runner, oom_dind) = o.censored();
-        limiter.seed_censored(
-            &o.class,
-            &label,
-            (o.mem_peak_runner_mib, oom_runner),
-            (o.mem_peak_dind_mib, oom_dind),
-        );
+        let runner = replayed_sample(o.mem_peak_runner_mib, oom_runner, o.mem_limit_runner_mib);
+        let dind = replayed_sample(o.mem_peak_dind_mib, oom_dind, o.mem_limit_dind_mib);
+        limiter.seed_censored(&o.class, &label, (runner, oom_runner), (dind, oom_dind));
         limiter.seed_cpu(
             &o.class,
             &label,

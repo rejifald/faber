@@ -778,6 +778,12 @@ pub struct OutcomeReplay {
     pub oom_runner: Option<bool>,
     #[serde(default)]
     pub oom_dind: Option<bool>,
+    /// The memory limit each container ran under, so a censored sample replays
+    /// bumped from it as the live run learned it. Absent on older lines.
+    #[serde(default)]
+    pub mem_limit_runner_mib: Option<u64>,
+    #[serde(default)]
+    pub mem_limit_dind_mib: Option<u64>,
     /// The CPU learning inputs (ADR-0019). Absent on lines older than the fields.
     #[serde(default)]
     pub cpu_peak_runner_mcpu: Option<u64>,
@@ -927,6 +933,10 @@ struct RawLine {
     #[serde(default)]
     oom_dind: Option<bool>,
     #[serde(default)]
+    mem_limit_runner_mib: Option<u64>,
+    #[serde(default)]
+    mem_limit_dind_mib: Option<u64>,
+    #[serde(default)]
     cpu_peak_runner_mcpu: Option<u64>,
     #[serde(default)]
     cpu_peak_dind_mcpu: Option<u64>,
@@ -1056,6 +1066,8 @@ impl Audit {
                     oom: r.oom,
                     oom_runner: r.oom_runner,
                     oom_dind: r.oom_dind,
+                    mem_limit_runner_mib: r.mem_limit_runner_mib,
+                    mem_limit_dind_mib: r.mem_limit_dind_mib,
                     cpu_peak_runner_mcpu: r.cpu_peak_runner_mcpu,
                     cpu_peak_dind_mcpu: r.cpu_peak_dind_mcpu,
                     cpu_throttled_runner: r.cpu_throttled_runner,
@@ -1551,6 +1563,33 @@ mod tests {
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].mem_peak_runner_mib, Some(700));
         assert_eq!(replayed[1].mem_peak_runner_mib, Some(900));
+    }
+
+    #[test]
+    fn replay_reads_the_limit_each_container_ran_under() {
+        // The limit a censored sample is bumped from; a line older than the field
+        // replays without one.
+        let dir = TempDir::new();
+        let audit = Audit::at(dir.path.join("audit.jsonl"));
+        let new = r#"{"ts_ms":2,"kind":"outcome","job_id":4,"class":"o/r::1::build","mem_peak_runner_mib":500,"oom_runner":true,"mem_limit_runner_mib":512,"mem_limit_dind_mib":256}"#;
+        let old = r#"{"ts_ms":1,"kind":"outcome","job_id":3,"class":"o/r::1::build","mem_peak_runner_mib":500,"oom_runner":true}"#;
+        std::fs::write(&audit.path, format!("{old}\n{new}\n")).unwrap();
+        let replayed = audit.replay_outcomes();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(
+            (
+                replayed[0].mem_limit_runner_mib,
+                replayed[0].mem_limit_dind_mib
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            (
+                replayed[1].mem_limit_runner_mib,
+                replayed[1].mem_limit_dind_mib
+            ),
+            (Some(512), Some(256))
+        );
     }
 
     #[tokio::test]
