@@ -171,7 +171,8 @@ to meet the job** across runs:
 - **Margin** — cap = observed peak × `margin` (~1.4), so "a bit heavier than usual"
   is already inside.
 - **Learning** — the cap tracks the job's own recent history (below).
-- **Force-bump** — an actual OOM immediately raises that class's cap.
+- **Force-bump** — an actual OOM immediately raises that class's cap, to the
+  profiling ceiling at once when it was killed below it.
 
 The trade accepted: a job that spikes above its learned cap on a single anomalous
 run dies that run (then the cap adjusts) — a contained, predictable failure bought
@@ -244,6 +245,22 @@ profile it: run at a **generous bounded ceiling** and read the real peak.
 - A class that genuinely needs more than the ceiling OOMs → force-bump. So
   profiling and force-bump are **one mechanism from two directions**: profiling
   learns the peak *under* the ceiling, force-bump learns it *at* the ceiling.
+- **An OOM below the ceiling profiles the container again.** Its next runs get
+  the ceiling, as a new class would, until one of them measures a peak above the
+  cap it was killed at, or the OOM is no longer among its last 5 runs
+  (`RECENT_OOM_RUNS`). Bumping the learned cap instead climbs by `OOM_BUMP ×
+  margin` per OOM, one failed run per step. That is slow from a cap learned off
+  runs that did far less work than the job does now, such as runs that skipped
+  their heavy steps: from the 256 MiB floor it took four failed runs to reach
+  about 3 GiB, and a restart (below) slowed it further. A light run in between
+  measures nothing about the killed one, so it does not end the profiling. A job
+  that needs more than the ceiling is killed there once more, and ADR-0053
+  grows it.
+- **A restart keeps each OOM's bump.** The outcome line records the limit each
+  container ran under (`mem_limit_runner_mib`, `mem_limit_dind_mib`), and the
+  startup replay bumps a censored sample from it as the live run did. A line
+  without the limit replays its raw peak, a lower bound under the cap it was
+  killed at, so after a restart that cap rose by the margin alone.
 - First-ever rollout has a one-time dip (everything profiles ~2-at-a-time until
   each class has run once), then self-heals. No bootstrap is possible — the old
   audit recorded duration, never memory. Best-fit admission softens it: once a
@@ -869,7 +886,7 @@ store to keep coherent, and caps become **auditable** — "why is this class at
 | `margin` | 1.4 | rolling-max → cap |
 | `escalation_frac` | 0.5 | of budget; auto-apply → warn+hold above |
 | `window` | 20 | runs per class |
-| force-bump step | ×1.5 (→ ceiling → warn) | OOM is censored at the cap |
+| force-bump step | ×1.5 (→ ceiling → warn) | OOM is censored at the cap; below the ceiling, the next runs get the ceiling |
 | `native_concurrency` | 2 | non-budgeted |
 | `reserve` | `"max"` | `"p75"` debits the typical peak (ADR-0033); restart-applied |
 | Gate 2 re-probe | 5–10 s | admission memory-tick |
