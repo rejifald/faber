@@ -188,3 +188,25 @@ To validate on the two-machine deployment (both watching the same repos, one wit
    offset (or, later, having each instance advertise its parked claims).
 
 _Live results: pending — to be recorded here after the two-machine rollout._
+
+## Amendment (2026-12-11): the scan lists runs of any status
+
+Demand is weighed only over jobs the scan sees, and the scan listed a repo's runs
+by run-level status `queued` and `in_progress` alone. GitHub can list a run under
+another status (`pending`, `waiting`, `requested`) while its jobs are `queued`; such
+a run was never seen, no decision or fault was written, and its jobs waited until
+GitHub cancelled the run after 24 hours. Two changes:
+
+- **Backstop listing.** Every scan of a repo also lists the runs created in the
+  last 24 hours, whatever their status (the listing [ADR-0059](0059-the-gate-runs-again-when-a-job-starts.md) §2
+  uses, cut to the hour so ETag caching answers repeats with an unbilled `304`).
+  Runs already listed by status are dropped, as are `completed` runs, which cost no
+  jobs fetch. The rest are judged through the same route, gate and demand
+  accounting. It runs every cycle, not on a slower cadence: a slower one would
+  let the per-job dedup state be pruned between runs of it. A failure of this
+  listing is its own `backstop_scan` fault and never costs the status listings.
+- **Loud failure.** A job routed to a profile that GitHub has reported `queued`
+  for more than 10 minutes, with no claim and no recorded verdict or throttle
+  state, is a `stale_queued` fault naming the repo, run and job (up to three, then
+  a count). It uses the existing fault feed: recorded when it starts, and again
+  when it clears.
