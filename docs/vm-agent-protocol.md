@@ -381,8 +381,10 @@ keys again:
 
 The tools disk must be usable by `runner`, not only by root: launchd runs
 `runner-exec` from it as `runner`, and `runner-exec` reads the manifest and the
-tarball there. faber builds the disk with `hdiutil create -srcfolder` as
-`_faber`, which stamps `_faber`'s uid and gid on every file and gives the
+tarball there. faber builds the disk as `_faber` (`src/vm/hfs_volume.rs`: a
+blank HFS+ image, mounted with owners honoured on a private directory, filled
+with `ditto`, never through `hdiutil create -srcfolder`'s scratch mount under
+`/Volumes`), which leaves `_faber`'s uid and gid on every file and gives the
 volume's root its source folder's mode, and the bootstrap mounts it with owners
 honoured. So `runner` gets only the "other" bits, and faber writes the folder
 0755, the agent 0555 and the tarball and manifest 0444 (`src/vm/tools_disk.rs`,

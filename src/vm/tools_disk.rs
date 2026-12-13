@@ -404,53 +404,17 @@ impl Download for ReqwestDownload {
     }
 }
 
-/// The production [`DiskBuilder`]: `hdiutil` on macOS.
-///
-/// `-format UDTO` writes a raw (DVD/CD-master) image, which Virtualization.framework
-/// attaches as a block device directly; the compressed and sparse formats it
-/// cannot. `hdiutil` appends `.cdr` to the name it is given, so the output is
-/// renamed onto `out` afterwards. On Linux there is no `hdiutil` and the build
+/// The production [`DiskBuilder`]: `hdiutil` on macOS, through
+/// [`super::hfs_volume::build_volume`], which writes a raw GPT/HFS+ image that
+/// Virtualization.framework attaches as a block device directly (the compressed
+/// and sparse formats it cannot). On Linux there is no `hdiutil` and the build
 /// fails at run time, which is the right answer: there are no macOS VMs there.
 pub struct Hdiutil;
 
-/// The `hdiutil` output base and the `.cdr` file it writes for `out`.
-///
-/// `out` is `<name>.img`; `hdiutil` is given `<name>` and appends `.cdr`. The
-/// name contains dots (`runner-2.330.0-agent-0.4.0-…`), so the `.cdr` path is
-/// built by appending, never with `with_extension`, which would replace the
-/// final dotted segment.
-fn hdiutil_paths(out: &Path) -> (PathBuf, PathBuf) {
-    let base = out.with_extension("");
-    let mut cdr = base.clone().into_os_string();
-    cdr.push(".cdr");
-    (base, PathBuf::from(cdr))
-}
-
 impl DiskBuilder for Hdiutil {
     async fn build(&self, src_dir: &Path, out: &Path) -> anyhow::Result<()> {
-        build_volume(src_dir, out, VOLUME_NAME).await
+        super::hfs_volume::build_volume(src_dir, out, VOLUME_NAME).await
     }
-}
-
-/// A raw HFS+ image of `src_dir`'s contents at exactly `out` (`<name>.img`), its
-/// volume named `volname`. The runner's tools disk is the one volume faber's
-/// guests mount by that name; the golden build's setup disk is another
-/// (ADR-0049). The child is killed if this future is dropped.
-pub async fn build_volume(src_dir: &Path, out: &Path, volname: &str) -> anyhow::Result<()> {
-    let (base, cdr) = hdiutil_paths(out);
-    let status = tokio::process::Command::new("/usr/bin/hdiutil")
-        .kill_on_drop(true)
-        .arg("create")
-        .arg("-quiet")
-        .arg("-srcfolder")
-        .arg(src_dir)
-        .args(["-volname", volname, "-fs", "HFS+", "-format", "UDTO", "-ov"])
-        .arg(&base)
-        .status()
-        .await?;
-    anyhow::ensure!(status.success(), "hdiutil exited with {status}");
-    tokio::fs::rename(&cdr, out).await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -686,16 +650,16 @@ pub fn check_not_writable_by_others(path: &Path) -> Result<(), ToolsDiskError> {
     Ok(())
 }
 
-/// Make the staged tree what `runner` in the guest can use. `hdiutil create
-/// -srcfolder`, run as `_faber`, stamps `_faber`'s uid and gid on every file and
-/// gives the volume's root the source folder's own mode, and the guest's
-/// bootstrap mounts it with owners honoured. So `runner`, another uid in another
-/// directory, gets only the "other" bits: the root must be searchable and every
-/// file readable by other, whatever the daemon's umask (027) left. Before this,
-/// the root was 0700 and the tarball and manifest 0640, so launchd could not even
-/// run `runner-exec` from the disk: the hand-off waits 60 s for it to connect,
-/// which matches the `start_failed` about a minute in that the first macOS jobs
-/// showed.
+/// Make the staged tree what `runner` in the guest can use. The build
+/// ([`super::hfs_volume`]), run as `_faber`, copies every file in as
+/// `_faber`'s, with its own mode, and gives the volume's root the source
+/// folder's mode, and the guest's bootstrap mounts it with owners honoured. So
+/// `runner`, another uid in another directory, gets only the "other" bits: the
+/// root must be searchable and every file readable by other, whatever the
+/// daemon's umask (027) left. Before this, the root was 0700 and the tarball and
+/// manifest 0640, so launchd could not even run `runner-exec` from the disk:
+/// the hand-off waits 60 s for it to connect, which matches the `start_failed`
+/// about a minute in that the first macOS jobs showed.
 /// The staging directory above `src` stays 0700 on the host.
 fn guest_readable(src: &Path, tarball: &str) -> std::io::Result<()> {
     set_mode(src, 0o755)?;
@@ -1520,20 +1484,6 @@ mod tests {
             assert!(n.as_str().len() <= MAX_NAME_LEN, "{n:?}");
             assert!(n.as_str().ends_with(&format!("-l{layout}")));
         }
-    }
-
-    #[test]
-    fn the_hdiutil_cdr_path_appends_to_the_dotted_name() {
-        let out = Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234.img");
-        let (base, cdr) = hdiutil_paths(out);
-        assert_eq!(
-            base,
-            Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234")
-        );
-        assert_eq!(
-            cdr,
-            Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234.cdr")
-        );
     }
 
     #[test]
