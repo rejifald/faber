@@ -11,8 +11,8 @@ owner: rejifald
 ## Status
 
 proposed (2026-12-15), for [rejifald/faber#202](https://github.com/rejifald/faber/issues/202).
-The owner chooses among the options in *Decisions for the owner*; the rest of this ADR is
-the design those choices plug into.
+The owner took the two decisions it left open on 2026-12-15 (*Decisions taken*): a learned
+limit of 4× p90 with a 20-minute floor, and no repo key.
 
 Every statement below about faber's code was checked against `main` at
 `66dcb19eb5d815ab0da6b605c0b1addfebf3ca55`.
@@ -22,8 +22,7 @@ It adds a per-job run limit beside the runner lifetime cap that
 cap stays as the last backstop. It learns from the job times
 [ADR-0056](0056-a-run-records-where-its-time-and-resources-went.md) records. It amends
 [ADR-0003](0003-auto-retry-faber-caused-failures.md): a job stopped by this limit has
-failed by itself, and faber does not retry it. Under options 1 and 2 of decision B it would
-also amend [ADR-0001](0001-runner-image-dependency-drift-detection.md).
+failed by itself, and faber does not retry it.
 
 ## Context
 
@@ -148,7 +147,7 @@ limit = clamp(multiplier × p90(job time of the last 100 runs that ended by them
               floor, runner lifetime cap)
 ```
 
-with the multiplier and floor of decision A.
+with `multiplier = 4` and `floor = 20 minutes` by default (decision A).
 
 - **A run that ended by itself** is an `outcome` whose end is `exited` (`EndKind::Clean`)
   and that has both job times. A job whose tests failed counts: its time is real. A run
@@ -174,18 +173,7 @@ with the multiplier and floor of decision A.
    memory and CPU pins (`pinned_caps`, `src/config.rs:4743`) and set live through
    `POST /api/pin` (`src/web.rs:141`), which gains a run-limit field. `0` means no run
    limit for that class, only the cap.
-2. **The repo, per job name**, in its `.faber/config.toml`, only if decision B allows it:
-
-   ```toml
-   [run_limit]
-   "e2e" = 120           # minutes; matches "e2e" and its matrix legs "e2e (1)" …
-   "release" = 60
-   ```
-
-   That file is read at the job's head ref (`src/config.rs:3272`), so a pull request can
-   change it. It may therefore never widen what the operator bounds: a value above the
-   lifetime cap is clamped to the cap, and a warning names the repo.
-3. **The operator, host-wide**, in `config.toml`:
+2. **The operator, host-wide**, in `config.toml`:
 
    ```toml
    [run_limit]
@@ -198,7 +186,7 @@ with the multiplier and floor of decision A.
 A workflow's own `timeout-minutes` is not read. GitHub enforces it itself, and it can only
 stop a job earlier than faber would. Reading it would also need the workflow file and a
 mapping from GitHub's job names back to workflow job keys across matrix legs, which the
-jobs API does not give.
+jobs API does not give. A repo cannot set its own limit (decision B).
 
 ### 4. Stopping a job, and saying so
 
@@ -248,11 +236,14 @@ and `[gate]` (ADR-0014) already use:
 - **Making `enforce` the default for an absent key** is a later change with its own release
   notes. It is not part of this ADR.
 
-## Decisions for the owner
+## Decisions taken
 
-Neither of these is decided. Each lists its options and what each costs.
+The owner took both on 2026-12-15. Each keeps the options it was chosen from, with what each
+costs.
 
 ### A. The default multiplier and floor
+
+**Taken: option 2, 4× p90 with a 20-minute floor.**
 
 The replay in *Context* sets the trade-off: a lower bar frees a hung slot sooner and stops
 more jobs that would have finished. A job stopped wrongly fails and is not retried, so
@@ -260,7 +251,7 @@ someone has to re-run it by hand.
 
 1. **3× p90, 15-minute floor (the draft in #202).** A hung two-minute job is stopped after
    15 minutes. On the replay, about 1 run in 750 that would have finished is stopped.
-2. **4× p90, 20-minute floor (recommended).** A hung two-minute job is stopped after 20
+2. **4× p90, 20-minute floor (taken).** A hung two-minute job is stopped after 20
    minutes, still about a ninth of the cap. On the replay, about 1 run in 2,300 is stopped
    wrongly, a third of option 1's rate.
 3. **5× p90, 20-minute floor.** About 1 run in 4,500 on the replay. It frees a slot later
@@ -271,6 +262,8 @@ All three are config values (`multiplier`, `floor_mins`), so the choice is a def
 a host can change it in one line.
 
 ### B. May a repo set its own limit?
+
+**Taken: option 3, no repo key.**
 
 Options 1 and 2 share three costs:
 
@@ -294,7 +287,7 @@ Options 1 and 2 share three costs:
 2. **Lower only.** A pull request can only make its jobs stop sooner, which no repo can use
    to hurt the host. A repo whose job legitimately got slower has to wait for the operator
    to pin it, or for its history to catch up.
-3. **No repo key (recommended).** Only the operator's pin and the host settings. Nothing
+3. **No repo key (taken).** Only the operator's pin and the host settings. Nothing
    changes in `RepoConfig` or ADR-0001, and no read is added. A repo that wants a different
    limit asks the operator, and a sudden slowdown shows in `observe` before any host
    enforces. Option 1 or 2 can still follow later, if operators keep pinning limits for
@@ -306,8 +299,8 @@ Options 1 and 2 share three costs:
   scarce: a host's macOS VM slots, and memory-gated Docker admission.
 - Hangs are no longer retried. Failures faber caused still are.
 - A class that suddenly gets much slower can be stopped until its history catches up, or
-  until its limit is raised by the operator (or by the repo, under decision B). Gradual growth raises the p90 itself, so
-  only a sudden jump is at risk, and `observe` shows it before any host enforces.
+  until the operator pins a higher limit. Gradual growth raises the p90 itself, so only a
+  sudden jump is at risk, and `observe` shows it before any host enforces.
 - The limit needs job times, which only outcome lines written since ADR-0056 carry. A
   class whose older runs lack them stays unprofiled until 20 new runs land.
 - Learning ignores runs the limit stopped, so a class whose every run hangs never gets a
