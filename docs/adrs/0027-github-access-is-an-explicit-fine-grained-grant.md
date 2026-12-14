@@ -10,6 +10,11 @@ owner: rejifald
 
 ## Status
 
+**Amended 2026-12-14 by
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
+(proposed). ADR-0028's phase 2 is withdrawn, so replacing the token keeps needing `sudo`;
+the tray app gets no Touch ID path for it.
+
 **Amended 2026-10-09 by
 [ADR-0031](0031-releases-are-signed-by-github-from-a-fresh-public-repository.md).**
 The cut release is the first release of a public repository, so the updater reads
