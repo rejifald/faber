@@ -1069,7 +1069,7 @@ const PROFILE_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Docker only. Point jobs at the pull-through mirror while it is healthy: it joins \
              the job's network as faber-mirror and the job gets $FABER_MIRROR. Needs a [mirror] \
-             section in config.toml (docs/mirrors.md).",
+             section in config.toml (guide/mirrors.md).",
         ),
         ..f("mirror", "Pull-through mirror", "bool")
     },
@@ -1528,7 +1528,7 @@ mod tests {
             ("host.revive_unable_to_start_secs", "ignored since ADR-0026"),
         ];
         // Sections whose presence is their switch, edited in config.toml by hand
-        // (docs/mirrors.md). A form field for one of their keys would create the
+        // (guide/mirrors.md). A form field for one of their keys would create the
         // section, and so turn the feature on, the first time any form is saved
         // with that field blank. A save keeps them as they are: the form starts
         // from the whole config.

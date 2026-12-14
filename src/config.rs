@@ -19,7 +19,7 @@
 //! denied_actors  = ["dependabot[bot]"]
 //!
 //! # Autolimiter — memory-budget admission for Docker jobs (all keys optional).
-//! # See docs/autolimiter.md. Concurrency is emergent from the budget.
+//! # See guide/autolimiter.md. Concurrency is emergent from the budget.
 //! # `native_concurrency` is still accepted and shown, but limits nothing: the
 //! # native backend it counted is gone (ADR-0052).
 //! [autolimit]
@@ -190,13 +190,13 @@
 //! AWS_SECRET_ACCESS_KEY = "{secret}"  # DOCKER_*... Buckets are the job's to create,
 //! AWS_REGION = "us-east-1"            # public ones too (ADR-0062).
 //!
-//! # The pull-through mirror jobs fetch through (docs/mirrors.md). The section is
+//! # The pull-through mirror jobs fetch through (guide/mirrors.md). The section is
 //! # the switch: absent, faber makes no Docker call for it at all. Present, faber
 //! # runs one `faber-mirror` container (image `faber-mirror:<faber version>`,
 //! # built by deploy/build-mirror-image.sh) and profiles with `mirror = true`
 //! # are pointed at it while it is healthy. Applies on restart. `[mirror.lfs]`
 //! # holds faber's GitHub token on the Docker engine, so like `git_mirror` it is
-//! # refused while a docker profile grants dind (docs/git-mirror.md).
+//! # refused while a docker profile grants dind (guide/git-mirror.md).
 //! [mirror]
 //! max_size_gib = 20                   # the cache volume's limit (default 20, > 0)
 //!
@@ -296,13 +296,13 @@
 //!                             # faber writes, mount it read-only at /runner/_git
 //!                             # and export $FABER_GIT_MIRROR (ADR-0035). Default
 //!                             # false. The workflow needs one step and
-//!                             # `clean: false` on checkout: docs/git-mirror.md.
+//!                             # `clean: false` on checkout: guide/git-mirror.md.
 //!                             # Refused while any docker profile grants
 //!                             # dind: the refresh holds faber's token.
 //! mirror = true               # point jobs at the pull-through mirror while it is
 //!                             # healthy: it joins the job's network as
 //!                             # `faber-mirror`, and faber exports $FABER_MIRROR.
-//!                             # Default false; needs [mirror] (docs/mirrors.md).
+//!                             # Default false; needs [mirror] (guide/mirrors.md).
 //! drop_grants = ["192.0.2.5/32 5432/tcp"]
 //!                             # grants in /etc/faber/grants.toml this profile's
 //!                             # jobs must not have (ADR-0026). It only narrows:
@@ -352,7 +352,7 @@ const TOML_HEADER: &str = "\
 
 ";
 
-// --- autolimiter defaults (see docs/autolimiter.md) ------------------------
+// --- autolimiter defaults (see guide/autolimiter.md) ------------------------
 /// Held back from the probed VM memory as Docker-Desktop overhead + a growth
 /// cushion for co-tenant dev stacks. `budget = MemTotal − reserve`.
 pub const DEFAULT_RESERVE_MIB: u64 = 5120;
@@ -1271,7 +1271,7 @@ impl FileConfig {
 }
 
 /// `[mirror]`: the pull-through mirror service (ADR-0047,
-/// docs/mirrors.md). The section's
+/// guide/mirrors.md). The section's
 /// presence is the switch; its keys only size it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2332,7 +2332,7 @@ impl ServiceFile {
     }
 }
 
-/// What boot says about the mirror settings it will not act on (docs/mirrors.md):
+/// What boot says about the mirror settings it will not act on (guide/mirrors.md):
 /// an invalid `[mirror]`, which keeps the mirror off; `mirror = true` on a
 /// profile that cannot use it; and `mirror = true` with no `[mirror]` to point
 /// it at. Warnings, never a refusal to boot (AGENTS.md). The last one is not a
@@ -3844,7 +3844,7 @@ impl FileConfig {
             if p.mirror && p.backend != BackendKind::Docker {
                 errs.push(format!(
                     "profile '{}': mirror needs a docker backend — only a container can join \
-                     the mirror's network (docs/mirrors.md)",
+                     the mirror's network (guide/mirrors.md)",
                     p.name
                 ));
             }

@@ -2,6 +2,9 @@
 
 Instructions for coding agents. Read this before changing anything here.
 
+Installing or adopting faber for someone, rather than changing it? Follow
+[guide/install.md](guide/install.md) and its section for AI agents instead.
+
 ## Everything you write here is public
 
 Treat this repository as public. Whatever you push here is published, and git history
@@ -246,7 +249,7 @@ is published. Consequences:
   → Release, run on `main`; review the draft it leaves; Publish. `deploy/release.sh`
   can start the run, but only the owner's Publish click releases. A follower then waits
   out `[update] maturity_secs` (24 hours unless set) before installing. A build of
-  `main` put on a host between releases ([docs/manual-update.md](docs/manual-update.md))
+  `main` put on a host between releases ([guide/manual-update.md](guide/manual-update.md))
   must carry the last release's version stamp, or a follower's own updater
   replaces it with that release.
 - A follower does not hammer a release it cannot install. A refused release is held for

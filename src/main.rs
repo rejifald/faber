@@ -814,7 +814,7 @@ async fn cli() -> anyhow::Result<()> {
             }
             // The mirrors that carry faber's GitHub token stay off where a job
             // is, or was, root on the engine that would hold it
-            // (docs/git-mirror.md, "Not beside dind"). Warned and shown at every
+            // (guide/git-mirror.md, "Not beside dind"). Warned and shown at every
             // boot, never a refusal to start (AGENTS.md).
             let dind_marker = faber::mirror_beside_dind::marker_path();
             let beside_dind = faber::mirror_beside_dind::at_boot(

@@ -1,5 +1,5 @@
 //! The mirrors that carry faber's GitHub token stay off beside dind: the
-//! interim until the token leaves every VM (docs/git-mirror.md, "Not beside
+//! interim until the token leaves every VM (guide/git-mirror.md, "Not beside
 //! dind").
 //!
 //! Both put the token on the Docker engine that runs jobs. A git mirror's
@@ -64,7 +64,7 @@ pub const KINDS: [&str; 3] = [KIND_GIT_MIRROR, KIND_GIT_AUTH, KIND_MIRROR_AUTH];
 const RETRY: Duration = Duration::from_secs(60);
 
 /// Where the docs explain all of this, for the operator-facing sentences.
-const DOCS: &str = "docs/git-mirror.md, \"Not beside dind\"";
+const DOCS: &str = "guide/git-mirror.md, \"Not beside dind\"";
 
 // --- the decision (pure) ---------------------------------------------------------
 

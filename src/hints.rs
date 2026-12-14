@@ -105,7 +105,7 @@ impl Plan {
     ///
     /// The mirror counts as in use when any docker profile sets `git_mirror`
     /// and nothing holds it off. Whether a workflow carries the step that
-    /// borrows from it (docs/git-mirror.md) is not something faber can see.
+    /// borrows from it (guide/git-mirror.md) is not something faber can see.
     pub fn of(cfg: &FileConfig, beside_dind: &mirror_beside_dind::Verdict) -> Self {
         if !cfg.host.speed_hints {
             return Self::default();

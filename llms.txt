@@ -1,0 +1,21 @@
+# faber
+
+> faber runs GitHub Actions jobs on a Mac with Apple silicon that you own. For each
+> queued job it starts a fresh, single-use self-hosted runner inside a Linux VM it
+> manages, and deletes the runner when the job ends. It runs only trusted code from
+> private repositories.
+
+- [Install guide](guide/install.md): requirements, download and verify a release, setup,
+  GitHub token, runner image, routing jobs, first job, troubleshooting.
+- [For AI agents installing faber](guide/install.md#for-ai-agents): which steps an agent
+  may run, which only the person may (anything with `sudo`, the GitHub token), and the
+  rules an agent must not bend.
+- [README](README.md): what faber is, who it suits, features, safety.
+- [Operating guide](guide/operating.md): the trust boundary, the runner image,
+  configuration, updating, and diagnosing problems.
+- [Guide index](guide/README.md): every page and script for people running faber.
+
+## Optional
+
+- [Contributor rules](AGENTS.md): for agents changing faber's own code.
+- [Decision records](docs/adrs/): the reasons behind each design choice.
