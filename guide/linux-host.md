@@ -15,7 +15,7 @@ one.
   `/usr/local/bin/faber`, the daemon's own copy at `/var/lib/faber/bin/faber`,
   and `/etc/systemd/system/faber.service`, rendered from
   [`deploy/faber.service`](../deploy/faber.service). It starts at boot with
-  nobody logged in ([ADR-0025](adrs/0025-faber-runs-as-its-own-accounts.md)).
+  nobody logged in ([ADR-0025](../docs/adrs/0025-faber-runs-as-its-own-accounts.md)).
 - **Docker jobs, on the host's own Docker Engine.** Each job's runner is a fresh
   container on the host's `dockerd`, removed when the job ends. Profiles use
   `backend = "docker"`; the starter config has one, `linux-docker`, with
@@ -25,13 +25,13 @@ one.
   dashboard` and the control socket (`/var/lib/faber/control.sock`) answer you,
   and lets you read the config, the logs and the audit trail.
 - **The GitHub token, in `/etc/faber/credentials`,** readable by `_faber` alone
-  ([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
+  ([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
 
 ## What it does not do
 
 - **No VM, so job containers share the host's kernel.** On a Mac every job runs
   inside a Linux VM that faber owns, behind a network wall
-  ([ADR-0026](adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)). On Linux
+  ([ADR-0026](../docs/adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)). On Linux
   there is no VM yet: a job's container runs on the host's kernel, and a kernel
   or container-runtime escape reaches the host itself.
 - **No network wall.** Nothing limits what a job can reach on your LAN, tailnet or
@@ -59,8 +59,8 @@ trust with root on that machine. faber refuses public repositories everywhere.
 - Docker Engine: Debian's `docker.io` and `docker-cli` packages, or Docker CE.
   On Debian 13 the `docker` command is in `docker-cli`, which `docker.io` only
   recommends: install it explicitly if you install without recommends.
-- Rust and Node to build faber (see [README.md](../README.md)), or a binary
-  built elsewhere for this architecture.
+- Rust and Node to build faber (`deploy/install.sh` runs `npm ci` in `ui/` and
+  `cargo build --release`), or a binary built elsewhere for this architecture.
 
 ## Setting one up
 

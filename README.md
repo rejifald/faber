@@ -439,7 +439,7 @@ on need.
 **Does it work on Linux or Windows?**
 macOS with Apple silicon today. Running faber on a Linux machine is in progress: a
 Linux host already runs Docker jobs, but without the VM and network wall a Mac gives
-them. [docs/linux-host.md](docs/linux-host.md) says what it does and does not do.
+them. [guide/linux-host.md](guide/linux-host.md) says what it does and does not do.
 On Windows, the plan is to run faber's Linux build in a Linux VM
 ([rejifald/faber#198](https://github.com/rejifald/faber/issues/198)).
 

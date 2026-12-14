@@ -15,7 +15,7 @@
 #   cargo build --locked && scripts/linux-host-e2e.sh target/debug/faber
 #
 # Nothing in it talks to GitHub: no token is stored and no job runs, so the
-# daemon it checks is in standby. docs/linux-host.md says what this covers and
+# daemon it checks is in standby. guide/linux-host.md says what this covers and
 # what it does not.
 set -euo pipefail
 
@@ -136,7 +136,7 @@ in_operator 'faber check-config --config /var/lib/faber/config.toml' || fail "ch
 
 step "faber auth: link answers the operator, set refuses a malformed token"
 # Storing a real token needs GitHub and a token, which this run has neither of:
-# docs/linux-host.md lists it as not covered here.
+# guide/linux-host.md lists it as not covered here.
 in_operator 'faber auth link' || fail "faber auth link failed"
 if out="$(in_operator 'echo not-a-token | sudo faber auth set' 2>&1)"; then
   fail "auth set accepted a malformed token: $out"

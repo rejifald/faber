@@ -49,6 +49,9 @@ quick start builds. [The runner image](#the-runner-image) says what that image m
 
 faber runs your own code on your own Mac. It is not a sandbox for anyone else's.
 
+On a Linux host the boundary is thinner still: jobs share the host's kernel and faber's
+account is root-equivalent there ([linux-host.md](linux-host.md#what-it-does-not-do)).
+
 Two layers keep other people's code off the machine, and they are not equal:
 
 1. **Routing, in each workflow.** The `runs-on` expression in the

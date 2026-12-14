@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | ba
 
 ## Install
 
-On Linux, read [docs/linux-host.md](../docs/linux-host.md) first: what a Linux
+On Linux, read [guide/linux-host.md](../guide/linux-host.md) first: what a Linux
 host runs today, and the isolation it does not have yet.
 
 ```sh
