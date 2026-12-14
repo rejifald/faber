@@ -171,8 +171,8 @@ than reshaping the request path.
 ### 5. npm: a pull-through of the public registry
 
 - **Upstream is `registry.npmjs.org` only.** faber injects
-  `NPM_CONFIG_REGISTRY` and `YARN_NPM_REGISTRY_SERVER` pointing at the mirror.
-  pnpm and bun read the npm variable. npm's default `replace-registry-host=npmjs`
+  `NPM_CONFIG_REGISTRY`, `pnpm_config_registry` and `YARN_NPM_REGISTRY_SERVER` pointing at the mirror.
+  npm and bun read the npm variable; pnpm 11 reads only its own. npm's default `replace-registry-host=npmjs`
   rewrites the lockfile's `resolved` URLs to the configured registry, so existing
   lockfiles go through the mirror too.
 - **Anything authenticated passes through uncached.** A request carrying

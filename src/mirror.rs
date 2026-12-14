@@ -219,11 +219,16 @@ fn npm_on(p: &MirrorPolicy) -> bool {
     p.npm.is_some()
 }
 
-/// The variables that point npm, pnpm and bun (`NPM_CONFIG_REGISTRY`) and
-/// yarn berry (`YARN_NPM_REGISTRY_SERVER`) at the mirror. yarn berry also
-/// refuses plain-http registries unless their host is allowed
+/// The variables that point npm and bun (`NPM_CONFIG_REGISTRY`), pnpm 11
+/// (`pnpm_config_registry`: it no longer reads `npm_config_*` for its own
+/// settings) and yarn berry (`YARN_NPM_REGISTRY_SERVER`) at the mirror. yarn
+/// berry also refuses plain-http registries unless their host is allowed
 /// (`unsafeHttpWhitelist`), so the mirror's alias is allowed for it.
-pub const NPM_REGISTRY_VARS: &[&str] = &["NPM_CONFIG_REGISTRY", "YARN_NPM_REGISTRY_SERVER"];
+pub const NPM_REGISTRY_VARS: &[&str] = &[
+    "NPM_CONFIG_REGISTRY",
+    "pnpm_config_registry",
+    "YARN_NPM_REGISTRY_SERVER",
+];
 
 /// yarn berry's allowance for a plain-http registry host.
 pub const YARN_HTTP_ALLOW: &str = "YARN_UNSAFE_HTTP_WHITELIST";
@@ -2188,6 +2193,10 @@ mod tests {
                 (ENV.to_string(), "http://faber-mirror:7470".to_string()),
                 (
                     "NPM_CONFIG_REGISTRY".to_string(),
+                    "http://faber-mirror:7470/npm/".to_string()
+                ),
+                (
+                    "pnpm_config_registry".to_string(),
                     "http://faber-mirror:7470/npm/".to_string()
                 ),
                 (
