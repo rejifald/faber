@@ -44,6 +44,9 @@ curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | ba
 
 ## Install
 
+On Linux, read [docs/linux-host.md](../docs/linux-host.md) first: what a Linux
+host runs today, and the isolation it does not have yet.
+
 ```sh
 ./deploy/install.sh            # build target/release/faber, then hand off
                                 # to `sudo faber setup`

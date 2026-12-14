@@ -390,8 +390,11 @@ reaches only the repos you picked, with only the permissions the features you tu
 on need.
 
 **Does it work on Linux or Windows?**
-macOS with Apple silicon today. Running faber on a Linux machine is in progress;
-Windows is not planned.
+macOS with Apple silicon today. Running faber on a Linux machine is in progress: a
+Linux host already runs Docker jobs, but without the VM and network wall a Mac gives
+them. [docs/linux-host.md](docs/linux-host.md) says what it does and does not do.
+On Windows, the plan is to run faber's Linux build in a Linux VM
+([rejifald/faber#198](https://github.com/rejifald/faber/issues/198)).
 
 **How do I remove it?**
 Run `sudo faber uninstall`. It shows what it will remove and asks first. It keeps the
