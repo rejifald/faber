@@ -1,5 +1,14 @@
 # Docs
 
+New here? Read them in this order:
+
+1. [`../README.md`](../README.md): what faber is, and whether it suits you.
+2. [`install.md`](install.md): from nothing to a first job, with a check after each step.
+   Its last section is the brief for an AI agent helping someone install faber.
+3. [`operating.md`](operating.md): living with faber once it runs.
+
+Everything else:
+
 - [`adrs/`](adrs/): the decision records, one per decision, numbered in order.
 - [`design/`](design/): the design guidelines and the anatomy of each surface.
 - The other files here each describe one subsystem or procedure.

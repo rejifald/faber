@@ -2,6 +2,9 @@
 
 Instructions for coding agents. Read this before changing anything here.
 
+Installing or adopting faber for someone, rather than changing it? Follow
+[docs/install.md](docs/install.md) and its section for AI agents instead.
+
 ## Everything you write here is public
 
 Treat this repository as public. Whatever you push here is published, and git history

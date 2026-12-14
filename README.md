@@ -48,34 +48,65 @@ What it's **not** for: running CI for strangers, or replacing your CI service. f
 gives your CI a computer to run on; the pipelines themselves are still defined and run
 by your CI service (GitHub Actions, today).
 
+## Is faber for you?
+
+faber fits if most of these are true:
+
+- **Your code is in private GitHub repositories.** GitHub's own runners are free for
+  public repositories, and faber refuses public ones by default, because anyone can open
+  a pull request against them. If all your code is public, you don't need faber.
+- **You have a Mac with Apple silicon** that is on most of the day, with memory and disk
+  to spare: your desk machine, or a Mac mini in a corner.
+- **You'd rather your CI ran on hardware you own:** to stop paying for minutes, to keep
+  caches and tools on your own disk, or just to keep your builds at home.
+- **You are comfortable running a few commands in Terminal**, one of them with `sudo`.
+  The [install guide](docs/install.md) explains each one, and an AI coding agent can
+  follow it with you: it says which steps the agent may run and which are yours.
+
+faber is young and changes quickly. Expect rough edges, and read [Safety](#safety)
+before you start.
+
 ## What you need
 
-- A Mac with **Apple silicon**. faber runs your Linux jobs inside a small Linux
-  *virtual machine* (VM), a separate computer simulated in software, which it manages
-  for you.
+- A Mac with **Apple silicon**, on **macOS 15** or later. faber runs your Linux jobs
+  inside a Linux *virtual machine* (VM), a separate computer simulated in software,
+  which it manages for you. By default that VM takes 16 GiB of memory and 6 cores.
 - Admin rights on that Mac, once, for setup.
 - The [GitHub CLI](https://cli.github.com) (`gh`), signed in.
-- A few minutes while faber builds. It is built from source; the installer offers to
-  install anything missing (Xcode Command Line Tools, Rust, and Node for the menu-bar
-  app).
 - Any local Docker, only to build the runner image the first time.
+
+The [install guide](docs/install.md#before-you-start) has a command to check each of
+these.
 
 ## Quick start
 
+This is the short version. The [install guide](docs/install.md) is the same path with a
+check after every step and a table of what to do when one fails.
+
 ### 1. Install
 
-```bash
-gh repo clone rejifald/faber ~/.faber/src
-```
+Download the latest release and check that GitHub signed it:
 
 ```bash
-cd ~/.faber/src && ./install.sh
+mkdir -p ~/faber-release && cd ~/faber-release
+gh release download --repo rejifald/faber --pattern '*' --clobber
+gh attestation verify SHA256SUMS --repo rejifald/faber --bundle SHA256SUMS.sigstore.json \
+  --signer-workflow rejifald/faber/.github/workflows/release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+shasum -a 256 -c SHA256SUMS
 ```
 
-The installer asks whether you want the menu-bar app too, builds faber, and finishes
-with `sudo faber setup`. Setup shows you exactly what it is about to do and asks before
-it changes anything. After that, faber runs in the background under its own hidden
-user accounts (not yours), starts when the Mac starts, and doesn't need you logged in.
+Then set it up:
+
+```bash
+chmod +x faber-*aarch64-apple-darwin
+sudo ./faber-aarch64-apple-darwin setup
+```
+
+Setup shows you exactly what it is about to do and asks before it changes anything.
+After that, faber runs in the background under its own hidden user accounts (not
+yours), starts when the Mac starts, and doesn't need you logged in. The menu-bar app
+comes with it.
 
 ### 2. Connect it to GitHub
 
@@ -99,14 +130,15 @@ Opt a repository in by giving it the `faber` topic:
 gh repo edit owner/demo --add-topic faber
 ```
 
-Then change `runs-on` in that repo's workflow. The long expression below sends your
-own jobs to faber and keeps fork pull requests, other people's pull requests and
-Dependabot on GitHub's runners:
+Then change `runs-on` in that repo's workflow. The long expression below sends pushes,
+manual and scheduled runs, merge-queue runs and pull requests from people you trust to
+faber, and keeps everything else on GitHub's runners: fork pull requests, other people's
+pull requests, Dependabot, and events faber would refuse anyway:
 
 ```yaml
 jobs:
   test:
-    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["your-login"]'), github.event.pull_request.user.login))) || github.actor == 'dependabot[bot]') && 'ubuntu-latest' || fromJSON('["faber","docker"]') }}
+    runs-on: ${{ github.actor != 'dependabot[bot]' && (contains(fromJSON('["push","workflow_dispatch","schedule","merge_group"]'), github.event_name) || (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && contains(fromJSON('["your-login"]'), github.event.pull_request.user.login))) && fromJSON('["faber","docker"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - run: npm ci && npm test
@@ -123,7 +155,11 @@ control that image. One that works out of the box ships with faber; build it and
 it to faber's Linux VM:
 
 ```bash
-docker build -t faber-runner:local docker/runner
+gh repo clone rejifald/faber ~/faber-src -- --depth 1
+```
+
+```bash
+docker build -t faber-runner:local ~/faber-src/docker/runner
 ```
 
 ```bash
@@ -306,9 +342,9 @@ of everyone else's.
 A Mac will be able to follow new faber releases on its own. It checks that each
 release really came from this project before downloading it, waits a day before
 installing, swaps only when no job is running, and rolls back a version that won't
-start. The switch exists (`[update] enabled = true`), but no signed release has been
-published yet, so for now you update by hand, from source. The installer, run again,
-pulls the latest source and rebuilds the daemon.
+start. The switch exists (`[update] enabled = true`), and
+[docs/operating.md](docs/operating.md#updating) says whether releases install on their
+own yet. Until they do, you update by hand, from source:
 [docs/manual-update.md](docs/manual-update.md) is the full procedure: it also builds
 the VM launcher and guest agent from the same commit, and `sudo faber setup` lets
 running jobs finish before it swaps the daemon. On a set-up Mac,
@@ -399,6 +435,8 @@ images you built, because they may be your only copy.
 
 ## Going deeper
 
+- [docs/install.md](docs/install.md): the install guide, step by step, with a check
+  after each step, what to do when one fails, and a brief for an AI agent helping you.
 - [docs/operating.md](docs/operating.md): the operator's guide. Which jobs faber will
   run and the settings that change that, the runner image and what to do when GitHub
   retires its runner, network access for jobs, configuring and updating a Mac, and
