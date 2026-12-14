@@ -315,7 +315,7 @@ function hintAlarms(s: DaemonState, now: number): Alarm[] {
         'A git mirror shortens it; no run here has used one, so faber cannot say by how much. It is off: no docker profile sets ',
         { mono: 'git_mirror' },
         '. Turning it on widens trust: each refresh puts faber’s GitHub token on the Docker engine. The steps are in ',
-        { mono: 'docs/git-mirror.md' },
+        { mono: 'guide/git-mirror.md' },
         '.',
       );
     } else {
@@ -324,7 +324,7 @@ function hintAlarms(s: DaemonState, now: number): Alarm[] {
         `The git mirror shortens it, and is held off here: ${why}. ${dindUse(h, now)}The way back is `,
         { mono: 'dind = false' },
         ' on every docker profile and a fresh Linux VM disk, since a job has been root on this one. That is an operator step with risks of its own: ',
-        { mono: 'docs/git-mirror.md' },
+        { mono: 'guide/git-mirror.md' },
         ', “Turning them back on”.',
       );
       // No profile asks for the mirror yet: the steps above leave it off, and setting the key is the widening.

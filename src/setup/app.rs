@@ -6,7 +6,7 @@
 //! (`desktop/src-tauri/src/updater.rs`).
 //!
 //! - **Source.** The archive [`APP_ASSET`], a release's asset or a source
-//!   build's (`docs/manual-update.md`), found where the guest agent is: in the
+//!   build's (`guide/manual-update.md`), found where the guest agent is: in the
 //!   directory `--launcher` names, else beside the running binary, judged by
 //!   the same rule ([`super::vm_runtime`]'s `binary_source`). None there is a
 //!   warning, not a refusal.
@@ -293,7 +293,7 @@ pub fn plan_step(s: &HostState, ids: Option<(Account, Account)>) -> Option<Step>
                     "warning: no menu-bar app to install ({what}): no {APP_ASSET} in the \
                      launcher's directory. Re-run setup with the release's assets in one \
                      directory, or, for a source build, with its app archive beside the \
-                     launcher (docs/manual-update.md)"
+                     launcher (guide/manual-update.md)"
                 ),
             ))
         }
@@ -1205,7 +1205,7 @@ pub(crate) mod tests {
             let st = app_step(&s);
             assert_eq!(st.status, Status::Skipped, "{}", st.detail);
             assert!(st.detail.contains(why), "{}", st.detail);
-            assert!(st.detail.contains("docs/manual-update.md"), "{}", st.detail);
+            assert!(st.detail.contains("guide/manual-update.md"), "{}", st.detail);
         }
         let mut s = with_source();
         s.app.installed = built(501, "0.4.0", Some("0.4.0+gabc1234"));

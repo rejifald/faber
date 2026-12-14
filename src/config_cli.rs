@@ -450,7 +450,7 @@ pub fn dry_run_report(status: u16, body: &str) -> anyhow::Result<DryRun> {
 /// What a save of a Linux VM size answers: a running VM keeps its size through a
 /// daemon restart, so restarting faber does not apply it (#81).
 const LINUX_VM_SIZE_SAVED: &str = "saved; applies when the Linux VM next starts, and restarting \
-faber does not apply it: run faber drain, then faber engine stop as _faber (docs/manual-update.md, \
+faber does not apply it: run faber drain, then faber engine stop as _faber (guide/manual-update.md, \
 --restart-vm)";
 
 /// What a save's answer means, as lines to print (`Ok`) or the refusal to

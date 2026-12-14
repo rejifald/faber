@@ -5,14 +5,15 @@
 > manages, and deletes the runner when the job ends. It runs only trusted code from
 > private repositories.
 
-- [Install guide](docs/install.md): requirements, download and verify a release, setup,
+- [Install guide](guide/install.md): requirements, download and verify a release, setup,
   GitHub token, runner image, routing jobs, first job, troubleshooting.
-- [For AI agents installing faber](docs/install.md#for-ai-agents): which steps an agent
+- [For AI agents installing faber](guide/install.md#for-ai-agents): which steps an agent
   may run, which only the person may (anything with `sudo`, the GitHub token), and the
   rules an agent must not bend.
 - [README](README.md): what faber is, who it suits, features, safety.
-- [Operating guide](docs/operating.md): the trust boundary, the runner image,
+- [Operating guide](guide/operating.md): the trust boundary, the runner image,
   configuration, updating, and diagnosing problems.
+- [Guide index](guide/README.md): every page and script for people running faber.
 
 ## Optional
 

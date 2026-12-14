@@ -35,7 +35,7 @@ run for months with one of them off, and nothing tells its operator what that
 costs.
 
 The case that started this: on a builder host the git mirror was off because the
-engine had once granted dind (docs/git-mirror.md, "Not beside dind"). faber did
+engine had once granted dind (guide/git-mirror.md, "Not beside dind"). faber did
 say so, in a notice that explains why a mirror the config asks for is off. The
 notice says nothing about what checkout costs on that host, whether the dind
 grant holding the mirror off is still used, or what the way back takes. An
@@ -134,7 +134,7 @@ neutral, dismissable row is not one. The key applies on restart.
 - **The way back.** `off`: `git_mirror = true`, a trust widening that puts
   faber's token on the engine for each refresh. Held: `dind = false` on every
   docker profile and a fresh Linux VM disk, an operator step with risks of its
-  own (docs/git-mirror.md, "Turning them back on"). When no profile sets
+  own (guide/git-mirror.md, "Turning them back on"). When no profile sets
   `git_mirror` either (the hint's `asked` is false), the held row's way back
   ends with `git_mirror = true`, the trust widening, because the mirror stays
   off after the dind steps until it is set. The row says which.
@@ -179,7 +179,7 @@ heading are: today both name the one capability.
   figure from that host's own runs.
 - A hint can understate. It counts only checkout steps it can recognise by name,
   and it cannot see whether a workflow carries the step that borrows from a
-  mirror (docs/git-mirror.md). It never overstates a saving, because it states
+  mirror (guide/git-mirror.md). It never overstates a saving, because it states
   none.
 - Every new hint is a review question: does faber detect it reliably, is the
   figure this host's, does the row name what the fix accepts, and does its cause

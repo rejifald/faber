@@ -49,7 +49,7 @@ swap_recipe() {
   cat <<EOF
 
 Not handing off to "sudo faber setup": it would leave this Mac running no jobs.
-Update it by swapping the binary instead (docs/manual-update.md, "Install").
+Update it by swapping the binary instead (guide/manual-update.md, "Install").
 Drain first (step 4 there), then:
 
   D="\$HOME/Library/Application Support/faber"
@@ -59,7 +59,7 @@ Drain first (step 4 there), then:
   launchctl kickstart -k "gui/\$(id -u)/io.github.rejifald.faber"
 
 That recipe is for a host still on the per-user layout. If /etc/faber/setup.json
-exists, this host already runs as _faber: see docs/manual-update.md.
+exists, this host already runs as _faber: see guide/manual-update.md.
 To set up anyway, for testing only: sudo "$SRC_BIN" setup --before-vm-runtime
 EOF
 }

@@ -119,7 +119,7 @@ free-page reporting), so the balloon's pages read as used memory. Three of faber
 read that memory:
 
 - **Gate 2** admits only while the VM's `MemAvailable` covers the next job plus headroom
-  (`docs/autolimiter.md`, *Gate 2*; read by a probe container, `src/docker.rs`). An
+  (`guide/autolimiter.md`, *Gate 2*; read by a probe container, `src/docker.rs`). An
   inflated balloon parks every claim as `vm-memory` until it is deflated.
 - **The co-tenant reserve** is `MemTotal − MemAvailable` less faber's own containers,
   kept as a 24-hour peak (ADR-0021 §3, `src/cotenant.rs`). An inflated balloon would read
@@ -245,7 +245,7 @@ balloon pages back, but never more memory than the VM's configured size.
 - The audit log gets one `balloon` line per inflate and per deflate, with the target, the
   reason (idle, admission, runner busy, failure) and the time the deflate took. That time
   is what the admission bound in §1 is tuned from.
-- `docs/autolimiter.md` (*The machine's share*) and `docs/operating.md` ("a VM never gives
+- `guide/autolimiter.md` (*The machine's share*) and `guide/operating.md` ("a VM never gives
   memory back") gain the balloon, in the change that implements this.
 
 ### 6. With and without ADR-0065

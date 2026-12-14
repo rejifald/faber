@@ -1492,7 +1492,7 @@ fn vm_runtime_guard(s: &HostState, steps: &mut Vec<Step>) {
                 "this binary cannot give the host a runnable VM runtime ({listed}). Under \
                  {FABER_ACCOUNT} the host would run no jobs: it cannot use Docker Desktop, and \
                  there is no native backend. Update this host by swapping \
-                 the binary instead (docs/manual-update.md), or give setup the launcher \
+                 the binary instead (guide/manual-update.md), or give setup the launcher \
                  (--launcher). --before-vm-runtime sets up anyway, for testing"
             ),
         )
@@ -3148,7 +3148,7 @@ pub(crate) mod tests {
         assert_eq!(guard.status, Status::Refused);
         assert_eq!(guard.section, Section::Preflight);
         assert!(
-            guard.detail.contains("docs/manual-update.md"),
+            guard.detail.contains("guide/manual-update.md"),
             "{}",
             guard.detail
         );

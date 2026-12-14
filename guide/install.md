@@ -44,7 +44,7 @@ Also plan for:
   on top of that comes what you tell faber to leave for yourself (`keep_memory_gib`).
 - **Disk.** Images, caches and the VM's disk grow with use. faber stops starting jobs
   when free space runs low, rather than filling the disk
-  ([ADR-0024](adrs/0024-a-full-disk-stops-admission-not-docker.md)).
+  ([ADR-0024](../docs/adrs/0024-a-full-disk-stops-admission-not-docker.md)).
 - **Public repositories.** faber refuses them by default, because anyone can open a pull
   request against one. GitHub's own runners are free for public repositories, so keep
   those there.
@@ -126,7 +126,7 @@ flag it takes.
 
 faber needs a GitHub token that reaches only the repositories you pick, with only the
 permissions it uses
-([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
+([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
 
 ```bash
 faber auth link
@@ -268,7 +268,7 @@ brief. (If you are changing faber's own code instead, read
 |---|---|---|
 | Run the checks in [Before you start](#before-you-start) and report the results | you | read-only |
 | Step 1: download, verify, `chmod`, `--check-vm-runtime` | you, after asking to download | no privileges; downloading needs the person's yes |
-| Any command with `sudo`: `setup`, `auth set`, `setup --runner-image-tar`, `uninstall` | **the person** | faber's setup runs only from a terminal the person trusts with admin rights ([ADR-0025](adrs/0025-faber-runs-as-its-own-accounts.md)). Print the exact command for them; never run it yourself |
+| Any command with `sudo`: `setup`, `auth set`, `setup --runner-image-tar`, `uninstall` | **the person** | faber's setup runs only from a terminal the person trusts with admin rights ([ADR-0025](../docs/adrs/0025-faber-runs-as-its-own-accounts.md)). Print the exact command for them; never run it yourself |
 | Creating the GitHub token on github.com | **the person** | it grants access to their repositories. Run `faber auth link` and give them the link |
 | Typing the token | **the person** | it goes into the hidden prompt of `sudo faber auth set`. Never ask for it, read it, or put it in a file, a command line or the chat |
 | Step 4: `docker build` and `docker save` | you | no privileges |

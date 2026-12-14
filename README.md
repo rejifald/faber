@@ -27,6 +27,17 @@ work.
 > **Status:** faber is moving into this repository from its previous home, piece by
 > piece. Commands that use files not here yet will work once those files arrive.
 
+## Start here
+
+| You want to | Go to |
+|---|---|
+| Decide whether faber suits you | [Is faber for you?](#is-faber-for-you) |
+| Install it, step by step | [guide/install.md](guide/install.md) |
+| Have an AI agent install it with you | [guide/install.md § For AI agents](guide/install.md#for-ai-agents) |
+| Run it day to day | [guide/operating.md](guide/operating.md) |
+| See every guide and script | [guide/README.md](guide/README.md) |
+| Change faber's own code | [AGENTS.md](AGENTS.md) and [docs/](docs/README.md) |
+
 ## Why you'd want it
 
 - **It's fast.** A recent Mac usually outruns a standard GitHub-hosted runner, and
@@ -60,7 +71,7 @@ faber fits if most of these are true:
 - **You'd rather your CI ran on hardware you own:** to stop paying for minutes, to keep
   caches and tools on your own disk, or just to keep your builds at home.
 - **You are comfortable running a few commands in Terminal**, one of them with `sudo`.
-  The [install guide](docs/install.md) explains each one, and an AI coding agent can
+  The [install guide](guide/install.md) explains each one, and an AI coding agent can
   follow it with you: it says which steps the agent may run and which are yours.
 
 faber is young and changes quickly. Expect rough edges, and read [Safety](#safety)
@@ -75,12 +86,12 @@ before you start.
 - The [GitHub CLI](https://cli.github.com) (`gh`), signed in.
 - Any local Docker, only to build the runner image the first time.
 
-The [install guide](docs/install.md#before-you-start) has a command to check each of
+The [install guide](guide/install.md#before-you-start) has a command to check each of
 these.
 
 ## Quick start
 
-This is the short version. The [install guide](docs/install.md) is the same path with a
+This is the short version. The [install guide](guide/install.md) is the same path with a
 check after every step and a table of what to do when one fails.
 
 ### 1. Install
@@ -230,7 +241,7 @@ containers live inside faber's Linux VM, so jobs never run directly on your Mac.
 default they can reach the internet but not your home network or the Mac itself. If a
 job genuinely needs a machine on your network, you can open exactly one address and
 port with `sudo faber grant add`. Every Linux job on this Mac can then reach it, not
-only the job that needed it ([docs/operating.md](docs/operating.md#vm-jobs-and-the-lan)).
+only the job that needed it ([guide/operating.md](guide/operating.md#vm-jobs-and-the-lan)).
 
 ### macOS jobs in their own VM · In progress
 
@@ -343,9 +354,9 @@ A Mac will be able to follow new faber releases on its own. It checks that each
 release really came from this project before downloading it, waits a day before
 installing, swaps only when no job is running, and rolls back a version that won't
 start. The switch exists (`[update] enabled = true`), and
-[docs/operating.md](docs/operating.md#updating) says whether releases install on their
+[guide/operating.md](guide/operating.md#updating) says whether releases install on their
 own yet. Until they do, you update by hand, from source:
-[docs/manual-update.md](docs/manual-update.md) is the full procedure: it also builds
+[guide/manual-update.md](guide/manual-update.md) is the full procedure: it also builds
 the VM launcher and guest agent from the same commit, and `sudo faber setup` lets
 running jobs finish before it swaps the daemon. On a set-up Mac,
 `deploy/update-from-source.sh` does all of it in one run.
@@ -435,17 +446,19 @@ images you built, because they may be your only copy.
 
 ## Going deeper
 
-- [docs/install.md](docs/install.md): the install guide, step by step, with a check
+The [guide index](guide/README.md) lists every page and script for people running faber.
+
+- [guide/install.md](guide/install.md): the install guide, step by step, with a check
   after each step, what to do when one fails, and a brief for an AI agent helping you.
-- [docs/operating.md](docs/operating.md): the operator's guide. Which jobs faber will
+- [guide/operating.md](guide/operating.md): the operator's guide. Which jobs faber will
   run and the settings that change that, the runner image and what to do when GitHub
   retires its runner, network access for jobs, configuring and updating a Mac, and
   reading the logs when something goes wrong.
-- [docs/mirrors.md](docs/mirrors.md): the download mirror, a local cache that answers
+- [guide/mirrors.md](guide/mirrors.md): the download mirror, a local cache that answers
   Git LFS and npm downloads, and how to turn it on.
-- [docs/git-mirror.md](docs/git-mirror.md): the git mirror, a copy of each repo's
+- [guide/git-mirror.md](guide/git-mirror.md): the git mirror, a copy of each repo's
   history on your Mac, and the workflow step that lets checkout use it.
-- [docs/autolimiter.md](docs/autolimiter.md): how faber decides how many jobs fit at
+- [guide/autolimiter.md](guide/autolimiter.md): how faber decides how many jobs fit at
   once, from memory, CPU and disk, and why a job waits.
 - [docs/adrs/](docs/adrs/): the design decisions, one record each, with the reasons and
   the options turned down.

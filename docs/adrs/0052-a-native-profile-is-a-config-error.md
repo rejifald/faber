@@ -67,7 +67,7 @@ AGENTS.md says a release must not refuse to boot on a config it did not write.
 That rule protects a host that updates itself unattended. No host does yet: no
 release can install before the ADR-0031 cut, and the cut upgrades every host by
 hand. `faber check-config` runs before each install
-([manual-update.md](../manual-update.md)), and it now fails on a native profile.
+([manual-update.md](../../guide/manual-update.md)), and it now fails on a native profile.
 The operator fixes the profile where a human is looking, before the binary that
 refuses it is installed.
 
