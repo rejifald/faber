@@ -1,6 +1,12 @@
 //! The Linux VM's image (ADR-0026, "The Linux VM runs Docker Engine under the
 //! same launcher"): `sudo faber setup` builds it, so no hand step is needed.
 //!
+//! This is the macOS VM runtime's image: setup builds it on macOS only, where
+//! the VM is always arm64 (Apple silicon), so the base below is arm64 whatever
+//! architecture compiled this module. A Linux host has no faber VM yet and
+//! runs its Docker jobs on the host's own dockerd (docs/linux-host.md); a Linux
+//! VM there would pick its base by the host's architecture.
+//!
 //! - **The base** is Debian 13's `genericcloud` arm64 image, pinned here by
 //!   build, URL and SHA-512 ([`BASE`]). The pin is the trust anchor; Debian's
 //!   published `SHA512SUMS` is the cross-check the ADR asks for, and both must

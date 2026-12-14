@@ -28,8 +28,8 @@ FABER="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 
 IMAGE="faber-linux-host-e2e:debian13"
 NAME="faber-linux-host-e2e-$$"
-# A placeholder person, not anyone's real account.
-OPERATOR="operator"
+# A placeholder person, as in the setup fixtures; not anyone's real account.
+OPERATOR="owner"
 
 cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -84,6 +84,8 @@ in_root "useradd -m -s /bin/bash $OPERATOR \
   && chmod 0440 /etc/sudoers.d/$OPERATOR"
 docker exec "$NAME" mkdir -p /opt/faber
 docker cp "$REPO_DIR/deploy" "$NAME:/opt/faber/deploy"
+docker exec "$NAME" mkdir -p /opt/faber/docker
+docker cp "$REPO_DIR/docker/runner" "$NAME:/opt/faber/docker/runner"
 docker cp "$FABER" "$NAME:/opt/faber/faber"
 in_root "chown -R root:root /opt/faber && chmod 0755 /opt/faber/faber"
 
@@ -129,6 +131,18 @@ in_operator 'faber check-config --config /opt/faber/deploy/config.starter.toml' 
 in_root 'grep -q "^dind = false" /var/lib/faber/config.toml' || fail "seeded config is not the starter"
 in_operator 'faber check-config --config /var/lib/faber/config.toml' || fail "check-config refused the seeded config"
 
+step "the starter runner image builds for this host, with the legacy builder"
+# Debian's docker.io comes without buildx, so TARGETARCH is unset here: the
+# case tests/runner_dockerfile.rs guards.
+host_arch="$(in_root 'dpkg --print-architecture')"
+in_root 'DOCKER_BUILDKIT=0 docker build -q -t faber-runner:local /opt/faber/docker/runner' \
+  || fail "the runner image did not build"
+image_arch="$(in_root "docker image inspect -f '{{.Architecture}}' faber-runner:local")"
+[[ "$image_arch" == "$host_arch" ]] || fail "runner image is $image_arch on a $host_arch host"
+in_root "docker run --rm --entrypoint node faber-runner:local -p process.arch"
+in_root "docker run --rm --entrypoint /runner/bin/Runner.Listener faber-runner:local --version" \
+  || fail "the runner in the image does not run on this host"
+
 step "a re-run plans nothing and keeps the daemon up"
 in_operator 'sudo /opt/faber/faber setup --yes' || fail "re-run failed"
 in_root 'systemctl is-active faber.service' || fail "unit not active after a re-run"
@@ -140,5 +154,6 @@ in_root '! getent group _faber_operator' || fail "operator group left behind"
 in_root 'test ! -e /etc/systemd/system/faber.service' || fail "unit left behind"
 in_root '! systemctl is-active faber.service' || fail "daemon still running"
 in_root 'test ! -e /etc/faber/setup.json' || fail "setup record left behind"
+in_root 'docker image inspect faber-runner:local >/dev/null' || fail "uninstall removed the runner image"
 
 step "ok"
