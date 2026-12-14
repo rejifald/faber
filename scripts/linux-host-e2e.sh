@@ -56,9 +56,12 @@ step "build a Debian 13 image with systemd, sudo and Docker"
 docker build -q -t "$IMAGE" - <<'EOF' >/dev/null
 FROM debian:trixie
 ENV DEBIAN_FRONTEND=noninteractive
+# Debian 13 ships the docker command in docker-cli, a recommend of docker.io
+# that --no-install-recommends would otherwise leave out.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      systemd systemd-sysv dbus sudo ca-certificates docker.io procps \
+      systemd systemd-sysv dbus sudo ca-certificates procps \
+      docker.io docker-cli \
  && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
@@ -130,6 +133,17 @@ in_operator 'faber check-config --config /opt/faber/deploy/config.starter.toml' 
   || fail "check-config refused the starter"
 in_root 'grep -q "^dind = false" /var/lib/faber/config.toml' || fail "seeded config is not the starter"
 in_operator 'faber check-config --config /var/lib/faber/config.toml' || fail "check-config refused the seeded config"
+
+step "faber auth: link answers the operator, set refuses a malformed token"
+# Storing a real token needs GitHub and a token, which this run has neither of:
+# docs/linux-host.md lists it as not covered here.
+in_operator 'faber auth link' || fail "faber auth link failed"
+if out="$(in_operator 'echo not-a-token | sudo faber auth set' 2>&1)"; then
+  fail "auth set accepted a malformed token: $out"
+fi
+echo "$out"
+grep -qi 'token' <<<"$out" || fail "auth set failed for another reason: $out"
+in_root 'test -z "$(ls -A /etc/faber/credentials 2>/dev/null)"' || fail "a malformed token was stored"
 
 step "the starter runner image builds for this host, with the legacy builder"
 # Debian's docker.io comes without buildx, so TARGETARCH is unset here: the
