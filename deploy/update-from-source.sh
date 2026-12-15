@@ -4,7 +4,7 @@
 # drain, install with `faber setup`, verify.
 #
 # A set-up host ran `sudo faber setup` and runs faber as `_faber` with its VMs
-# (ADR-0025, ADR-0026). This is docs/manual-update.md's procedure for such a
+# (ADR-0025, ADR-0026). This is guide/manual-update.md's procedure for such a
 # host, end to end. The runbook stays the fallback, and says why each step is
 # there.
 #
@@ -91,7 +91,7 @@ deploy/update-from-source.sh: update this set-up Mac to a build of origin/main.
   deploy/update-from-source.sh --from DIR    install DIR's build instead of building
 
 Run it from Terminal.app as yourself. It asks for sudo once and nothing else.
-Log: ~/Library/Logs/faber-update-<date>-<time>.log. See docs/manual-update.md.
+Log: ~/Library/Logs/faber-update-<date>-<time>.log. See guide/manual-update.md.
 EOF
 }
 
@@ -111,11 +111,11 @@ while (( $# )); do
 done
 
 # --- what this script will not run on ---------------------------------------------------
-[[ "$(uname -s)" == Darwin ]] || die "macOS only: on Linux, follow docs/manual-update.md"
+[[ "$(uname -s)" == Darwin ]] || die "macOS only: on Linux, follow guide/manual-update.md"
 [[ "$(uname -m)" == arm64 ]] || die "Apple silicon only: the launcher and the app are built for arm64"
 [[ "$EUID" != 0 ]] || die "run this as yourself, not as root: it asks for sudo itself"
 [[ -f /etc/faber/setup.json ]] \
-  || die "this Mac has not been through 'sudo faber setup': see docs/manual-update.md for the per-user layout"
+  || die "this Mac has not been through 'sudo faber setup': see guide/manual-update.md for the per-user layout"
 [[ -x "$CLI" ]] || die "no faber CLI copy at $CLI: this host's setup is incomplete"
 need="git jq gh curl plutil tar"
 [[ -n "$FROM" ]] || need="$need cargo npm swiftc perl"
@@ -328,7 +328,7 @@ check_versions() {
   [[ "$vm" == "$f" && "$agent" == "$f" && "$app" == "$f" ]] \
     || die "the four versions disagree: build them together, from one stamped worktree"
   [[ "$(core "$f")" == "$VERSION" ]] \
-    || die "the build is stamped $(core "$f"), not $VERSION, the last published release (docs/manual-update.md, \"Stamp the version before you build\")"
+    || die "the build is stamped $(core "$f"), not $VERSION, the last published release (guide/manual-update.md, \"Stamp the version before you build\")"
   if [[ -n "${BUILT_SHA:-}" && "$BUILT_SHA" != "${f##*+g}"* ]]; then
     die "faber reports commit ${f##*+g}, but the worktree is at $BUILT_SHA"
   fi
@@ -397,7 +397,7 @@ check_plan() {
     line="$(grep -m1 -E "^$section +" <<<"$plan" || true)"
     if ! [[ "$line" =~ ^$section\ +ok\ [0-9]+$ ]]; then
       printf '%s\n' "$plan"
-      die "setup would change $section (${line:-no such section}): the host drifted from its setup, or this build changes it. Read the plan above, and update by hand (docs/manual-update.md)"
+      die "setup would change $section (${line:-no such section}): the host drifted from its setup, or this build changes it. Read the plan above, and update by hand (guide/manual-update.md)"
     fi
   done
 }

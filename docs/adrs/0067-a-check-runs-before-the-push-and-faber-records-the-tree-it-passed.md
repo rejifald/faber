@@ -231,7 +231,7 @@ tree and no gate judges it.
 
 The daemon runs as its own account (ADR-0025) and takes its input over the socket, and
 the VM has no shared folders (ADR-0026). The owner has decided that no GitHub credential
-should enter a VM ([git-mirror.md](../git-mirror.md#not-beside-dind)); the mirrors do
+should enter a VM ([git-mirror.md](../../guide/git-mirror.md#not-beside-dind)); the mirrors do
 not meet that yet, and a local job meets it from the start. So the CLI sends the
 commits:
 
@@ -244,7 +244,7 @@ commits:
   whole history, once.
 - **It does not use the git mirror.** ADR-0035's mirror would serve, but it is filled
   with faber's token, and it is off on any engine that has granted dind
-  ([git-mirror.md](../git-mirror.md#not-beside-dind)). That rule protects the token. The
+  ([git-mirror.md](../../guide/git-mirror.md#not-beside-dind)). That rule protects the token. The
   source store holds none, so it may exist beside dind.
 
 The prepare step is a short-lived container from the profile's runner image, with
@@ -453,7 +453,7 @@ The comparison is the same in both:
 The status carries the tree id and the base, which is what either comparison needs.
 
 faber ships no action for this. The steps are a few lines of shell in the repo's own
-workflow, and [docs/operating.md](../operating.md) will carry an example of each shape.
+workflow, and [guide/operating.md](../../guide/operating.md) will carry an example of each shape.
 
 **The check and the CI steps must be the same work.** The record says that one argv
 exited 0 on one tree, against one base, in one image, with the declared services. It
@@ -583,7 +583,7 @@ the UI.
   ran it is the outcome record in the audit trail.
 - **A host that has granted dind gets the sized run and no skip.** Clearing that is the
   operator's step, the same one that brings the git mirror back
-  ([git-mirror.md](../git-mirror.md#not-beside-dind)).
+  ([git-mirror.md](../../guide/git-mirror.md#not-beside-dind)).
 - **An override is free, and worth nothing to CI.** A caller who overrides to go faster
   has to run the check as defined once before pushing, or CI does the work.
 - **v1 covers part of a typical job.** Steps that need a token, LFS content, a Docker

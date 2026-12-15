@@ -19,7 +19,7 @@ accepted (2026-10-17). The owner settled four questions in a design session on
 - the switch is an enum, not a free percentile;
 - a fallback re-arms itself, and its cool-off doubles each time it trips again.
 
-It amends two sections of [docs/autolimiter.md](../autolimiter.md):
+It amends two sections of [guide/autolimiter.md](../../guide/autolimiter.md):
 
 - **"Reservations are hard caps".** The container cap stays a hard cap. The amount
   the ledger debits is allowed to be smaller.

@@ -10,7 +10,7 @@
 # install-app.sh for the menu-bar app. Re-running it updates the checkout and
 # rebuilds the daemon (and the app, if asked). It does not build the VM
 # launcher or the guest agent, which a full update needs from the same commit
-# (docs/manual-update.md).
+# (guide/manual-update.md).
 #
 # faber is built from source: there are no prebuilt release binaries, so a Rust
 # toolchain is a hard requirement rather than a convenience.
@@ -74,7 +74,7 @@ Passing options through a pipe needs bash's -s:
   curl -fsSL .../install.sh | bash -s -- --with-app --yes
 
 Re-running pulls the ref again and rebuilds the daemon (and the app, if asked).
-A full update also needs the VM launcher and guest agent: docs/manual-update.md.
+A full update also needs the VM launcher and guest agent: guide/manual-update.md.
 EOF
   exit 0
 }
@@ -422,7 +422,7 @@ main() {
   checkout    : $SRC_DIR
   upgrade     : re-run this installer (it pulls $REF and rebuilds the daemon);
                 a full update also builds the VM launcher and guest agent:
-                $SRC_DIR/docs/manual-update.md
+                $SRC_DIR/guide/manual-update.md
   remove      : $SRC_DIR/deploy/uninstall.sh
 
   If "sudo faber setup" ran above (the default), faber now runs as its own

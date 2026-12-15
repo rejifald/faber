@@ -2047,7 +2047,7 @@ mod tests {
 
     #[test]
     fn orphans_shields_the_mirror_container_and_its_cache_volume() {
-        // The pull-through mirror (docs/mirrors.md) is faber's, outlives every job
+        // The pull-through mirror (guide/mirrors.md) is faber's, outlives every job
         // and carries no claim. Shielded on its label, and by name too when a
         // listing turns it up unmarked: neither name has a per-job prefix.
         let active = HashSet::new();

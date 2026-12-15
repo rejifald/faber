@@ -27,6 +27,17 @@ work.
 > **Status:** faber is moving into this repository from its previous home, piece by
 > piece. Commands that use files not here yet will work once those files arrive.
 
+## Start here
+
+| You want to | Go to |
+|---|---|
+| Decide whether faber suits you | [Is faber for you?](#is-faber-for-you) |
+| Install it, step by step | [guide/install.md](guide/install.md) |
+| Have an AI agent install it with you | [guide/install.md § For AI agents](guide/install.md#for-ai-agents) |
+| Run it day to day | [guide/operating.md](guide/operating.md) |
+| See every guide and script | [guide/README.md](guide/README.md) |
+| Change faber's own code | [AGENTS.md](AGENTS.md) and [docs/](docs/README.md) |
+
 ## Why you'd want it
 
 - **It's fast.** A recent Mac usually outruns a standard GitHub-hosted runner, and
@@ -48,34 +59,65 @@ What it's **not** for: running CI for strangers, or replacing your CI service. f
 gives your CI a computer to run on; the pipelines themselves are still defined and run
 by your CI service (GitHub Actions, today).
 
+## Is faber for you?
+
+faber fits if most of these are true:
+
+- **Your code is in private GitHub repositories.** GitHub's own runners are free for
+  public repositories, and faber refuses public ones by default, because anyone can open
+  a pull request against them. If all your code is public, you don't need faber.
+- **You have a Mac with Apple silicon** that is on most of the day, with memory and disk
+  to spare: your desk machine, or a Mac mini in a corner.
+- **You'd rather your CI ran on hardware you own:** to stop paying for minutes, to keep
+  caches and tools on your own disk, or just to keep your builds at home.
+- **You are comfortable running a few commands in Terminal**, one of them with `sudo`.
+  The [install guide](guide/install.md) explains each one, and an AI coding agent can
+  follow it with you: it says which steps the agent may run and which are yours.
+
+faber is young and changes quickly. Expect rough edges, and read [Safety](#safety)
+before you start.
+
 ## What you need
 
-- A Mac with **Apple silicon**. faber runs your Linux jobs inside a small Linux
-  *virtual machine* (VM), a separate computer simulated in software, which it manages
-  for you.
+- A Mac with **Apple silicon**, on **macOS 15** or later. faber runs your Linux jobs
+  inside a Linux *virtual machine* (VM), a separate computer simulated in software,
+  which it manages for you. By default that VM takes 16 GiB of memory and 6 cores.
 - Admin rights on that Mac, once, for setup.
 - The [GitHub CLI](https://cli.github.com) (`gh`), signed in.
-- A few minutes while faber builds. It is built from source; the installer offers to
-  install anything missing (Xcode Command Line Tools, Rust, and Node for the menu-bar
-  app).
 - Any local Docker, only to build the runner image the first time.
+
+The [install guide](guide/install.md#before-you-start) has a command to check each of
+these.
 
 ## Quick start
 
+This is the short version. The [install guide](guide/install.md) is the same path with a
+check after every step and a table of what to do when one fails.
+
 ### 1. Install
 
-```bash
-gh repo clone rejifald/faber ~/.faber/src
-```
+Download the latest release and check that GitHub signed it:
 
 ```bash
-cd ~/.faber/src && ./install.sh
+mkdir -p ~/faber-release && cd ~/faber-release
+gh release download --repo rejifald/faber --pattern '*' --clobber
+gh attestation verify SHA256SUMS --repo rejifald/faber --bundle SHA256SUMS.sigstore.json \
+  --signer-workflow rejifald/faber/.github/workflows/release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+shasum -a 256 -c SHA256SUMS
 ```
 
-The installer asks whether you want the menu-bar app too, builds faber, and finishes
-with `sudo faber setup`. Setup shows you exactly what it is about to do and asks before
-it changes anything. After that, faber runs in the background under its own hidden
-user accounts (not yours), starts when the Mac starts, and doesn't need you logged in.
+Then set it up:
+
+```bash
+chmod +x faber-*aarch64-apple-darwin
+sudo ./faber-aarch64-apple-darwin setup
+```
+
+Setup shows you exactly what it is about to do and asks before it changes anything.
+After that, faber runs in the background under its own hidden user accounts (not
+yours), starts when the Mac starts, and doesn't need you logged in. The menu-bar app
+comes with it.
 
 ### 2. Connect it to GitHub
 
@@ -99,14 +141,15 @@ Opt a repository in by giving it the `faber` topic:
 gh repo edit owner/demo --add-topic faber
 ```
 
-Then change `runs-on` in that repo's workflow. The long expression below sends your
-own jobs to faber and keeps fork pull requests, other people's pull requests and
-Dependabot on GitHub's runners:
+Then change `runs-on` in that repo's workflow. The long expression below sends pushes,
+manual and scheduled runs, merge-queue runs and pull requests from people you trust to
+faber, and keeps everything else on GitHub's runners: fork pull requests, other people's
+pull requests, Dependabot, and events faber would refuse anyway:
 
 ```yaml
 jobs:
   test:
-    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["your-login"]'), github.event.pull_request.user.login))) || github.actor == 'dependabot[bot]') && 'ubuntu-latest' || fromJSON('["faber","docker"]') }}
+    runs-on: ${{ github.actor != 'dependabot[bot]' && (contains(fromJSON('["push","workflow_dispatch","schedule","merge_group"]'), github.event_name) || (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && contains(fromJSON('["your-login"]'), github.event.pull_request.user.login))) && fromJSON('["faber","docker"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - run: npm ci && npm test
@@ -123,7 +166,11 @@ control that image. One that works out of the box ships with faber; build it and
 it to faber's Linux VM:
 
 ```bash
-docker build -t faber-runner:local docker/runner
+gh repo clone rejifald/faber ~/faber-src -- --depth 1
+```
+
+```bash
+docker build -t faber-runner:local ~/faber-src/docker/runner
 ```
 
 ```bash
@@ -194,7 +241,7 @@ containers live inside faber's Linux VM, so jobs never run directly on your Mac.
 default they can reach the internet but not your home network or the Mac itself. If a
 job genuinely needs a machine on your network, you can open exactly one address and
 port with `sudo faber grant add`. Every Linux job on this Mac can then reach it, not
-only the job that needed it ([docs/operating.md](docs/operating.md#vm-jobs-and-the-lan)).
+only the job that needed it ([guide/operating.md](guide/operating.md#vm-jobs-and-the-lan)).
 
 ### macOS jobs in their own VM · In progress
 
@@ -306,10 +353,10 @@ of everyone else's.
 A Mac will be able to follow new faber releases on its own. It checks that each
 release really came from this project before downloading it, waits a day before
 installing, swaps only when no job is running, and rolls back a version that won't
-start. The switch exists (`[update] enabled = true`), but no signed release has been
-published yet, so for now you update by hand, from source. The installer, run again,
-pulls the latest source and rebuilds the daemon.
-[docs/manual-update.md](docs/manual-update.md) is the full procedure: it also builds
+start. The switch exists (`[update] enabled = true`), and
+[guide/operating.md](guide/operating.md#updating) says whether releases install on their
+own yet. Until they do, you update by hand, from source:
+[guide/manual-update.md](guide/manual-update.md) is the full procedure: it also builds
 the VM launcher and guest agent from the same commit, and `sudo faber setup` lets
 running jobs finish before it swaps the daemon. On a set-up Mac,
 `deploy/update-from-source.sh` does all of it in one run.
@@ -390,8 +437,11 @@ reaches only the repos you picked, with only the permissions the features you tu
 on need.
 
 **Does it work on Linux or Windows?**
-macOS with Apple silicon today. Running faber on a Linux machine is in progress;
-Windows is not planned.
+macOS with Apple silicon today. Running faber on a Linux machine is in progress: a
+Linux host already runs Docker jobs, but without the VM and network wall a Mac gives
+them. [guide/linux-host.md](guide/linux-host.md) says what it does and does not do.
+On Windows, the plan is to run faber's Linux build in a Linux VM
+([rejifald/faber#198](https://github.com/rejifald/faber/issues/198)).
 
 **How do I remove it?**
 Run `sudo faber uninstall`. It shows what it will remove and asks first. It keeps the
@@ -399,15 +449,19 @@ images you built, because they may be your only copy.
 
 ## Going deeper
 
-- [docs/operating.md](docs/operating.md): the operator's guide. Which jobs faber will
+The [guide index](guide/README.md) lists every page and script for people running faber.
+
+- [guide/install.md](guide/install.md): the install guide, step by step, with a check
+  after each step, what to do when one fails, and a brief for an AI agent helping you.
+- [guide/operating.md](guide/operating.md): the operator's guide. Which jobs faber will
   run and the settings that change that, the runner image and what to do when GitHub
   retires its runner, network access for jobs, configuring and updating a Mac, and
   reading the logs when something goes wrong.
-- [docs/mirrors.md](docs/mirrors.md): the download mirror, a local cache that answers
+- [guide/mirrors.md](guide/mirrors.md): the download mirror, a local cache that answers
   Git LFS and npm downloads, and how to turn it on.
-- [docs/git-mirror.md](docs/git-mirror.md): the git mirror, a copy of each repo's
+- [guide/git-mirror.md](guide/git-mirror.md): the git mirror, a copy of each repo's
   history on your Mac, and the workflow step that lets checkout use it.
-- [docs/autolimiter.md](docs/autolimiter.md): how faber decides how many jobs fit at
+- [guide/autolimiter.md](guide/autolimiter.md): how faber decides how many jobs fit at
   once, from memory, CPU and disk, and why a job waits.
 - [docs/adrs/](docs/adrs/): the design decisions, one record each, with the reasons and
   the options turned down.

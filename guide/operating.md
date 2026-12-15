@@ -9,11 +9,11 @@ wrong.
 It assumes a Mac set up with `sudo faber setup`, so faber keeps its files in
 `/Library/Application Support/faber` and its logs in `/Library/Logs/faber`.
 [`deploy/README.md`](../deploy/README.md#file-layout) lists every path. Each section
-links the decision records (ADRs) behind it, in [`adrs/`](adrs/).
+links the decision records (ADRs) behind it, in [`adrs/`](../docs/adrs/).
 
 `/api/state`, which comes up throughout, is the daemon's live state as JSON. The
 dashboard reads it, and so can you, over the control socket, which answers only you and
-root ([ADR-0028](adrs/0028-the-control-api-knows-its-caller.md)):
+root ([ADR-0028](../docs/adrs/0028-the-control-api-knows-its-caller.md)):
 
 ```sh
 curl -s --unix-socket "/Library/Application Support/faber/control.sock" http://faber/api/state
@@ -40,7 +40,7 @@ repo opted in. A few things it doesn't say:
 - **Some features need more permissions.** Turn on auto-retry or the git mirror, for
   example, and the dashboard names the permission each repo lacks. You can tick it on
   the token's page on GitHub without making a new token
-  ([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
+  ([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
 
 The config that setup writes already has one profile, `linux-docker`, for the image the
 quick start builds. [The runner image](#the-runner-image) says what that image must do.
@@ -48,6 +48,9 @@ quick start builds. [The runner image](#the-runner-image) says what that image m
 ## The trusted-code boundary
 
 faber runs your own code on your own Mac. It is not a sandbox for anyone else's.
+
+On a Linux host the boundary is thinner still: jobs share the host's kernel and faber's
+account is root-equivalent there ([linux-host.md](linux-host.md#what-it-does-not-do)).
 
 Two layers keep other people's code off the machine, and they are not equal:
 
@@ -66,7 +69,7 @@ for one job can be given any other queued job of the same repo that its labels c
 including one the gate refused. So the gate decides what faber starts a runner *for*,
 not what runs on it. faber judges again every job that ran on one of its runners, and
 records one it would have refused as a *gate bypass*
-([ADR-0030](adrs/0030-the-gate-is-defense-in-depth-and-a-bypass-is-detected.md)).
+([ADR-0030](../docs/adrs/0030-the-gate-is-defense-in-depth-and-a-bypass-is-detected.md)).
 
 ### The settings that move it
 
@@ -115,8 +118,8 @@ Only your own config can say any of this. A repo's own `.faber/config.toml` is r
 from a pull request, so it can never name a gate key, and a test pins that. The boundary
 in force is reported in `/api/state` and written to the audit log at every boot. For
 how a widening change is made, see [Configuring](#configuring); for the reasons, see
-[ADR-0014](adrs/0014-the-trust-boundary-is-operator-configurable.md) and
-[ADR-0059](adrs/0059-the-gate-runs-again-when-a-job-starts.md).
+[ADR-0014](../docs/adrs/0014-the-trust-boundary-is-operator-configurable.md) and
+[ADR-0059](../docs/adrs/0059-the-gate-runs-again-when-a-job-starts.md).
 
 ## The runner container is not a boundary
 
@@ -130,7 +133,7 @@ a job run `docker`. Any job that reaches that daemon can start a container that 
 the disk under it, which makes it root in faber's Linux VM. The VM holds nothing of the
 Mac's, but every Docker job on the Mac shares it, so a dind job can reach later jobs,
 for example by rewriting the runner image
-([ADR-0026](adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)).
+([ADR-0026](../docs/adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)).
 
 What limits that is the routing above, and not handing the daemon out:
 
@@ -161,7 +164,7 @@ way out.
 Leaving `dind` out of a profile grants it, so configs written before the key existed
 keep working, and faber warns at every boot. Say `true` or `false`. Each finished job's
 audit line records whether it had a daemon
-([ADR-0013](adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)).
+([ADR-0013](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)).
 
 ### Ask for the daemon by label
 
@@ -178,7 +181,7 @@ daemon only when its `runs-on` also includes `dind` (`runs-on: [faber, docker, d
 Labels can require, never exclude. GitHub may hand a runner that has a daemon to a
 sibling job of the same repo that never asked for one, as long as the runner's labels
 cover it. Treat every job of a repo with a dind job as one that can reach the daemon. See
-[ADR-0013's amendment](adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-10-17-a-job-asks-for-the-daemon-with-dind).
+[ADR-0013's amendment](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-10-17-a-job-asks-for-the-daemon-with-dind).
 
 ### The mirrors stay off beside dind
 
@@ -188,12 +191,12 @@ GitHub token on the Docker engine that runs jobs, and a dind job is root there. 
 grants dind, and a daemon that boots on such a config leaves both off and says so on the
 dashboard. Once the engine has granted dind, they stay off on it. If either mirror ever
 ran beside dind on your Mac, regenerate the token and review what it could have changed:
-[docs/git-mirror.md](git-mirror.md#not-beside-dind) has the steps.
+[guide/git-mirror.md](git-mirror.md#not-beside-dind) has the steps.
 
 ### Speed-up hints
 
 When a faster way to run jobs exists on this host and is off, the dashboard's Overview
-says so in a neutral row ([the speed-up hints ADR](adrs/0068-faber-says-when-a-faster-way-to-run-jobs-is-off.md)).
+says so in a neutral row ([the speed-up hints ADR](../docs/adrs/0068-faber-says-when-a-faster-way-to-run-jobs-is-off.md)).
 Today there is one: the git mirror, when no Docker profile turns it on or when it is held
 off beside dind. The row says how long checkout took on this host's runs in the last
 7 days, why the mirror is not in use, whether the dind grant holding it off is still
@@ -247,7 +250,7 @@ memory_mib = 256                     # added to each job's reservation
   `image` and `memory_mib`, such a table takes `args`, `env`, `job_env` (what the runner
   gets) and `health_cmd`, and `{secret}` in `env` or `job_env` is a fresh random value
   per job
-  ([ADR-0062](adrs/0062-an-s3-store-is-a-per-job-versity-gateway-with-a-secret-made-per-job.md)).
+  ([ADR-0062](../docs/adrs/0062-an-s3-store-is-a-per-job-versity-gateway-with-a-secret-made-per-job.md)).
   The schema at the top of [`src/config.rs`](../src/config.rs) has a full example.
 - **A service name can't also be a `[needs]` tool.**
 - `faber check-config` refuses a table that breaks these rules, and warns when
@@ -284,14 +287,14 @@ To move a workflow in `owner/demo` off dind:
 
 A Mac without `[services.*]` provisions exactly as before, and a job that keeps its
 `services:` block and its `dind` label keeps working. See
-[ADR-0046](adrs/0046-jobs-declare-services-and-faber-runs-them-without-dind.md).
+[ADR-0046](../docs/adrs/0046-jobs-declare-services-and-faber-runs-them-without-dind.md).
 
 ## VM jobs and the LAN
 
 Every job runs inside a VM faber owns, and the VM wall decides what it can reach: the
 public internet, and nothing else. Not this Mac, not your LAN, not your VPN. DNS goes
 only to the wall's resolvers, and all IPv6 is dropped
-([ADR-0026](adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)).
+([ADR-0026](../docs/adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)).
 
 When a job really needs a machine on your network, root grants it, one IPv4 network and
 port at a time. A grant names a profile, but reaches every VM of that profile's kind (see
@@ -346,7 +349,7 @@ VM, started from a runner image you control. macOS jobs will run in a macOS VM e
 native backend, which ran a runner as faber's own account, is gone: a profile with
 `backend = "native"` is a config error. Switch it to `backend = "macos-vm"` and keep its
 labels, so workflows don't change
-([ADR-0052](adrs/0052-a-native-profile-is-a-config-error.md)).
+([ADR-0052](../docs/adrs/0052-a-native-profile-is-a-config-error.md)).
 
 ### What the image must do
 
@@ -360,7 +363,7 @@ keeps it in its environment, where a job step can read it. By then it is spent, 
 nothing in faber treats it as a secret from the job.
 
 Every runner also waits, when a job starts, for faber's verdict on the job GitHub gave
-it ([ADR-0059](adrs/0059-the-gate-runs-again-when-a-job-starts.md)). faber mounts a
+it ([ADR-0059](../docs/adrs/0059-the-gate-runs-again-when-a-job-starts.md)). faber mounts a
 job-started hook read-only and points `ACTIONS_RUNNER_HOOK_JOB_STARTED` at it, so the
 image must also:
 
@@ -451,7 +454,7 @@ To act on it:
 
    `faber drain` stops claiming and waits until no claim is admitted. Use it rather than
    pausing: a paused Mac keeps its parked claims, so the queue never empties
-   ([ADR-0023](adrs/0023-pause-stops-what-starts.md)).
+   ([ADR-0023](../docs/adrs/0023-pause-stops-what-starts.md)).
 5. **Check.** faber keeps the warning in memory, so the restart clears it, and its
    absence proves nothing yet. The first job to finish after the restart is sampled, and
    the warning comes back if that job's runner still carries the note.
@@ -506,7 +509,7 @@ sudo launchctl kickstart -k system/io.github.rejifald.faber
 ```
 
 Jobs already running carry on: the new process adopts them
-([ADR-0011](adrs/0011-adopt-in-flight-work-across-restarts.md)). After a save, the
+([ADR-0011](../docs/adrs/0011-adopt-in-flight-work-across-restarts.md)). After a save, the
 Settings page lists the keys the running daemon hasn't taken yet. A few apply at once:
 the autolimiter's `reserve_mib`, `headroom_mib`, `margin` and `hard_ceiling`, and every
 `[update]` key.
@@ -522,7 +525,7 @@ stop` as `_faber`; faber starts the VM again at the configured size. For a sourc
 ([manual-update.md](manual-update.md)).
 
 The new process also judges each adopted Docker job again, as it judges a job that
-starts ([ADR-0059](adrs/0059-the-gate-runs-again-when-a-job-starts.md)). A job in
+starts ([ADR-0059](../docs/adrs/0059-the-gate-runs-again-when-a-job-starts.md)). A job in
 mid-run has no hook waiting, because its hook let it through before the restart. faber
 knows that from a `job_start` line it wrote to the audit log at the time, and leaves
 the job running if your gate still allows it.
@@ -589,8 +592,8 @@ macOS reports memory pressure or swap is growing, and it holds back the larger o
 `reserve_mib` and the most the Linux VM used beyond faber's own containers over the last
 day. `faber check-config` refuses a share as large as the machine. Until you state the
 keys, faber warns at every boot
-([ADR-0021](adrs/0021-the-machine-share-is-declared-not-left-over.md));
-[docs/autolimiter.md](autolimiter.md#the-machines-share-adr-0021) has the arithmetic.
+([ADR-0021](../docs/adrs/0021-the-machine-share-is-declared-not-left-over.md));
+[guide/autolimiter.md](autolimiter.md#the-machines-share-adr-0021) has the arithmetic.
 
 While that pressure or swap hold is on, faber still runs one job. To let short, light
 jobs through beside it, turn on light extras:
@@ -606,7 +609,7 @@ Every other gate still applies to them, and a macOS VM job still waits for nothi
 running. Once the job they ran beside ends, no new one joins them, so a heavy job waits
 no longer than the light ones already running. The key is off unless you set it, and
 it is read when faber starts
-([ADR-0021's amendment of 2026-11-28](adrs/0021-the-machine-share-is-declared-not-left-over.md#amendment-2026-11-28-light-extras-beside-the-floor)).
+([ADR-0021's amendment of 2026-11-28](../docs/adrs/0021-the-machine-share-is-declared-not-left-over.md#amendment-2026-11-28-light-extras-beside-the-floor)).
 
 Every VM faber runs comes out of the rest: the Linux VM (`[linux_vm] memory_mib`, 16384
 unless set) and each macOS VM. On macOS a VM never gives memory back, so a bigger VM is
@@ -620,11 +623,11 @@ then the share charges the larger of the old and the new size.
 
 No faber release can install yet. The release check compiled into faber does not yet
 name the repository releases will come from, so it refuses every one
-([ADR-0031](adrs/0031-releases-are-signed-by-github-from-a-fresh-public-repository.md)).
+([ADR-0031](../docs/adrs/0031-releases-are-signed-by-github-from-a-fresh-public-repository.md)).
 `faber provenance-policy` prints that policy and says when it refuses everything.
 
 Until then you update a Mac by hand, from source.
-[docs/manual-update.md](manual-update.md) is the procedure: build `main` in a worktree
+[guide/manual-update.md](manual-update.md) is the procedure: build `main` in a worktree
 of its own, check your config against the new binary, drain, and run `sudo faber setup`
 from the new build. Setup drains the running daemon again before it swaps anything, and
 puts the previous daemon back if the new one fails to start. On a Mac set up with
@@ -634,7 +637,7 @@ from the build to the checks afterwards.
 ### Once releases install
 
 A Mac that opts in follows releases on its own
-([ADR-0006](adrs/0006-fleet-autoupdate.md)):
+([ADR-0006](../docs/adrs/0006-fleet-autoupdate.md)):
 
 ```sh
 sudo faber config set update.enabled true
@@ -668,7 +671,7 @@ installed it keep it, and the others stop seeing it. To hold one Mac at a versio
 a release proves itself on another, set `[update] pin = "x.y.z"`.
 
 The menu-bar app and the CLI copy follow on their own terms
-([ADR-0034](adrs/0034-the-app-and-the-cli-copy-follow-the-daemon-each-under-its-own-account.md)):
+([ADR-0034](../docs/adrs/0034-the-app-and-the-cli-copy-follow-the-daemon-each-under-its-own-account.md)):
 
 - **The app updates itself,** as you. Once the daemon has installed a release and passed
   its boot check, the app fetches that same version, checks it the same way, waits its

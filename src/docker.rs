@@ -960,6 +960,10 @@ async fn ensure_grow_image(limit: Duration) -> Result<(), String> {
     };
     let mut out = inspect().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
+        // arm64 whatever the host is: this grows the root of faber's macOS
+        // Linux VM, which is always arm64 (Apple silicon), and only the macOS
+        // daemon starts it. GROW_IMAGE_IDS pins exactly that manifest, so
+        // another platform would be refused anyway.
         let pulled = docker_output(
             &["pull", "--platform", "linux/arm64", GROW_IMAGE],
             limit * 10,

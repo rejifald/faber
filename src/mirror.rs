@@ -1,5 +1,5 @@
 //! Jobs fetch through a mirror only faber fills (ADR-0047;
-//! docs/mirrors.md).
+//! guide/mirrors.md).
 //!
 //! A pull-through cache service for the things jobs download again and again
 //! (LFS objects, npm packages, later more). faber runs **one** `faber-mirror`

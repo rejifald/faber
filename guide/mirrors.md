@@ -1,6 +1,6 @@
 # Mirrors: jobs fetch through a cache only faber fills
 
-[ADR-0047](adrs/0047-jobs-fetch-through-a-mirror-only-faber-fills.md) decides
+[ADR-0047](../docs/adrs/0047-jobs-fetch-through-a-mirror-only-faber-fills.md) decides
 this; this page is how to run it.
 
 Jobs download the same things again and again: LFS objects, npm packages, and
