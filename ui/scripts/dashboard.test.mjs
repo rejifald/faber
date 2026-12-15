@@ -337,7 +337,7 @@ test('a hint states what checkout costs here, and never a saving', () => {
   assert.match(t, /no run here has used one, so faber cannot say by how much/);
   assert.match(t, /Turning it on widens trust: each refresh puts faber’s GitHub token on the Docker engine\./, 'the row names what the fix accepts');
   assert.match(t, /git_mirror/);
-  assert.match(t, /docs\/git-mirror\.md/);
+  assert.match(t, /guide\/git-mirror\.md/);
 });
 
 test('with no timed checkout step the hint says so and states no figure', () => {

@@ -1205,7 +1205,11 @@ pub(crate) mod tests {
             let st = app_step(&s);
             assert_eq!(st.status, Status::Skipped, "{}", st.detail);
             assert!(st.detail.contains(why), "{}", st.detail);
-            assert!(st.detail.contains("guide/manual-update.md"), "{}", st.detail);
+            assert!(
+                st.detail.contains("guide/manual-update.md"),
+                "{}",
+                st.detail
+            );
         }
         let mut s = with_source();
         s.app.installed = built(501, "0.4.0", Some("0.4.0+gabc1234"));
