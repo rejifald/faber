@@ -37,6 +37,10 @@ The [README](../README.md) says what faber is and whether it suits you. Once fab
 | A private GitHub repository with an Actions workflow | `gh repo view owner/demo --json visibility -q .visibility` | `PRIVATE` |
 | Docker on the Mac, only to build the runner image in step 4 | `docker version` | a client and a server version |
 
+This guide is for a Mac. On a Linux machine, follow [linux-host.md](linux-host.md)
+instead: a Linux host runs Docker jobs, but without the VM and network wall described
+here.
+
 Also plan for:
 
 - **Memory.** Linux jobs run inside a Linux virtual machine that faber manages. It takes

@@ -11,6 +11,8 @@ faber's own code (decision records, design, the VM protocols) are in
    step. Its last section is the brief for an AI agent helping someone install faber.
 3. [`operating.md`](operating.md): living with faber. The trust boundary, the runner
    image, configuration, updating, and what to do when something goes wrong.
+4. [`linux-host.md`](linux-host.md): faber on a Linux machine. What it runs today, what
+   it does not, and how to set one up.
 
 ## Turning features on
 

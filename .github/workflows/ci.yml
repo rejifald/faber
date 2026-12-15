@@ -278,6 +278,41 @@ jobs:
         working-directory: desktop
         run: npm audit --audit-level=high
 
+  # faber's Linux SYSTEM install (ADR-0025), run for real: a clean Debian 13
+  # system with systemd and Docker, booted as a throwaway privileged container,
+  # goes through deploy/install.sh, `sudo faber setup --yes`, `faber status`,
+  # the runner image and `sudo faber uninstall --yes`
+  # (scripts/linux-host-e2e.sh, guide/linux-host.md). A job of its own, not a
+  # step of `linux`: it boots systemd and a dockerd, which the hermetic suite
+  # above keeps out of its job, and it runs beside that job rather than after it.
+  linux-host:
+    name: linux host · setup on Debian 13
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, 2026-10-09
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry + build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # The daemon without its embedded dashboard (build.rs allows that unless
+      # FABER_REQUIRE_UI is set): nothing here reads the UI.
+      - name: Build faber
+        run: cargo build --locked --bin faber
+
+      - name: Setup, status and uninstall on Debian 13
+        run: scripts/linux-host-e2e.sh target/debug/faber
+
   test-macos:
     # macOS is the platform faber actually ships on (launchd, the app bundle).
     # Each macOS job is minutes of real work, so the three stay separate and in

@@ -51,6 +51,10 @@ pub(crate) fn client_error_message(e: &ClientError) -> String {
 /// Returns `Ok(())` only when the host is genuinely idle. A timeout is an error
 /// on purpose: the caller is an uninstall script about to boot the daemon out,
 /// and "I gave up waiting" must not read as "it is safe to proceed".
+/// What a finished drain prints. Said for every service manager: the same
+/// binary drains a LaunchDaemon and a systemd unit.
+const DRAINED: &str = "drained — no runners in flight; safe to stop the service";
+
 pub async fn run(socket: &Path, fallback: Fallback, wait: Duration) -> anyhow::Result<()> {
     let (status, said) =
         control::request(socket, fallback, reqwest::Method::POST, "/api/drain", None)
@@ -70,8 +74,9 @@ pub async fn run(socket: &Path, fallback: Fallback, wait: Duration) -> anyhow::R
             socket.display(),
             fallback.or_tcp(),
             if status.as_u16() == 404 {
-                "It is older than ADR-0011 and has no drain endpoint — stop it with \
-                 `launchctl bootout` and accept the drain it does on SIGTERM."
+                "It is older than ADR-0011 and has no drain endpoint — stop its service \
+                 (`launchctl bootout` on macOS, `systemctl stop` on Linux) and accept the \
+                 drain it does on SIGTERM."
             } else {
                 "Check the daemon's log."
             }
@@ -84,7 +89,7 @@ pub async fn run(socket: &Path, fallback: Fallback, wait: Duration) -> anyhow::R
         let left = inflight(socket, fallback).await;
         match left {
             Some(0) => {
-                println!("drained — no runners in flight; safe to bootout");
+                println!("{DRAINED}");
                 return Ok(());
             }
             Some(n) => println!("waiting for {n} runner(s) to finish…"),
@@ -142,6 +147,13 @@ mod tests {
     /// The daemon chooses this text, and root may be the one reading it: a
     /// clipboard write, a line erase and a carriage return that would redraw
     /// the line as a fake prompt all come out as visible text.
+    #[test]
+    fn a_finished_drain_names_no_one_service_manager() {
+        for verb in ["bootout", "launchctl", "systemctl"] {
+            assert!(!DRAINED.contains(verb), "{DRAINED:?} names {verb}");
+        }
+    }
+
     #[test]
     fn the_reply_is_printed_neutralized_and_bounded() {
         assert_eq!(reply_line("draining 2\n"), "draining 2");
