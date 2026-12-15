@@ -10,6 +10,12 @@ owner: rejifald
 
 ## Status
 
+**Amended 2026-12-14 by
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
+(proposed). Phase 2 below is withdrawn: trust-widening changes keep needing `sudo`, and the
+command the dashboard hands out for them becomes a tracked one. `Present` stays a root
+caller.
+
 **Extended 2026-10-18 by addendum C** (below): the app's panel window shows the
 dashboard with no Tauri IPC, and the React dashboard's hashed static assets are
 served without a session.
