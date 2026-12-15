@@ -1,8 +1,12 @@
 # Docs
 
+These pages are for people changing faber's own code. If you run faber, start with
+the [guide](../guide/README.md) instead.
+
 - [`adrs/`](adrs/): the decision records, one per decision, numbered in order.
 - [`design/`](design/): the design guidelines and the anatomy of each surface.
-- The other files here each describe one subsystem or procedure.
+- [`specs/`](specs/): what a decided change must do, written before it is built.
+- The other files here each describe one internal subsystem or protocol.
 
 An issue or pull request number written as `#123` in these files, in the ADRs or
 in a code comment, from before the code came into this repository, refers to its

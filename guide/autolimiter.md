@@ -22,7 +22,7 @@ hold is `Σ(per-job memory) ≤ budget`; **concurrency becomes emergent**, not a
   over-committed and uncapped (the existing manual `cpus` knob remains available
   as an optional latency-smoother, but the autolimiter never sets or gates on it).
 
-  **Superseded by [ADR-0019](adrs/0019-cpu-is-a-deadline-resource.md).** That
+  **Superseded by [ADR-0019](../docs/adrs/0019-cpu-is-a-deadline-resource.md).** That
   held at the VM's first size, where memory alone already bounded concurrency
   to a few heavy jobs. Grown to about twice the memory but barely more cores,
   memory admits enough jobs that every one of them still sizing its worker pool
@@ -157,7 +157,7 @@ The residual is a class this repo has *never* had queued within `COHORT_TTL` —
 brand-new job name, or one dormant longer than a week. Sizing can't cover that one,
 so the mismatch log line names the shortfall explicitly instead of leaving an
 unexplained OOM in the job log, and the retry sweep re-runs the job on faber's own
-record of the kill ([ADR-0003](adrs/0003-auto-retry-faber-caused-failures.md)) — the
+record of the kill ([ADR-0003](../docs/adrs/0003-auto-retry-faber-caused-failures.md)) — the
 annotation GitHub publishes for it does not say "memory", and may not exist at all,
 which is why faber no longer reads it.
 
@@ -278,7 +278,7 @@ job by silently feeding it bigger caps.
 
 ### The shadow p75 reservation (ADR-0033, rollout step 1)
 
-[ADR-0033](adrs/0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md)
+[ADR-0033](../docs/adrs/0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md)
 proposes debiting a smaller number than the cap. This step **measures** it, on
 every host and in every mode; [rollout step 2](#reserve--p75-adr-0033-rollout-step-2)
 below is the `[autolimit] reserve` switch that debits it.
@@ -459,7 +459,7 @@ does not yet.
   replay (`seed`) goes through the same guard, so a restart cannot seed a cap no
   live run would have been granted.
 - **An OOM or a peak above the ceiling lifts the ceiling to the threshold**
-  ([ADR-0053](adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)). The
+  ([ADR-0053](../docs/adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)). The
   profiling ceiling clamps a want built from peaks below it (peak × margin). A
   container whose window holds an OOM, or a measured peak above the ceiling, has
   proven that ceiling too low. Held there, it is killed on every run. Such a peak
@@ -543,7 +543,7 @@ reason given and the stall was diagnosed as something else. So:
 ## Pausing
 
 Pause is the other stop, wider and shorter than a hold
-([ADR-0023](adrs/0023-pause-stops-what-starts.md)). Two things set it: the operator
+([ADR-0023](../docs/adrs/0023-pause-stops-what-starts.md)). Two things set it: the operator
 (`POST /api/pause`, or **Pause** on the dashboard or in the tray) and the janitor,
 for the length of a reclamation (ADR-0007). While faber is paused **nothing new
 starts**, Docker or native: the loop claims no jobs, a parked Docker claim stays
@@ -618,7 +618,7 @@ throughput.
 ## CPU admission (ADR-0019)
 
 CPU is admitted, enforced and learned the same way memory is, on a design
-[ADR-0019](adrs/0019-cpu-is-a-deadline-resource.md) lays out in full. This
+[ADR-0019](../docs/adrs/0019-cpu-is-a-deadline-resource.md) lays out in full. This
 section is the terse version, kept in sync with it.
 
 - **Shares.** Every class carries a CPU share in millicores for each
@@ -655,7 +655,7 @@ section is the terse version, kept in sync with it.
 - **Config.** `[autolimit] cpu = "auto" | "off"`; absent is `unstated`, which
   behaves as `off` but is warned at boot and shown as its own state — the
   same grant shape as `dind`
-  ([ADR-0013](adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)),
+  ([ADR-0013](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)),
   because turning this on tightens admission and reaches follower hosts
   unattended. Knobs: `cpu_overcommit` (1.25), `reserve_cpus` (1.0),
   `profiling_cpus` (4.0 cores), `cpu_pause_pressure` (40%),
@@ -672,7 +672,7 @@ section is the terse version, kept in sync with it.
 Memory and CPU say nothing about disk. In September 2026 they admitted a handful of
 jobs into a Docker volume with little room left, and the jobs filled it until
 containerd's own writes failed.
-[ADR-0024](adrs/0024-a-full-disk-stops-admission-not-docker.md) lays out the
+[ADR-0024](../docs/adrs/0024-a-full-disk-stops-admission-not-docker.md) lays out the
 design. Here is the short version.
 
 - **The floor.** `[host] disk_admission_floor_gib`: while the volume backing Docker
@@ -686,7 +686,7 @@ design. Here is the short version.
   the job ends, whichever is sooner ([#161](https://github.com/rejifald/faber-legacy/issues/161)), and is
   admitted only if free space stays at or above the floor once its own charge and
   the window's are taken off
-  ([ADR-0032](adrs/0032-the-disk-gate-charges-the-job-it-admits.md) §1). The
+  ([ADR-0032](../docs/adrs/0032-the-disk-gate-charges-the-job-it-admits.md) §1). The
   charge is 10 GiB for a job whose profile grants dind (`unstated` included) and
   3 GiB for any other: over a 10 GiB floor a dind job needs 20 GiB free and a
   light one 13. A parked claim says which charge it waits on, and so does
@@ -742,7 +742,7 @@ design. Here is the short version.
 Every budget above is sized from `docker info`. On macOS that is a VM carved out
 of the operator's Mac, which never gives memory back once the guest has touched
 it, so the VM's size is the Mac's only memory reservation.
-[ADR-0021](adrs/0021-the-machine-share-is-declared-not-left-over.md) adds the
+[ADR-0021](../docs/adrs/0021-the-machine-share-is-declared-not-left-over.md) adds the
 machine itself. Here is the short version.
 
 - **The reading.** A loop of its own reads the machine every 10 s, on every host:

@@ -87,5 +87,5 @@ cat <<EOF
 
   Updating later: fleet autoupdate (opt-in, ADR-0006) installs the daemon and,
   beside it, the VM launcher and the guest agent; the menu-bar app follows the
-  daemon on its own (ADR-0034). By hand, from source: docs/manual-update.md.
+  daemon on its own (ADR-0034). By hand, from source: guide/manual-update.md.
 EOF

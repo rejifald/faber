@@ -32,7 +32,7 @@
 #
 # Bump RUNNER_VERSION when GitHub deprecates the runner — it announces a minimum
 # and then refuses older ones. Releases: https://github.com/actions/runner/releases
-# faber warns per profile ahead of the cutoff; docs/operating.md, "When GitHub retires
+# faber warns per profile ahead of the cutoff; guide/operating.md, "When GitHub retires
 # the runner version", has the steps.
 ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}
@@ -40,8 +40,12 @@ FROM ubuntu:${UBUNTU_VERSION}
 ARG RUNNER_VERSION=2.335.1
 ARG NODE_VERSION=22.20.0
 ARG DOCKER_CLI_VERSION=27.5.1
-# Set by buildx; defaulted so a plain `docker build` on arm64 still works.
-ARG TARGETARCH=arm64
+# Set by BuildKit and buildx to the platform being built. The legacy builder
+# (a `docker build` with no buildx, as Debian's docker.io package ships) leaves
+# it empty, so every step below falls back to the architecture of the base
+# image it runs in, which is the host's. No fixed default: one would build the
+# wrong runner on every host of the other architecture (tests/runner_dockerfile.rs).
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -62,10 +66,11 @@ RUN apt-get update \
 
 # The GitHub Actions runner, at /runner — the conventional install dir, and where
 # faber's cache mount expects to find a sibling (`/runner/_cache`, ADR-0005).
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) RUNNER_ARCH=x64 ;; \
       arm64) RUNNER_ARCH=arm64 ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && mkdir -p /runner \
  && curl -fsSL -o /tmp/runner.tar.gz \
@@ -79,9 +84,11 @@ RUN case "${TARGETARCH}" in \
 # Node, from the official tarball rather than a distro package, so the version is
 # exactly the one pinned above. faber's on-demand image variants (ADR-0008) shell
 # out to `npx` in this image, so a base without Node cannot be varied.
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) NODE_ARCH=x64 ;; \
       arm64) NODE_ARCH=arm64 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && curl -fsSL -o /tmp/node.tar.xz \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
@@ -97,9 +104,11 @@ RUN case "${TARGETARCH}" in \
 # at all and no DOCKER_HOST, so this client fails immediately against a socket
 # that isn't there — which is the point (ADR-0013). It stays in the image so one
 # image serves both kinds of profile.
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) DOCKER_ARCH=x86_64 ;; \
       arm64) DOCKER_ARCH=aarch64 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && curl -fsSL -o /tmp/docker.tgz \
       "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" \

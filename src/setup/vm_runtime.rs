@@ -874,7 +874,7 @@ fn companion_step(s: &HostState, ids: plan::Ids, c: Companion<'_>) -> Step {
                          {what} installed beside it may not speak to it. Setup never runs \
                          the installed copy to ask its version. Build faber, faber-vm and \
                          faber-agent into one directory and run setup from there \
-                         (docs/manual-update.md, step 5), or pass --launcher PATH with \
+                         (guide/manual-update.md, step 5), or pass --launcher PATH with \
                          faber-agent beside it"
                     ),
                 )
