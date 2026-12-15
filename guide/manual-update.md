@@ -22,7 +22,7 @@ does it all.
 
 The `curl` commands below speak to a pre-cut daemon, whose API is plain TCP on
 `127.0.0.1:8787`. From v0.4.0 that port answers only a dashboard session
-([ADR-0028](adrs/0028-the-control-api-knows-its-caller.md)): send the same
+([ADR-0028](../docs/adrs/0028-the-control-api-knows-its-caller.md)): send the same
 requests to the control socket instead, as the operator or with `sudo`, for
 example `curl -s --unix-socket "/Library/Application Support/faber/control.sock"
 http://faber/api/state`. `faber drain` and `faber status` pick the right one

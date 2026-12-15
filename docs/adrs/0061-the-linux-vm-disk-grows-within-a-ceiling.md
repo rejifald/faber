@@ -279,7 +279,7 @@ The protocol bump means faber and its supervisor must update **together**. Under
 ADR-0026 they already do, since the launcher's version matches faber's. But a
 mismatched pair, old supervisor with new daemon or the reverse, starts **no VM at
 all**, macOS or Linux, until both sides update: the handshake refuses a version it
-does not speak. A manual install updates both in one step (`docs/manual-update.md`).
+does not speak. A manual install updates both in one step (`guide/manual-update.md`).
 A follower does the same through the release channel. The peer host goes second,
 after the builder has grown once.
 

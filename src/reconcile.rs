@@ -395,7 +395,7 @@ pub struct Config {
     /// The services a job may declare (ADR-0046 §2). Empty unless the operator
     /// wrote a `[services.*]` table, in which case provisioning is unchanged.
     pub services: crate::services::ServicesPolicy,
-    /// The pull-through mirror (`[mirror]`, docs/mirrors.md). `None` is the
+    /// The pull-through mirror (`[mirror]`, guide/mirrors.md). `None` is the
     /// feature off: no Docker call is made for it at all.
     pub mirror: Option<crate::mirror::MirrorPolicy>,
     /// The per-host VM layout (`[linux_vm]`, `[macos_vm]`, ADR-0051). The
@@ -2070,7 +2070,7 @@ pub struct StateView {
     /// Each git mirror's size, last refresh and last refresh error (ADR-0035 §5).
     /// Empty with mirrors off. Additive: older clients ignore it.
     pub git_mirrors: Vec<crate::git_mirror::MirrorView>,
-    /// The pull-through mirror's state and its attention rows (docs/mirrors.md).
+    /// The pull-through mirror's state and its attention rows (guide/mirrors.md).
     /// `null` with `[mirror]` absent. Additive: older clients ignore it.
     pub mirror: Option<crate::mirror::MirrorView>,
     /// The GitHub credential (ADR-0027): whether it is usable, whose it is, when

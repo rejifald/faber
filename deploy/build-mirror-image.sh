@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Build the faber-mirror service image from this checkout (ADR-0047;
-# docs/mirrors.md).
+# guide/mirrors.md).
 #
 # The image is tagged `faber-mirror:<version>`, where <version> is the
 # `[package] version` in this checkout's Cargo.toml: the tag a faber built from
@@ -17,7 +17,7 @@
 #
 # On a set-up macOS host the runners' engine is faber's own Linux VM, which only
 # `_faber` may reach. Build anywhere you have Docker with --save, then load the
-# file as `_faber` (docs/mirrors.md has the exact command).
+# file as `_faber` (guide/mirrors.md has the exact command).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -3,7 +3,7 @@
 //! Replaces the old fixed-`concurrency` semaphore for Docker jobs. Concurrency is
 //! emergent: a job is admitted only if it fits a memory budget — and, once
 //! `autolimit.cpu = "auto"`, a CPU budget too (ADR-0019). See
-//! `docs/autolimiter.md` for the full design; the short version:
+//! `guide/autolimiter.md` for the full design; the short version:
 //!
 //! - **Gate 1** (feed-forward, faber-internal): `Σ reservations + next ≤ budget`,
 //!   debited at admission so a batch is counted before it ramps.

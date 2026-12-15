@@ -317,7 +317,7 @@ async fn the_npm_client_installs_through_the_mirror() {
     assert!(after_miss.bytes_from_upstream >= demo.len() as u64);
 
     // 2. The lockfile npm wrote names the mirror: npm records the registry it
-    //    fetched from (docs/mirrors.md says so, for a job that commits one).
+    //    fetched from (guide/mirrors.md says so, for a job that commits one).
     let written = resolved(&app, "faber-e2e-demo");
     assert_eq!(
         written,
@@ -375,7 +375,7 @@ async fn the_npm_client_installs_through_the_mirror() {
     // 6. Authenticated: a token written for the mirror's own URL is sent, and
     //    the mirror forwards every such request as is, uncached, though it holds
     //    the tarball. (A token written for //registry.npmjs.org/ is not sent to
-    //    the mirror at all: docs/mirrors.md tells those jobs to opt out.)
+    //    the mirror at all: guide/mirrors.md tells those jobs to opt out.)
     let authed = root.join("authed");
     depend_on(&authed, "faber-e2e-demo");
     std::fs::write(
