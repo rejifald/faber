@@ -39,7 +39,7 @@ leaves the app, and says how to remove it.
 
 **Amended 2026-10-31.** Every setup run moves the app along with the daemon, not
 only the first. Until the cut, hosts are updated from source builds
-(`docs/manual-update.md`), and a source build keeps the release version it started
+(`guide/manual-update.md`), and a source build keeps the release version it started
 from: a v0.3.12 binary built a week later still reads `0.3.12`. So did the app
 installed the week before, so setup counted it current. The daemon moved and the
 menu bar stayed a week behind. The bundle now carries a `FaberBuild` key in its

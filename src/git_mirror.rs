@@ -7,7 +7,7 @@
 //! credentials, and mounts it **read-only** into that repo's runner containers at
 //! [`MOUNT`], exporting [`ENV`]. A workflow step writes the path into the
 //! workspace's `objects/info/alternates` before checkout, and the fetch then
-//! transfers only what the mirror lacks (docs/git-mirror.md).
+//! transfers only what the mirror lacks (guide/git-mirror.md).
 //!
 //! What keeps it safe, in the order the ADR decides it:
 //!

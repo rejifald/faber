@@ -30,7 +30,7 @@ The key ships off; absent, the floor stays one job.
 accepted (2026-09-24). Recorded before implementation, as
 [ADR-0007](0007-faber-owns-the-docker-host.md) was. It adds a term for the
 machine faber runs on to two existing budgets: the autolimiter's Gate 1
-([docs/autolimiter.md](../autolimiter.md)) and
+([guide/autolimiter.md](../../guide/autolimiter.md)) and
 [ADR-0019](0019-cpu-is-a-deadline-resource.md)'s CPU budget. Neither design
 changes.
 

@@ -225,7 +225,7 @@ verification tier).
 
 - **Within one repo the rank is partly advisory, and that is accepted.** The tier
   decides when the repo gets capacity. For jobs that share labels it does not decide
-  which of them uses it (Context, fact 2). The settings page and `docs/autolimiter.md`
+  which of them uses it (Context, fact 2). The settings page and `guide/autolimiter.md`
   state this next to the key, so a rule like "push before pull_request in owner/demo"
   is not read as a guarantee. A guarantee would need runners pinned to their job, which
   GitHub's JIT runners do not offer. This ADR does not attempt it.

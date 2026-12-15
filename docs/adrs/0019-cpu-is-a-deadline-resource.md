@@ -15,12 +15,12 @@ accepted (2026-09-17). The configuration surface is `CpuMode`, `CpuConfig` and
 CPU fields (`src/docker.rs`); admission and learning live in `src/limiter.rs`.
 
 Supersedes the "CPU is compressible" premise in
-[docs/autolimiter.md](../autolimiter.md), amended alongside this ADR.
+[guide/autolimiter.md](../../guide/autolimiter.md), amended alongside this ADR.
 
 ## Context
 
 The autolimiter admits Docker jobs by memory alone.
-[docs/autolimiter.md](../autolimiter.md) states the reason directly: CPU is
+[guide/autolimiter.md](../../guide/autolimiter.md) states the reason directly: CPU is
 compressible — "oversubscribe and the kernel time-slices, jobs run slower but
 nothing dies" — so admission is "memory-only; CPU stays over-committed and
 uncapped."
@@ -80,7 +80,7 @@ overcommit still assumes *some* compressibility, just a bounded amount instead
 of an unlimited one (§6 explains why 1.25 and not more).
 
 The same monotonic-ticket FIFO and head set-aside
-[docs/autolimiter.md](../autolimiter.md) already uses for memory governs CPU
+[guide/autolimiter.md](../../guide/autolimiter.md) already uses for memory governs CPU
 too: one queue, one ordering, both dimensions checked against it, rather than a
 second queue that could reorder the two resources against each other. A class
 whose CPU share alone exceeds the whole budget is the one place CPU is allowed
@@ -97,7 +97,7 @@ a memory want would not be.
 The runner container is started under `--cpus` set to the largest runner share
 across the queued cohort — the same reason memory sizes the *container cap* to
 the cohort rather than to the minted-for class
-([docs/autolimiter.md](../autolimiter.md): "the cap is sized for the cohort,
+([guide/autolimiter.md](../../guide/autolimiter.md): "the cap is sized for the cohort,
 the reservation for the class"). A JIT runner is not job-pinned, so whichever
 job GitHub actually hands it must already fit the container it lands in. The
 *reservation* charged to the ledger stays the minted-for class's own share,
