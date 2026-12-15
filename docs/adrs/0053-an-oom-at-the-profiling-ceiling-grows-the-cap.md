@@ -11,7 +11,7 @@ owner: rejifald
 ## Status
 
 accepted (2026-10-28, owner). Closes #304 and #357. Amends the escalation guard in
-[docs/autolimiter.md](../autolimiter.md) (*Recommendations & escalation*). The
+[guide/autolimiter.md](../../guide/autolimiter.md) (*Recommendations & escalation*). The
 guard's rule that the interim is a clamp, never a floor, stands unchanged.
 
 ## Context

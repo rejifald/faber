@@ -38,7 +38,7 @@ the host's logs by another.
 
 It amends:
 
-- [docs/autolimiter.md](../autolimiter.md):
+- [guide/autolimiter.md](../../guide/autolimiter.md):
   - *The shadow p75 reservation*, which gains the p90 figures on every host (§1).
   - *`reserve = "p75"`*, which says the enum has two values, and the tunables table.
 - [ADR-0033](0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md):

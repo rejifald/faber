@@ -381,10 +381,10 @@ a second Mac has shown the numbers.
   for a VM at a fixed size; when following, faber gives the memory back by a restart, and
   the paragraph says so. Restarting through the supervisor gains a third reason besides
   revival and disk growth, by the same stop and start, never by killing the launcher.
-- `docs/autolimiter.md`: "faber never resizes the VM" (*The machine's share*) holds only
+- `guide/autolimiter.md`: "faber never resizes the VM" (*The machine's share*) holds only
   for the declared share, and "a VM resize is pending" stops being an example of an
   operator hold for a host that follows.
-- `docs/operating.md`: "a VM never gives memory back" gains the restart that does.
+- `guide/operating.md`: "a VM never gives memory back" gains the restart that does.
 - ADR-0021 gains a status line pointing here.
 
 ## Alternatives considered

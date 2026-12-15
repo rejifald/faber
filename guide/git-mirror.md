@@ -1,6 +1,6 @@
 # Git mirror: jobs borrow git objects from a store only faber writes
 
-[ADR-0035](adrs/0035-jobs-borrow-git-objects-from-a-mirror-only-faber-writes.md)
+[ADR-0035](../docs/adrs/0035-jobs-borrow-git-objects-from-a-mirror-only-faber-writes.md)
 decides this; this page is how to use it.
 
 Every job's `actions/checkout` downloads objects the host fetched minutes earlier
@@ -34,7 +34,7 @@ git_mirror = true
   any docker profile grants dind, and a daemon that boots on that anyway leaves the
   mirror off. See [Not beside dind](#not-beside-dind).
 - **The token needs Contents: read** on the watched repos while the key is on
-  ([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)'s
+  ([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)'s
   table), and **Pull requests: read**, which listing the open PRs for the refspec
   needs. `faber auth link` asks for both when a profile turns the mirror on. faber
   fetches with the token it already holds.
@@ -132,9 +132,9 @@ faber's GitHub token on the Docker engine that runs jobs: a refresh mounts it in
 a short-lived container there, and the LFS mirror keeps it in a volume for as long
 as it runs. It is faber's one fine-grained token, so it carries Administration:
 write on every watched repo, which also covers deleting a repository
-([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)). A job
+([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)). A job
 given dind is root on that engine
-([ADR-0026](adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)): it can read
+([ADR-0026](../docs/adrs/0026-job-code-runs-only-inside-vms-faber-owns.md)): it can read
 any volume and any container there, and plant a `config` or a hook in a mirror for
 the next refresh to obey. The owner decided that no GitHub credential may enter a
 VM. A broker on the host, in an ADR of its own, will fetch for the mirrors; until
@@ -143,7 +143,7 @@ it does, faber keeps both away from dind:
 - **Refused where you are looking.** `faber check-config` and the settings save
   refuse `git_mirror = true` or `[mirror.lfs]` while any docker profile grants
   dind: `dind = true`, or no `dind` key at all, which still grants
-  ([ADR-0013](adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)).
+  ([ADR-0013](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)).
 - **Off, and said so, at boot.** A daemon that boots on such a file starts anyway
   (a release never refuses to boot on a config it did not write). It leaves both
   mirrors off, and says so in a warning at every boot and in a notice on the
@@ -210,7 +210,7 @@ root job could read it, so treat it as read.
    nothing done with the old one. Administration: write lets its holder register
    self-hosted runners, add deploy keys and collaborators, and rewrite the rules
    that protect a repository
-   ([ADR-0027](adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
+   ([ADR-0027](../docs/adrs/0027-github-access-is-an-explicit-fine-grained-grant.md)).
    On each repository the old token reached, review its:
    - self-hosted runners;
    - deploy keys;
@@ -284,7 +284,7 @@ A failed refresh leaves the previous mirror in place. A stale mirror is still
 correct, only less useful, and nothing about it fails a job.
 
 While the mirror is off or held off, the dashboard's Overview shows a neutral
-hint ([the speed-up hints ADR](adrs/0068-faber-says-when-a-faster-way-to-run-jobs-is-off.md)): how
+hint ([the speed-up hints ADR](../docs/adrs/0068-faber-says-when-a-faster-way-to-run-jobs-is-off.md)): how
 long checkout took on this host's runs in the last 7 days, why the mirror is
 not in use, and what turning it on, or back on, takes. Held off beside dind, it
 also says how many runs were given a Docker daemon in those 7 days, so a grant

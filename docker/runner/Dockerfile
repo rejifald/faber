@@ -32,7 +32,7 @@
 #
 # Bump RUNNER_VERSION when GitHub deprecates the runner — it announces a minimum
 # and then refuses older ones. Releases: https://github.com/actions/runner/releases
-# faber warns per profile ahead of the cutoff; docs/operating.md, "When GitHub retires
+# faber warns per profile ahead of the cutoff; guide/operating.md, "When GitHub retires
 # the runner version", has the steps.
 ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}

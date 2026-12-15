@@ -136,15 +136,15 @@ acknowledged", which opens to list them. The dashboard's alarm cards and the Mem
 warning cards do the same, from the daemon's one list.
 
 The sources are the thirteen banners the old popover chose between, the
-pull-through mirror's three rows ([mirrors](../mirrors.md)), plus the
+pull-through mirror's three rows ([mirrors](../../guide/mirrors.md)), plus the
 update notices that need the operator:
 
 | Severity | Row | Action |
 |---|---|---|
 | bad | Profile image missing (#63) | — |
-| bad | Mirror image missing, with the image and its build command in mono ([mirrors](../mirrors.md)) | — |
-| bad | Mirror down, with how many jobs it affected ("Mirror down, 3 jobs affected"), since-when and the last error in mono. The runner names are the dashboard's, never the popover's ([mirrors](../mirrors.md)) | — |
-| warn | Mirror passing through, with the reason ([mirrors](../mirrors.md)) | — |
+| bad | Mirror image missing, with the image and its build command in mono ([mirrors](../../guide/mirrors.md)) | — |
+| bad | Mirror down, with how many jobs it affected ("Mirror down, 3 jobs affected"), since-when and the last error in mono. The runner names are the dashboard's, never the popover's ([mirrors](../../guide/mirrors.md)) | — |
+| warn | Mirror passing through, with the reason ([mirrors](../../guide/mirrors.md)) | — |
 | bad | Runner retiring, 3 days or fewer (#64) | — |
 | warn | GitHub token expires in N days (ADR-0027), worded from `expires_at_ms` with the command in mono (the daemon's reason only when the date is missing); the token still claims, so it is not blocking and carries Dismiss. The tooltip gains ` · token expires in Nd`; the glyph does not change | **Dismiss** |
 | bad | Can't reach GitHub | — |

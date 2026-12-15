@@ -191,7 +191,7 @@ volumes are on the host's disk and there are no VMs.
 
 Each section is a Panel with a title, a one-line state in its header (On, Off, or a count),
 and a body. An *Off* body is one sentence naming the setting in mono and linking to its doc
-(`docs/mirrors.md`, `docs/git-mirror.md`, ADR-0046, ADR-0055). None of these keys is
+(`guide/mirrors.md`, `guide/git-mirror.md`, ADR-0046, ADR-0055). None of these keys is
 editable in Settings as of this writing, so the line names the key; it links to a form
 only once Settings can edit it. Sizes age as R1 says.
 
