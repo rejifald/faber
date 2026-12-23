@@ -2814,9 +2814,10 @@ async fn inspect_container_image(name: &str) -> Option<String> {
     .filter(|id| untrusted::image_id(id))
 }
 
-/// Whether the daemon answers at all — the cheapest liveness question there is,
-/// and the one [`crate::host::revive_docker`] uses to decide whether a restart
-/// actually worked. Deliberately not the availability probe: that runs a
+/// Whether the daemon answers at all — the cheapest liveness question there is.
+/// The limiter asks it when the availability probe fails, so that only a daemon
+/// that does not answer is ever restarted, and [`crate::host::revive_docker`] uses
+/// it to decide whether a restart actually worked. Deliberately not the availability probe: that runs a
 /// container, which a daemon can fail while still being alive enough to answer.
 pub(crate) async fn daemon_answers() -> bool {
     docker_ok(&["version", "--format", "{{.Server.Version}}"], CLI_TIMEOUT)
@@ -8196,7 +8197,7 @@ mod tests {
         // A timeout may have started a runner that took the JIT config: never.
         assert!(!retry_launch_without_mirror(
             true,
-            "docker run -d exceeded 120s — daemon unresponsive"
+            "docker run -d exceeded 120s — no answer in time"
         ));
     }
 
