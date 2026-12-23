@@ -24,6 +24,7 @@ do {
     print("FAIL cannot create a temporary directory: \(error)")
     exit(1)
 }
+testMonotonicTime(harness, sources: entitlementsPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })
 testSlots(harness)
 testLogTimestamps(harness)
 testSubnets(harness)

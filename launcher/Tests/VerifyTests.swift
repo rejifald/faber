@@ -68,7 +68,7 @@ private func testVerifyCodec(_ t: Harness) {
 @MainActor
 private func testVerifyPhases(_ t: Harness) {
     let d = AgentDeadlines(ready: 600, reply: 1.5, started: 120, verified: 300)
-    let t0 = Date(timeIntervalSince1970: 1_760_700_000)
+    let t0 = MonotonicTime(uptime: 1_000)
     func proven() throws -> AgentPhaseMachine {
         var m = AgentPhaseMachine(deadlines: d, since: t0)
         _ = try m.observe(AgentStatus(.waitingConsole))
@@ -90,7 +90,7 @@ private func testVerifyPhases(_ t: Harness) {
         t.check("a verdict that changes is bad_phase", violation { _ = try changed.observe(AgentStatus(.verified, failed: [])) } == .badPhase)
         var back = m
         t.check("verifying after verified is bad_phase", violation { _ = try back.observe(AgentStatus(.verifying)) } == .badPhase)
-        t.accepts("verified is in time whenever") { try m.checkDeadlines(now: t0.addingTimeInterval(10_000)) }
+        t.accepts("verified is in time whenever") { try m.checkDeadlines(now: t0 + 10_000) }
 
         var job = try proven()
         job.verifying(at: t0)
@@ -104,8 +104,8 @@ private func testVerifyPhases(_ t: Harness) {
         var slow = try proven()
         slow.verifying(at: t0)
         _ = try slow.observe(AgentStatus(.verifying))
-        t.accepts("checks within the deadline") { try slow.checkDeadlines(now: t0.addingTimeInterval(299)) }
-        t.check("checks past the deadline are timeout", violation { try slow.checkDeadlines(now: t0.addingTimeInterval(301)) } == .timeout)
+        t.accepts("checks within the deadline") { try slow.checkDeadlines(now: t0 + 299) }
+        t.check("checks past the deadline are timeout", violation { try slow.checkDeadlines(now: t0 + 301) } == .timeout)
     } catch {
         t.check("verify phase fixtures", false, "\(error)")
     }

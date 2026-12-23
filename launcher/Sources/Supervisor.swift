@@ -226,7 +226,7 @@ final class Supervisor: @unchecked Sendable {
         let fd: Int32
         var phase = Phase.greeting
         var buffer: [UInt8] = []
-        var lastActivity = Date()
+        var lastActivity = MonotonicTime.now()
         init(fd: Int32) { self.fd = fd }
     }
 
@@ -395,7 +395,7 @@ final class Supervisor: @unchecked Sendable {
             return
         }
         c.buffer.append(contentsOf: chunk[0..<n])
-        c.lastActivity = Date()
+        c.lastActivity = .now()
         guard let lf = c.buffer.firstIndex(of: 0x0A) else {
             if c.buffer.count >= maxFrame { drop(c) }  // oversized: closed without a reply
             return
@@ -750,8 +750,8 @@ final class Supervisor: @unchecked Sendable {
     }
 
     private func tick() {
-        let now = Date()
-        for c in Array(connections.values) where now.timeIntervalSince(c.lastActivity) > config.idleSeconds {
+        let now = MonotonicTime.now()
+        for c in Array(connections.values) where now.seconds(since: c.lastActivity) > config.idleSeconds {
             drop(c)
         }
         for vm in Array(vms.values) where vm.isLive {

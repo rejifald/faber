@@ -564,8 +564,8 @@ func decodeHandoffReport(_ line: [UInt8]) throws -> HandoffReport {
 // MARK: - Deadline I/O
 
 /// Milliseconds left until `deadline`, at least 0.
-func millisecondsLeft(_ deadline: Date) -> Int32 {
-    Int32(max(0, min(Double(Int32.max), deadline.timeIntervalSinceNow * 1000)))
+func millisecondsLeft(_ deadline: MonotonicTime) -> Int32 {
+    Int32(min(Double(Int32.max), deadline.secondsLeft * 1000))
 }
 
 /// Why a deadline read or write stopped.
@@ -578,7 +578,7 @@ enum DeadlineIOError: Error, Equatable {
 }
 
 /// Wait for `events` on `fd` until `deadline`; true when ready, false on timeout.
-func waitFor(_ fd: Int32, _ events: Int16, until deadline: Date) throws -> Bool {
+func waitFor(_ fd: Int32, _ events: Int16, until deadline: MonotonicTime) throws -> Bool {
     while true {
         var p = pollfd(fd: fd, events: events, revents: 0)
         let n = poll(&p, 1, millisecondsLeft(deadline))
@@ -593,7 +593,7 @@ func waitFor(_ fd: Int32, _ events: Int16, until deadline: Date) throws -> Bool 
 }
 
 /// Write every byte before `deadline` to a non-blocking descriptor.
-func writeAll(_ fd: Int32, _ bytes: [UInt8], until deadline: Date) throws {
+func writeAll(_ fd: Int32, _ bytes: [UInt8], until deadline: MonotonicTime) throws {
     var done = 0
     while done < bytes.count {
         guard try waitFor(fd, Int16(POLLOUT), until: deadline) else { throw DeadlineIOError.timeout }
@@ -610,7 +610,7 @@ func writeAll(_ fd: Int32, _ bytes: [UInt8], until deadline: Date) throws {
 /// Read one LF-terminated frame of at most `cap` bytes before `deadline` from a non-blocking
 /// descriptor. It never asks for more than the cap leaves room for, and bytes after the LF are
 /// a second frame sent unasked: lockstep is broken.
-func readFrame(_ fd: Int32, cap: Int, until deadline: Date) throws -> [UInt8] {
+func readFrame(_ fd: Int32, cap: Int, until deadline: MonotonicTime) throws -> [UInt8] {
     var buffer: [UInt8] = []
     var chunk = [UInt8](repeating: 0, count: cap)
     while true {
@@ -639,7 +639,7 @@ struct StreamFrameReader {
     private var buffer: [UInt8] = []
 
     /// The next frame, LF included, of at most `cap` bytes, before `deadline`.
-    mutating func next(_ fd: Int32, cap: Int, until deadline: Date) throws -> [UInt8] {
+    mutating func next(_ fd: Int32, cap: Int, until deadline: MonotonicTime) throws -> [UInt8] {
         var chunk = [UInt8](repeating: 0, count: cap)
         while true {
             if let lf = buffer.firstIndex(of: 0x0A) {

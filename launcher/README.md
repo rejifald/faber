@@ -75,6 +75,11 @@ launcher/ci.sh              # build both, test, and validate --wall-only over a 
 The sources: `Sources/` is the launcher, `agent/` the guest agent, and `Shared/` the strict
 codec and socket plumbing both compile (Foundation and Darwin only, never Virtualization).
 
+Every wait, timeout and elapsed time is a `MonotonicTime` (`Shared/MonotonicTime.swift`),
+never a `Date`: the wall clock can step, and a guest's does soon after boot, when it first
+syncs. A unit test scans the sources for the wall clock and allows only the timestamps that
+are logged or recorded.
+
 `run`'s first line is `faber_vm=<version> protocol=<n>`, and `faber-vm protocol` prints
 the child protocol (below) that `run` speaks to its supervisor. `--version` prints the same stamp as faber: `<Cargo.toml version>+g<commit>`, or
 `$FABER_VERSION` when that is set.

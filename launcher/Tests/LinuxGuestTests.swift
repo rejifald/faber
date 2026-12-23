@@ -78,8 +78,8 @@ private func readToEOF(_ fd: Int32, max: Int = 4096) -> [UInt8] {
 }
 
 private func waitUntil(seconds: Double = 5, _ ok: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
+    let deadline = MonotonicTime.now() + seconds
+    while MonotonicTime.now() < deadline {
         if ok() { return true }
         usleep(20_000)
     }

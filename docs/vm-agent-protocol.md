@@ -86,7 +86,10 @@ holds the launcher's frames to the same strictness, as defence in depth.
     start), 275 s in all. So a start the guest still counts as on time is never
     stopped as an agent error.
   - **verified:** after `verify`, the agent must report `verified` within 360 s.
-  A missed deadline is a violation (`timeout`).
+  A missed deadline is a violation (`timeout`). Every deadline, the guest's own
+  included, is counted on the machine's monotonic clock, so a step of the wall
+  clock neither ends one early nor puts it off, and time the host sleeps is not
+  counted.
 - **probe and begin never wait behind a poll for long.** They are serialized with
   the status poll. If a poll's exchange is still in flight after 300 ms, the child
   answers the supervisor `wrong_state` without sending anything, which is no
