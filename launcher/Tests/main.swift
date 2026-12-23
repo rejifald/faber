@@ -52,6 +52,7 @@ testVerify(harness)
 testArmFileVault(harness, arm: armPath)
 testVerifyDiagnostics(harness, scratch)
 testUpdates(harness, provision: provisionPath)
+testWallGate(harness, scratch, provision: provisionPath)
 scratch.remove()
 
 print("faber-vm-tests: \(harness.passed) passed, \(harness.failed) failed, \(harness.skipped) skipped")
