@@ -10,14 +10,20 @@
 //! GiB). Inflated caps then trip the escalation guard and exhaust the
 //! budget, which is what parks every other claim. Attribution therefore keys on
 //! GitHub's own `job.runner_name`, harvested each discovery cycle.
+//!
+//! The answer is one value, [`RanJob`]. Every run asks for it the same way, when it
+//! ends ([`ran_job`]): a fresh one, one adopted after a restart, a container or a
+//! macOS VM. Everything that names the job of a finished run reads it, from the run
+//! itself or off its `outcome` line ([`RanJob::from_line`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::audit::now_ms;
+use crate::docker::RunReport;
 use crate::github::{Github, GithubError, Job, WorkflowRun, ACTIVE_STATUSES};
 use crate::limiter::class_key;
 
@@ -56,11 +62,216 @@ const EXECUTED_LOOKUP_SLACK: Duration = Duration::from_secs(60);
 
 /// The learner class of a job GitHub named, and its human label.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Class {
+pub struct Class {
     /// The autolimiter's key ([`class_key`]).
-    pub(crate) key: String,
+    pub key: String,
     /// `repo · workflow · job` ([`job_label`]).
-    pub(crate) label: String,
+    pub label: String,
+}
+
+/// Which job ran on a runner, as far as faber knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RanJob {
+    /// The job the runner was minted for.
+    minted_for: u64,
+    ran: Ran,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ran {
+    /// The job it was minted for: GitHub names the runner on it.
+    Minted(Class),
+    /// Another job, by id. Its class is `None` only when read off an audit line,
+    /// which carries the class and the label in fields of their own.
+    Other(u64, Option<Class>),
+    /// Taken to be the job it was minted for, with nothing from GitHub to say so:
+    /// not asked, no answer, or no job names the runner. The outcome names that
+    /// job, and nothing may be learned from the run.
+    Assumed,
+    /// faber stopped the runner at job start and never found the job GitHub had
+    /// handed it (#103). The job it was minted for ran elsewhere, so the outcome
+    /// is the runner's alone.
+    Unknown,
+}
+
+impl RanJob {
+    /// The job `minted_for`, on faber's word alone: what a run is until GitHub was
+    /// asked about it.
+    pub fn assumed(minted_for: u64) -> Self {
+        Self {
+            minted_for,
+            ran: Ran::Assumed,
+        }
+    }
+
+    /// The answer an `outcome` line carries, from its `job_id`, `executed_job_id`
+    /// and `job_unknown`: the one place those three fields are read. A line does
+    /// not say whether GitHub confirmed the minted job, so that one reads back as
+    /// assumed; the line's `class` is what says the run was learned from.
+    pub fn from_line(job_id: u64, executed_job_id: Option<u64>, job_unknown: Option<bool>) -> Self {
+        let ran = match executed_job_id {
+            _ if job_unknown == Some(true) => Ran::Unknown,
+            Some(ran) if ran != job_id => Ran::Other(ran, None),
+            _ => Ran::Assumed,
+        };
+        Self {
+            minted_for: job_id,
+            ran,
+        }
+    }
+
+    /// The job the runner was minted for: the `job_id` of the outcome line, and
+    /// the claim's key. Not the job to show; that is [`Self::job_id`].
+    pub fn minted_for(&self) -> u64 {
+        self.minted_for
+    }
+
+    /// The job to show as the one that ran, or `None` when faber cannot name one.
+    pub fn job_id(&self) -> Option<u64> {
+        match self.ran {
+            Ran::Minted(_) | Ran::Assumed => Some(self.minted_for),
+            Ran::Other(job, _) => Some(job),
+            Ran::Unknown => None,
+        }
+    }
+
+    /// The job that ran when it is not the one the runner was minted for: the
+    /// line's `executed_job_id`.
+    pub fn other(&self) -> Option<u64> {
+        match self.ran {
+            Ran::Other(job, _) => Some(job),
+            _ => None,
+        }
+    }
+
+    /// Whether faber cannot say which job ran: the line's `job_unknown`.
+    pub fn is_unknown(&self) -> bool {
+        self.ran == Ran::Unknown
+    }
+
+    /// Whether the outcome is the minted job's, so that what the claim knows about
+    /// that job describes the run.
+    pub fn is_minted(&self) -> bool {
+        matches!(self.ran, Ran::Minted(_) | Ran::Assumed)
+    }
+
+    /// The class of the job that ran, when GitHub named the job: the only class a
+    /// run's measurements may be learned into.
+    pub fn class(&self) -> Option<&Class> {
+        match &self.ran {
+            Ran::Minted(class) => Some(class),
+            Ran::Other(_, class) => class.as_ref(),
+            Ran::Assumed | Ran::Unknown => None,
+        }
+    }
+
+    /// The label of the job to show, given the claim's label for the minted job.
+    pub fn label(&self, minted: Option<&str>) -> Option<String> {
+        match self.class() {
+            Some(class) => Some(class.label.clone()),
+            None if self.is_minted() => minted.map(str::to_string),
+            None => None,
+        }
+    }
+}
+
+/// How a run ended, for what may be asked about it and learned from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    /// faber stopped the runner at job start (ADR-0059 §6). It took a job, which
+    /// need not be the one it was minted for, and ran none of it.
+    StoppedAtStart,
+    /// Reclaimed idle: it ran no job, so there is none to ask about.
+    Reclaimed,
+    /// It hit the lifetime cap or an infra failure: whatever it ran is not
+    /// representative of its class.
+    CutShort,
+    /// It ran its job to an end.
+    Finished,
+}
+
+impl RunEnd {
+    pub(crate) fn of(report: &RunReport, stopped_at_start: bool) -> Self {
+        if stopped_at_start {
+            Self::StoppedAtStart
+        } else if report.reclaimed {
+            Self::Reclaimed
+        } else if report.timed_out || report.infra_error {
+            Self::CutShort
+        } else {
+            Self::Finished
+        }
+    }
+}
+
+/// A runner whose run has ended, as [`ran_job`] asks about it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EndedRunner<'a> {
+    pub(crate) repo: &'a str,
+    /// The name GitHub knows it by.
+    pub(crate) name: &'a str,
+    /// The job it was minted for.
+    pub(crate) minted_for: u64,
+    /// When it could first have taken a job: its admission, or its container's or
+    /// VM's own start for one adopted after a restart.
+    pub(crate) since_ms: u64,
+}
+
+/// Which job ran on `runner`, asked once its run has ended in `end`: the same
+/// question for every run, whoever started it. Never asked while adopting, which
+/// sends GitHub nothing (ADR-0011).
+///
+/// A run cut short teaches nothing, so its answer only names the job: with
+/// GitHub's rate budget low it is read from the harvest alone.
+///
+/// No answer leaves the job the runner was minted for, unlearned. Except for a
+/// runner stopped at job start: one refused because faber found no job at all took
+/// a job that is not the one it was minted for, which ran elsewhere, and naming
+/// that one would show it failed (#103).
+pub(crate) async fn ran_job(
+    gh: &Github,
+    harvest: &Mutex<Harvest>,
+    runner: EndedRunner<'_>,
+    end: RunEnd,
+) -> RanJob {
+    let EndedRunner {
+        repo,
+        name,
+        minted_for,
+        since_ms,
+    } = runner;
+    let found = match end {
+        RunEnd::Reclaimed => return RanJob::assumed(minted_for),
+        RunEnd::CutShort if gh.rate_budget_low() => {
+            executed_class(&*harvest.lock().await, repo, name)
+        }
+        _ => look_up(gh, harvest, repo, name, since_ms).await,
+    };
+    let ran = match found {
+        Some((job, class)) if job == minted_for => Ran::Minted(class),
+        Some((job, class)) => {
+            info!(
+                "runner {name} ran job {job} ({}), not the job it was minted for ({minted_for})",
+                class.label
+            );
+            Ran::Other(job, Some(class))
+        }
+        None if end == RunEnd::StoppedAtStart => {
+            info!(
+                "runner {name} was stopped at job start and no GitHub job records it as \
+                 its runner: its outcome is recorded as job unknown, not as job {minted_for}"
+            );
+            Ran::Unknown
+        }
+        None => {
+            info!(
+                "runner {name}: no GitHub job records it as its runner — its outcome names \
+                 job {minted_for}, which it was minted for, and nothing is learned from it"
+            );
+            Ran::Assumed
+        }
+    };
+    RanJob { minted_for, ran }
 }
 
 /// The human label for a job: `repo · workflow · job`. One shape, one function,
@@ -69,6 +280,18 @@ pub(crate) struct Class {
 /// exactly the sort of thing that makes a log searchable only by accident.
 pub(crate) fn job_label(repo: &str, workflow: Option<&str>, job_name: &str) -> String {
     format!("{repo} · {} · {job_name}", workflow.unwrap_or("workflow"))
+}
+
+/// The workflow and the job a [`job_label`] names, or `None` for text of another
+/// shape. A workflow's name may itself hold the separator: `job`, when the caller
+/// knows it, says where the workflow ends. Without it the first separator does, and
+/// the two parts still join back into the same label.
+pub(crate) fn names_in(label: &str, job: Option<&str>) -> Option<(String, String)> {
+    const SEP: &str = " · ";
+    let (_, names) = label.split_once(SEP)?;
+    let known = job.and_then(|job| Some((names.strip_suffix(job)?.strip_suffix(SEP)?, job)));
+    let (workflow, job) = known.or_else(|| names.split_once(SEP))?;
+    Some((workflow.to_string(), job.to_string()))
 }
 
 /// Fold this cycle's scan into the runner→executed-job map, then drop mappings past
@@ -127,7 +350,7 @@ fn executed_class(map: &Harvest, repo: &str, runner: &str) -> Option<(u64, Class
 /// that went from queued to completed in that gap never reaches the scan at
 /// all (it lists active runs only). So a miss asks GitHub itself, once, over
 /// the runs that changed since `since_ms` (the runner's admission).
-pub(crate) async fn look_up(
+async fn look_up(
     gh: &Github,
     harvest: &Mutex<Harvest>,
     repo: &str,
@@ -290,5 +513,48 @@ mod tests {
         assert_eq!(map.len(), 1, "still inside the TTL");
         harvest_executed(&mut map, &[], 1_001 + ttl);
         assert!(map.is_empty(), "past the TTL");
+    }
+
+    /// The fields an `outcome` line carries, read back.
+    #[test]
+    fn a_line_reads_back_as_the_job_it_names() {
+        let read = |executed, unknown| {
+            let ran = RanJob::from_line(7, executed, unknown);
+            assert_eq!(ran.minted_for(), 7);
+            (
+                ran.job_id(),
+                ran.other(),
+                ran.is_minted(),
+                ran.is_unknown(),
+                ran.label(Some("claim's")),
+            )
+        };
+        let claims = Some("claim's".to_string());
+        assert_eq!(
+            read(None, None),
+            (Some(7), None, true, false, claims.clone())
+        );
+        // An executed id equal to the minted one is the same job.
+        assert_eq!(read(Some(7), None), (Some(7), None, true, false, claims));
+        assert_eq!(read(Some(9), None), (Some(9), Some(9), false, false, None));
+        assert_eq!(read(None, Some(true)), (None, None, false, true, None));
+        assert_eq!(read(Some(9), Some(true)), (None, None, false, true, None));
+    }
+
+    #[test]
+    fn a_label_gives_back_the_names_it_was_made_from() {
+        let named = |w: &str, j: &str| Some((w.to_string(), j.to_string()));
+        for (workflow, job) in [("ci", "build"), ("ci · nightly", "e2e::web · 2")] {
+            let label = job_label("owner/demo", Some(workflow), job);
+            assert_eq!(names_in(&label, Some(job)), named(workflow, job));
+            // Without the job, the two parts still join into the same label.
+            let (w, j) = names_in(&label, None).unwrap();
+            assert_eq!(job_label("owner/demo", Some(&w), &j), label);
+        }
+        // A job the label does not end in says nothing about it.
+        let label = "owner/demo · ci · build";
+        assert_eq!(names_in(label, Some("lint")), named("ci", "build"));
+        assert_eq!(names_in("owner/demo", None), None);
+        assert_eq!(names_in("owner/demo · build", None), None);
     }
 }

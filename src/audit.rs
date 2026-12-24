@@ -81,8 +81,8 @@ pub struct Record {
     pub class: Option<String>,
     /// Human job label (`repo · workflow · job`) — on an `outcome`, the class the
     /// sample belongs to (so the dashboard can name it after a restart); on a
-    /// `decision`, the job the verdict was about. Same shape either way, so one
-    /// grep finds a job's whole story.
+    /// `decision`, the job the verdict was about; on a `mint`, the job the runner
+    /// was minted for. Same shape every time, so one grep finds a job's whole story.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Observed runner-container memory peak (MiB).
@@ -592,7 +592,9 @@ impl Record {
     }
 
     /// Build a `mint` record: faber chose `runner` as the name of the runner it is
-    /// about to register on `repo` for `job_id`, under `profile`.
+    /// about to register on `repo` for `job_id`, under `profile`. `label` is that
+    /// job's, which is how a later process knows the workflow's name: a container
+    /// carries only its id, and a macOS VM not even that.
     ///
     /// Written before the runner registers, by the process that mints it, so a
     /// later process can tell this host's own runners from any other (#105). A
@@ -607,8 +609,9 @@ impl Record {
     /// binary and config). ADR-0026's VMs close it on a set-up host: none shares a
     /// host folder (`checkWall`, in `launcher/Sources/Wall.swift`, refuses any
     /// directory-sharing device), so no guest can write to this log through one.
-    pub fn mint(repo: &str, job_id: u64, runner: &str, profile: &str) -> Self {
+    pub fn mint(repo: &str, job_id: u64, runner: &str, profile: &str, label: &str) -> Self {
         Self {
+            label: Some(label.to_string()),
             runner: Some(runner.to_string()),
             profile: Some(profile.to_string()),
             ..Self::new(MINT, repo, job_id)
@@ -906,6 +909,13 @@ pub struct Entry {
     /// See [`Record::job_unknown`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_unknown: Option<bool>,
+}
+
+impl Entry {
+    /// The job that ran on an `outcome` line's runner.
+    pub fn ran(&self) -> crate::attribution::RanJob {
+        crate::attribution::RanJob::from_line(self.job_id, self.executed_job_id, self.job_unknown)
+    }
 }
 
 /// A tolerant view of any audit line, for replay filtering.
