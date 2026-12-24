@@ -104,20 +104,26 @@ pub struct Clocks {
 impl Clocks {
     /// One reading of the VM's free space against the janitor's floor. `None`
     /// (unread) leaves the clock as it is: an unknown is not evidence either way.
-    pub fn vm_free(&mut self, free_mib: Option<u64>, floor_gib: u64, now: Ms) {
+    ///
+    /// `committed`: see [`State::committed`]. Room that appears then does not end
+    /// the episode.
+    pub fn vm_free(&mut self, free_mib: Option<u64>, floor_gib: u64, now: Ms, committed: bool) {
         let Some(free) = free_mib else { return };
         if crate::host::below_disk_floor(floor_gib, Some(free)) {
             self.below_floor_since.get_or_insert(now);
-        } else {
+        } else if !committed {
             self.below_floor_since = None;
             self.janitor_last = None;
         }
     }
 
     /// A janitor pass ended: `freed` when it freed something or the pressure
-    /// lifted, `false` when it freed nothing or backed off.
-    pub fn janitor(&mut self, freed: bool, now: Ms) {
-        self.janitor_last = Some((now, freed));
+    /// lifted, `false` when it freed nothing or backed off. While `committed`
+    /// ([`State::committed`]) a pass that freed something says nothing new.
+    pub fn janitor(&mut self, freed: bool, now: Ms, committed: bool) {
+        if !(freed && committed) {
+            self.janitor_last = Some((now, freed));
+        }
     }
 
     /// The disk gate refused a Docker job.
@@ -136,10 +142,10 @@ impl Clocks {
     /// the janitor has had a pass in that time that freed nothing; above it the
     /// janitor runs none, so the gate's own clock is the other trigger.
     ///
-    /// `held`: the grow's own hold is on. No claim reaches the disk gate then, so
-    /// its refusals stop because of the hold, not because there is room: the
-    /// gate's clock does not age while it is held.
-    pub fn trigger(&self, now: Ms, held: bool) -> Option<Trigger> {
+    /// `committed`: see [`State::committed`]. No claim reaches the disk gate under
+    /// the grow's own hold, so its refusals stop because of the hold, not because
+    /// there is room: the gate's last refusal does not go stale then.
+    pub fn trigger(&self, now: Ms, committed: bool) -> Option<Trigger> {
         let long = |since: Ms| now.saturating_sub(since) >= ms(SHORT_FOR);
         if let Some(since) = self.below_floor_since {
             if long(since) && matches!(self.janitor_last, Some((at, false)) if at >= since) {
@@ -147,7 +153,7 @@ impl Clocks {
             }
         }
         if let (Some(since), Some(last)) = (self.gate_refusing_since, self.gate_refused_at) {
-            if long(since) && (held || now.saturating_sub(last) <= ms(REFUSAL_STALE)) {
+            if long(since) && (committed || now.saturating_sub(last) <= ms(REFUSAL_STALE)) {
                 return Some(Trigger::GateRefusing);
             }
         }
@@ -369,6 +375,18 @@ struct State {
     view: Option<GrowView>,
 }
 
+impl State {
+    /// The grow is being applied: claims are held for it, the VM is restarting,
+    /// or the operator asked for it. Room that appears now does not call it off.
+    /// A drain empties the VM, so its last job's containers going, or a janitor
+    /// pass over what they left, can lift the disk above the floor for a moment.
+    /// Taking that for a cure released the hold just as the restart was possible,
+    /// and the jobs let back in filled the same small disk again.
+    fn committed(&self) -> bool {
+        self.forced || matches!(self.phase, Phase::Holding { .. } | Phase::Restarting)
+    }
+}
+
 /// The grow state shared between the policy loop and the parts it touches.
 #[derive(Debug)]
 pub struct Grow(Mutex<State>);
@@ -455,12 +473,19 @@ impl Grow {
         self.lock().clocks.gate_refused(now);
     }
 
+    /// The disk gate let a Docker job through, which ends its run of refusals
+    /// unless the grow is already being applied ([`State::committed`]).
     pub fn gate_passed(&self) {
-        self.lock().clocks.gate_passed();
+        let mut s = self.lock();
+        if !s.committed() {
+            s.clocks.gate_passed();
+        }
     }
 
     pub fn janitor(&self, freed: bool, now: Ms) {
-        self.lock().clocks.janitor(freed, now);
+        let mut s = self.lock();
+        let committed = s.committed();
+        s.clocks.janitor(freed, now, committed);
     }
 
     // --- the operator and the dashboard ------------------------------------
@@ -556,7 +581,8 @@ impl Applier {
         let (grew, resize_due) = {
             let mut s = self.grow.lock();
             let floor = s.floor_gib;
-            s.clocks.vm_free(vm_free, floor, now);
+            let committed = s.committed();
+            s.clocks.vm_free(vm_free, floor, now, committed);
             let grew = match (s.last_disk, disk) {
                 (Some(a), Some(b)) if b.bytes > a.bytes => Some((a.bytes, b.bytes)),
                 _ => None,
@@ -610,9 +636,8 @@ impl Applier {
 
         let decided = {
             let s = self.grow.lock();
-            let held = matches!(s.phase, Phase::Holding { .. } | Phase::Restarting);
             pending(&Inputs {
-                trigger: s.clocks.trigger(now, held),
+                trigger: s.clocks.trigger(now, s.committed()),
                 disk,
                 resized_at: s.resized_at,
                 fault: s.fault.is_some(),

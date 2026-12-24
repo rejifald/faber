@@ -245,6 +245,14 @@ pins down what the text left open, or a case the tests found.
   30-minute clocks start over when the supervisor reports a larger file. Without that,
   one long run of gate refusals set off a second step the moment the first restart
   finished, before anyone could see whether 32 GiB helped.
+- **Room that appears during a drain does not call the grow off (§2, §3 step 3).**
+  Added 2026-12-23. A drain empties the VM, so the last job's containers going can lift
+  the disk above the floor for a moment, and so can a janitor pass over what they left.
+  Recomputing pending from that reading released the hold just as the restart became
+  possible, and the jobs let back in filled the same disk again. So once claims are held
+  for a grow, or the operator has asked for one, a reading above the floor, a janitor
+  pass that freed something and a job the disk gate admits change nothing. A fault, a
+  full Mac volume or the ceiling still end it. While a grow only waits, room that appears calls it off as before.
 - **"No Docker runner is busy" (§3 step 2)** is read as no admitted Docker claim. That
   is stricter than busy (an idle registered runner counts), so the idle path only
   starts on a host with nothing up; the two retire passes then guard the race as
