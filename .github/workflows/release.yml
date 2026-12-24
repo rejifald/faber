@@ -113,7 +113,7 @@ jobs:
           required=(
             "linux · fmt · clippy · test · ui · infra"
             "test · macos-latest"
-            "desktop · cargo check"
+            "desktop · cargo test"
             "launcher · macos"
           )
           runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=100" \
