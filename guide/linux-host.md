@@ -40,7 +40,7 @@ one.
 - **`_faber` is root-equivalent.** Setup adds `_faber` to group `docker`, and
   access to the Docker socket is root on the host. A compromise of the daemon is
   a compromise of the machine. Setup's plan says so before it asks.
-- **No macOS jobs.** A `backend = "vm"` profile needs the macOS VM runtime.
+- **No macOS jobs.** A `backend = "macos-vm"` profile needs the macOS VM runtime.
 - **No release binary, so no automatic updates.** Releases ship macOS assets
   only (`.github/workflows/release.yml`). Build faber from source, and to update,
   build again and run `sudo faber setup` from the new binary.

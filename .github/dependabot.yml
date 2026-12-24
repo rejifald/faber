@@ -35,7 +35,7 @@
 # group, and a PR, of their own, never folded into a bump of anything else. A bump
 # of a faber-release dependency changes the app's lockfile too, which Dependabot
 # does not do from the root entry: refresh it with `cargo update -p <crate>` in
-# desktop/src-tauri, or `desktop · cargo check --locked` stays red.
+# desktop/src-tauri, or `desktop · cargo test` stays red.
 #
 # tests/workflow_pins.rs fails if a lockfile or a composite action under
 # .github/actions has no entry here.

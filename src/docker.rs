@@ -5693,7 +5693,10 @@ pub fn cap_deadline_ms(started_ms: u64, runner_timeout: Duration) -> Option<u64>
 ///   very check a reclaim makes ([`reclaim_clearance`], ADR-0017), so it takes no
 ///   new job on a host whose docker profiles are off. A busy one, or one faber's
 ///   records do not vouch for (#105), is refused and left to finish or to the
-///   cap. One that has exited is torn down.
+///   cap.
+///
+/// The caller passes running containers only. One that has exited stays until the
+/// VM is on again, when boot adoption handles it.
 pub(crate) async fn retire_unwatched(
     gh: &Github,
     a: &Adopted,
