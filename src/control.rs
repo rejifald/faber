@@ -354,6 +354,8 @@ pub fn sudo_command(w: &Widening, old: &FileConfig, new: &FileConfig) -> String 
                 crate::gate::OnBypass::Enforce => "enforce",
             },
         ),
+        "gate.job_start_search_secs" => set(&w.key, &g.job_start_search_secs.to_string()),
+        "gate.job_start_deadline_secs" => set(&w.key, &g.job_start_deadline_secs.to_string()),
         "trusted_actors" => list(&w.key, &new.trusted_actors),
         "denied_actors" => list(&w.key, &new.denied_actors),
         "host.dind_requires_label" => match h.dind_requires_label {
@@ -414,15 +416,16 @@ pub fn shell_quote(value: &str) -> String {
 /// added or changed, or an extension or Postgres major added, and a mirror
 /// switched on (a profile's `git_mirror` or `mirror`, `[mirror]`, or its
 /// `lfs` or `npm` table added or changed), `[autolimit] probe_image` changed,
-/// and `[host] pull_unqualified_images` turned on. Empty means the change is
-/// routine.
+/// `[host] pull_unqualified_images` turned on, and (ADR-0059) a `[gate]`
+/// job-start deadline shortened. Empty means the change is routine.
 ///
 /// The test for each field (#238): does it widen what runs next to a
 /// privileged container, a Docker socket or a secret? The narrowing direction
 /// of each stays routine: a `[needs]` tool removed or an exact list that only
 /// loses versions, an `env` or `job_env` entry removed, `cache_volume` or a
 /// mirror turned off, a `[services.*]` table removed or one losing extensions
-/// or versions, `pull_unqualified_images` set to `false`.
+/// or versions, `pull_unqualified_images` set to `false`, a job-start deadline
+/// lengthened.
 ///
 /// Comparisons are exact: a respelled entry reads as one gone and one gained,
 /// which can only over-report.
@@ -636,6 +639,26 @@ pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
             "gate.on_bypass",
             "gate.on_bypass enforce -> record",
         ));
+    }
+    // 2a. The job-start deadlines (ADR-0059 §2) shortened. With less time to
+    // find and judge a job, more jobs end at the hook's deadline outcome, which
+    // on a private repository under `record` runs them unverified. A longer one
+    // is routine. An unstated key reads as its default on both sides.
+    for (key, before, after) in [
+        (
+            "gate.job_start_search_secs",
+            old.gate.job_start_search_secs,
+            new.gate.job_start_search_secs,
+        ),
+        (
+            "gate.job_start_deadline_secs",
+            old.gate.job_start_deadline_secs,
+            new.gate.job_start_deadline_secs,
+        ),
+    ] {
+        if after < before {
+            out.push(widening(key, format!("{key} {before} -> {after}")));
+        }
     }
     if !old.trusted_actors.is_empty() {
         if new.trusted_actors.is_empty() {
@@ -3517,6 +3540,179 @@ mod tests {
         assert!(keys(&registry_on(), &base()).is_empty(), "true -> false");
     }
 
+    /// One job-start timer's key and its field.
+    type Timer = (&'static str, fn(&mut FileConfig) -> &mut u64);
+
+    #[test]
+    fn shortening_a_job_start_timer_widens_and_lengthening_it_does_not() {
+        let timers: [Timer; 2] = [
+            ("gate.job_start_search_secs", |c| {
+                &mut c.gate.job_start_search_secs
+            }),
+            ("gate.job_start_deadline_secs", |c| {
+                &mut c.gate.job_start_deadline_secs
+            }),
+        ];
+        for (key, timer) in timers {
+            let stated = *timer(&mut base());
+            let (mut shorter, mut longer) = (base(), base());
+            *timer(&mut shorter) = stated - 1;
+            *timer(&mut longer) = stated + 1;
+            assert_eq!(keys(&base(), &shorter), [key], "{key} shorter");
+            assert!(keys(&base(), &longer).is_empty(), "{key} longer");
+            assert!(keys(&shorter, &shorter).is_empty(), "{key} unchanged");
+            let n = needs(&trust_widening(&base(), &shorter), &base(), &shorter);
+            assert_eq!(
+                n[0].command,
+                format!("sudo faber config set {key} {}", stated - 1)
+            );
+        }
+    }
+
+    /// The other direction of `every_widening_key_is_a_field_with_a_sudo_command`:
+    /// every settings field with a `sudo` command is a change `trust_widening`
+    /// reports. The fields come from `FORM_SCHEMA`, so a new `sudo` field with no
+    /// example here fails, and so does one whose example is not reported.
+    #[test]
+    fn every_field_with_a_sudo_command_is_reported_as_a_widening() {
+        /// The field, the widening key its change is reported under, and the
+        /// change to `base()`.
+        type Example = (&'static str, &'static str, fn(&mut FileConfig));
+        let examples: &[Example] = &[
+            ("gate.allowed_events", "gate.allowed_events", |c| {
+                c.gate.allowed_events.push("release".into())
+            }),
+            ("gate.allow_public_repos", "gate.allow_public_repos", |c| {
+                c.gate.allow_public_repos = true
+            }),
+            (
+                "gate.allow_job_token_dispatches",
+                "gate.allow_job_token_dispatches",
+                |c| c.gate.allow_job_token_dispatches = true,
+            ),
+            ("gate.on_bypass", "gate.on_bypass", |c| {
+                c.gate.on_bypass = OnBypass::Record
+            }),
+            (
+                "gate.job_start_search_secs",
+                "gate.job_start_search_secs",
+                |c| c.gate.job_start_search_secs -= 1,
+            ),
+            (
+                "gate.job_start_deadline_secs",
+                "gate.job_start_deadline_secs",
+                |c| c.gate.job_start_deadline_secs -= 1,
+            ),
+            ("trusted_actors", "trusted_actors", |c| {
+                c.trusted_actors.push("someone".into())
+            }),
+            ("denied_actors", "denied_actors", |c| {
+                c.denied_actors.clear()
+            }),
+            ("autolimit.probe_image", "autolimit.probe_image", |c| {
+                c.autolimit.probe_image = "ghcr.io/owner/probe".into()
+            }),
+            ("runner_image.dockerfile", "runner_image.dockerfile", |c| {
+                c.runner_image.build = crate::config::ImageBuildMode::OnDemand;
+                c.runner_image.dockerfile = Some("/etc/faber/variant.Dockerfile".into());
+            }),
+            (
+                "host.dind_requires_label",
+                "host.dind_requires_label",
+                |c| c.host.dind_requires_label = Some(false),
+            ),
+            ("update.enabled", "update.enabled", |c| {
+                c.update.enabled = true
+            }),
+            ("update.repo", "update.repo", |c| {
+                c.update.repo = "owner/demo".into()
+            }),
+            ("update.maturity_secs", "update.maturity_secs", |c| {
+                c.update.maturity_secs = 3600
+            }),
+            ("update.pin", "update.pin", |c| {
+                c.update.pin = Some("0.4.1".into())
+            }),
+            // Routing widens only ahead of a dind profile, or while one drops
+            // grants.
+            ("profile.labels", "profiles.routing", |c| {
+                c.profiles[0].dind = Some(true);
+                c.profiles[0].labels.push("extra".into());
+            }),
+            ("profile.backend", "profile.linux-docker.backend", |c| {
+                c.profiles[0].backend = BackendKind::MacosVm
+            }),
+            ("profile.image", "profile.linux-docker.image", |c| {
+                c.profiles[0].image = Some("ghcr.io/owner/my-runner".into())
+            }),
+            ("profile.dind", "profile.linux-docker.dind", |c| {
+                c.profiles[0].dind = Some(true)
+            }),
+            (
+                "profile.dind_image",
+                "profile.linux-docker.dind_image",
+                |c| {
+                    c.profiles[0].dind = Some(true);
+                    c.profiles[0].dind_image = Some("docker:27-dind".into());
+                },
+            ),
+            (
+                "profile.cache_volume",
+                "profile.linux-docker.cache_volume",
+                |c| c.profiles[0].cache_volume = true,
+            ),
+            (
+                "profile.git_mirror",
+                "profile.linux-docker.git_mirror",
+                |c| c.profiles[0].git_mirror = true,
+            ),
+            ("profile.mirror", "profile.linux-docker.mirror", |c| {
+                c.profiles[0].mirror = true
+            }),
+            (
+                "profile.drop_grants",
+                "profile.linux-docker.drop_grants",
+                // `old` drops one grant, set below.
+                |c| c.profiles[0].drop_grants.clear(),
+            ),
+            ("profile.env", "profile.linux-docker.env", |c| {
+                c.profiles[0]
+                    .env
+                    .insert("HTTPS_PROXY".into(), "http://proxy.example".into());
+            }),
+        ];
+
+        let schema = crate::settings::FORM_SCHEMA;
+        let section_fields = schema
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .filter(|f| f.sudo.is_some())
+            .map(|f| f.key.to_string());
+        let profile_fields = schema
+            .profile_fields
+            .iter()
+            .filter(|f| f.sudo.is_some())
+            .map(|f| format!("profile.{}", f.key));
+        for field in section_fields.chain(profile_fields) {
+            let (_, key, change) = examples
+                .iter()
+                .find(|(f, _, _)| *f == field)
+                .unwrap_or_else(|| panic!("{field} has a sudo command and no example here"));
+            let mut old = base();
+            old.gate.on_bypass = OnBypass::Enforce;
+            old.gate.allowed_events = vec!["push".into()];
+            old.host.dind_requires_label = Some(true);
+            if field == "profile.drop_grants" {
+                old.profiles[0].drop_grants = vec!["10.0.0.5/32 5432/tcp".into()];
+            }
+            let mut new = old.clone();
+            change(&mut new);
+            let found = keys(&old, &new);
+            assert!(found.iter().any(|k| k == key), "{field}: {found:?}");
+        }
+    }
+
     /// One registry field and how to change it.
     type FieldCase = (&'static str, fn(&mut FileConfig));
 
@@ -3660,6 +3856,18 @@ mod tests {
                 |c| c.denied_actors.clear(),
             ),
             (
+                "job-start search shortened",
+                "gate.job_start_search_secs",
+                |c| c.gate.job_start_search_secs = 120,
+                |c| c.gate.job_start_search_secs = 90,
+            ),
+            (
+                "job-start deadline shortened",
+                "gate.job_start_deadline_secs",
+                |c| c.gate.job_start_deadline_secs = 180,
+                |c| c.gate.job_start_deadline_secs = 150,
+            ),
+            (
                 "pin set",
                 "update.pin",
                 |c| c.update.pin = None,
@@ -3739,6 +3947,8 @@ mod tests {
         new.gate.allowed_events.push("release".into());
         new.gate.allow_public_repos = true;
         new.gate.on_bypass = OnBypass::Record;
+        new.gate.job_start_search_secs -= 1;
+        new.gate.job_start_deadline_secs -= 1;
         new.trusted_actors.push("someone".into());
         new.denied_actors.clear();
         old.host.dind_requires_label = Some(true);
@@ -3760,7 +3970,7 @@ mod tests {
             .env
             .insert("HTTPS_PROXY".into(), "http://proxy.example".into());
         let found = keys(&old, &new);
-        assert_eq!(found.len(), 21, "{found:?}");
+        assert_eq!(found.len(), 23, "{found:?}");
         let schema = crate::settings::FORM_SCHEMA;
         for key in found {
             let field = match key.strip_prefix("profile.") {
