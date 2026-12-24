@@ -7710,13 +7710,6 @@ fn merge_cohorts(acc: &mut CohortSightings, fresh: HashMap<usize, Vec<String>>, 
     acc.retain(|_, classes| !classes.is_empty());
 }
 
-/// Rebuild the limiter's learned caps and CPU shares from replayed audit history,
-/// so a restart does not re-profile every class.
-///
-/// Every replayed record already qualified for learning (it carries a `class`),
-/// and CPU is seeded from exactly those records, through the same censoring rule a
-/// live run gets — a throttled sample comes back as "at least this much", not as
-/// the quota it was held to.
 /// Whether a finished run may teach the class learner anything. A lifetime-cap
 /// kill, an idle reclaim or an infra failure ran no representative job, and a
 /// runner faber stopped at job start (ADR-0059 §6) took a job that is not the
@@ -7726,6 +7719,13 @@ fn learns_from(report: &RunReport, stopped_at_start: bool) -> bool {
     RunEnd::of(report, stopped_at_start) == RunEnd::Finished
 }
 
+/// Rebuild the limiter's learned caps and CPU shares from replayed audit history,
+/// so a restart does not re-profile every class.
+///
+/// Every replayed record already qualified for learning (it carries a `class`),
+/// and CPU is seeded from exactly those records, through the same censoring rule a
+/// live run gets — a throttled sample comes back as "at least this much", not as
+/// the quota it was held to.
 fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
     for o in replayed {
         let label = o
@@ -16594,6 +16594,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a scan finds when `runner` was handed job 9, `ci · lint`.
+    fn lint_on(runner: &str) -> (WorkflowRun, Vec<Job>) {
+        let (mut run, mut jobs) = run_with_job(9, "in_progress");
+        run.name = Some("ci".to_string());
+        jobs[0].name = "lint".to_string();
+        jobs[0].runner_name = Some(runner.to_string());
+        (run, jobs)
+    }
+
     /// An orchestrator whose log holds `mint`, the line faber wrote for
     /// `faber-7-1000`, against a GitHub that answers with `route`.
     async fn restarted_orch(
@@ -16732,26 +16741,18 @@ pub(crate) mod tests {
     }
 
     /// The same through the real provision task: a Docker claim is admitted, its
-    /// registration is refused, and GitHub names job 9 on its runner. Its `mint`
-    /// line carries the label of the job it was minted for.
+    /// registration is refused, and the harvest names job 9 on its runner. Nothing
+    /// started, so GitHub hears of the registration alone. Its `mint` line carries
+    /// the label of the job it was minted for.
     #[tokio::test]
     async fn a_provisioned_run_leaves_a_labelled_mint_and_names_the_job_that_ran() {
-        type Published = Arc<std::sync::Mutex<Option<String>>>;
-        static PUBLISHED: std::sync::OnceLock<Published> = std::sync::OnceLock::new();
         fn route(request: &str) -> (&'static str, &'static str) {
             if request.contains("/generate-jitconfig") {
                 return ("503 Service Unavailable", r#"{"message":"stand-in"}"#);
             }
-            if !request.contains("/actions/runs/41/jobs") {
-                return sibling_ran(request);
-            }
-            let runner = PUBLISHED.get().unwrap().lock().unwrap().clone().unwrap();
-            let jobs = serde_json::json!({"jobs": [
-                {"id": 9, "name": "lint", "status": "completed", "runner_name": runner},
-            ]});
-            ("200 OK", Box::leak(jobs.to_string().into_boxed_str()))
+            sibling_ran(request)
         }
-        let published = PUBLISHED.get_or_init(Arc::default).clone();
+        let published: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let labels = vec!["docker".to_string()];
         let profile = Profile {
             name: "linux-docker".to_string(),
@@ -16761,15 +16762,17 @@ pub(crate) mod tests {
             )),
             policy: TrustPolicy::new([], [], labels.clone()),
         };
-        let (base, _) = spawn_routed_api(route).await;
+        let (base, seen) = spawn_routed_api(route).await;
         let (orch, tmp) = test_orch_on(vec![profile], Github::at(base));
         orch.limiter.set_vm_total_for_test(20_480);
         let claim = Claim {
             containerized: true,
-            runner_name: published,
+            runner_name: published.clone(),
             ..drain_claim(watch::channel(false).0, false)
         };
         orch.inflight.lock().await.insert(7, claim);
+        // Held until the runner has its name, so the outcome waits for the harvest.
+        let mut harvest = orch.executed.lock().await;
         let task = spawn_provision(
             orch.clone(),
             "owner/demo".to_string(),
@@ -16789,10 +16792,25 @@ pub(crate) mod tests {
                 job_labels: labels,
             },
         );
+        let name = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let name = published.lock().unwrap().clone();
+                match name {
+                    Some(name) => break name,
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("the runner is named");
+        harvest_executed(&mut harvest, &[lint_on(&name)], now_ms());
+        drop(harvest);
         tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the provision ends at the refused registration")
             .expect("provision task");
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "the registration alone: {asked:?}");
         let lines = audit_lines(&tmp);
         let mint = lines.iter().find(|l| l["kind"] == "mint").unwrap();
         assert_eq!(mint["label"], "owner/demo · nightly · build");
@@ -16842,20 +16860,21 @@ pub(crate) mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
-    /// A run that hit its cap or an infra failure still names the job it took, but
-    /// that is all the answer is for: it is never learned from, and with GitHub's
-    /// rate budget low nothing is sent for it.
+    /// A run that hit its cap, or whose running container was lost, still names the
+    /// job it took, but that is all the answer is for: it is never learned from, and
+    /// with GitHub's rate budget low nothing is sent for it.
     #[tokio::test]
     async fn a_run_cut_short_names_its_job_and_teaches_nothing() {
         let timed_out = RunReport {
             timed_out: true,
             ..oom_kill()
         };
-        let infra = RunReport {
+        let lost = RunReport {
             infra_error: true,
+            lost: true,
             ..oom_kill()
         };
-        for report in [timed_out.clone(), infra] {
+        for report in [timed_out.clone(), lost] {
             let (orch, tmp, _) = restarted_orch(sibling_ran, None).await;
             orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &report)
                 .await;
@@ -16878,6 +16897,38 @@ pub(crate) mod tests {
         let rec = outcome_line(&tmp);
         assert!(rec.get("executed_job_id").is_none(), "{rec}");
         assert_eq!(rec["label"], "owner/demo · ci · build", "the claim's own");
+    }
+
+    /// A backend that failed before a job could run costs GitHub nothing, so a storm
+    /// of failed starts multiplies no requests. Its outcome names the job the
+    /// harvest already has for the runner, or else the minted one.
+    #[tokio::test]
+    async fn a_failed_start_asks_github_nothing_and_reads_the_harvest() {
+        let failed = RunReport {
+            infra_error: true,
+            ..Default::default()
+        };
+        for harvested in [false, true] {
+            let (orch, tmp, seen) = restarted_orch(sibling_ran, None).await;
+            let run = footprint_run(7, None);
+            if harvested {
+                orch.harvest_executed(&[lint_on(run.runner)], now_ms())
+                    .await;
+            }
+            orch.conclude(run, WHOLE_RUN, 0, &failed).await;
+            let asked = seen.lock().unwrap().clone();
+            assert!(asked.is_empty(), "{asked:?}");
+            let rec = outcome_line(&tmp);
+            assert_eq!(rec["job_id"], 7);
+            if harvested {
+                assert_eq!(rec["executed_job_id"], 9, "{rec}");
+                assert_eq!(rec["label"], "owner/demo · ci · lint");
+            } else {
+                assert!(rec.get("executed_job_id").is_none(), "{rec}");
+                assert_eq!(rec["label"], "owner/demo · ci · build");
+            }
+            assert!(rec.get("class").is_none(), "{rec}");
+        }
     }
 
     /// An adopted runner's OOM bumps the class of the job that ran, and arms the

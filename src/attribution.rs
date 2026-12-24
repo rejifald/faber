@@ -183,9 +183,12 @@ pub(crate) enum RunEnd {
     StoppedAtStart,
     /// Reclaimed idle: it ran no job, so there is none to ask about.
     Reclaimed,
-    /// It hit the lifetime cap or an infra failure: whatever it ran is not
-    /// representative of its class.
+    /// It hit the lifetime cap, or its running container was lost: it may well have
+    /// taken a job, but whatever it ran is not representative of its class.
     CutShort,
+    /// The backend failed, and not by losing a running container: as far as faber
+    /// knows, before a job could run.
+    FailedToStart,
     /// It ran its job to an end.
     Finished,
 }
@@ -196,8 +199,10 @@ impl RunEnd {
             Self::StoppedAtStart
         } else if report.reclaimed {
             Self::Reclaimed
-        } else if report.timed_out || report.infra_error {
+        } else if report.timed_out || (report.infra_error && report.lost) {
             Self::CutShort
+        } else if report.infra_error {
+            Self::FailedToStart
         } else {
             Self::Finished
         }
@@ -222,7 +227,9 @@ pub(crate) struct EndedRunner<'a> {
 /// sends GitHub nothing (ADR-0011).
 ///
 /// A run cut short teaches nothing, so its answer only names the job: with
-/// GitHub's rate budget low it is read from the harvest alone.
+/// GitHub's rate budget low it is read from the harvest alone. So is the answer
+/// for a failed start, always: there is most likely no job to find, and a storm of
+/// them must not multiply requests.
 ///
 /// No answer leaves the job the runner was minted for, unlearned. Except for a
 /// runner stopped at job start: one refused because faber found no job at all took
@@ -242,10 +249,13 @@ pub(crate) async fn ran_job(
     } = runner;
     let found = match end {
         RunEnd::Reclaimed => return RanJob::assumed(minted_for),
+        RunEnd::FailedToStart => executed_class(&*harvest.lock().await, repo, name),
         RunEnd::CutShort if gh.rate_budget_low() => {
             executed_class(&*harvest.lock().await, repo, name)
         }
-        _ => look_up(gh, harvest, repo, name, since_ms).await,
+        RunEnd::StoppedAtStart | RunEnd::CutShort | RunEnd::Finished => {
+            look_up(gh, harvest, repo, name, since_ms).await
+        }
     };
     let ran = match found {
         Some((job, class)) if job == minted_for => Ran::Minted(class),
@@ -265,7 +275,7 @@ pub(crate) async fn ran_job(
         }
         None => {
             info!(
-                "runner {name}: no GitHub job records it as its runner — its outcome names \
+                "runner {name}: no job is known to have run on it — its outcome names \
                  job {minted_for}, which it was minted for, and nothing is learned from it"
             );
             Ran::Assumed
