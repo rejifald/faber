@@ -110,10 +110,10 @@ sample is ever taken for such a class, and the learner only lowers a cap on
 evidence that never arrives.
 
 So `limits_for` / `reservation_for` / `sizing_for` take the grant and zero the
-dind half, and `record_run` stores a zero dind cap for a run that reported no
-daemon. The cohort needs no special handling: a sizing cohort is one profile's
-queue, so every class in it shares the grant, and there is no peer whose dind
-could raise the ceiling.
+dind half, and the learner stores a zero dind cap for a run that reported no
+daemon, live or replayed from its audit line. The cohort needs no special
+handling: a sizing cohort is one profile's queue, so every class in it shares the
+grant, and there is no peer whose dind could raise the ceiling.
 
 The learner keys this on the run report's own `dind` fact rather than on a zero
 applied ceiling. A claim reclaimed mid-ramp also reports zero ceilings, and

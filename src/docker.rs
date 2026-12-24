@@ -650,6 +650,10 @@ pub struct RunReport {
     /// through the ramp — because then no job ran and the question has no answer
     /// rather than a negative one.
     pub dind: Option<bool>,
+    /// The run was taken over after a restart (ADR-0011), so what this process
+    /// sampled covers only the part of it after the adoption. Set by the caller
+    /// that adopted it.
+    pub adopted: bool,
     /// One line saying **why**, for every ending that isn't a clean success: the
     /// seam a reclaim landed at, the cap a timeout blew, the status a failed
     /// runner exited with, or (set by the caller — see [`crate::reconcile`]) the
@@ -2539,6 +2543,7 @@ async fn watch_to_completion(
         applied_runner_mcpu: mcpu(limits.runner.cpus),
         applied_dind_mcpu: mcpu(limits.dind.cpus),
         dind: Some(dind),
+        adopted: false,
         cause,
         image,
         image_id,
@@ -2895,7 +2900,7 @@ const LOCAL_EVENTS: &str = "/sys/fs/cgroup/memory.events.local";
 /// one probe run that OOMed nothing), so it measures pressure, not failure. The
 /// fourth row is why that matters in production: a real job sat at its ceiling
 /// with `max` in the thousands and *zero* kills. Summing `max` would score it in
-/// the thousands → `oom_dind` → `sample_for` censors to `cap × OOM_BUMP`, then
+/// the thousands → `oom_dind` → the learner censors to `limit × OOM_BUMP`, then
 /// `cap_from` applies `margin` — a 2.25x force-bump on a job nothing ever killed,
 /// re-arming the very ratchet this counter was adopted to stop, on a far commoner
 /// trigger than the original.
@@ -5360,7 +5365,7 @@ pub async fn scan() -> Option<Scan> {
         }
     }
     // dind's ceiling lives on dind, and it is what an OOM sample must be censored
-    // at. A dind that is gone leaves the cap at 0, which `sample_for` reads as "no
+    // at. A dind that is gone leaves the cap at 0, which the learner reads as "no
     // cap to censor at" rather than inventing one. An answer that cannot be read
     // leaves the whole scan unread: an opaque runner's dind is part of its charge.
     let dinds: Vec<String> = out

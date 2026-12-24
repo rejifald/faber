@@ -256,11 +256,21 @@ profile it: run at a **generous bounded ceiling** and read the real peak.
   measures nothing about the killed one, so it does not end the profiling. A job
   that needs more than the ceiling is killed there once more, and ADR-0053
   grows it.
-- **A restart keeps each OOM's bump.** The outcome line records the limit each
-  container ran under (`mem_limit_runner_mib`, `mem_limit_dind_mib`), and the
-  startup replay bumps a censored sample from it as the live run did. A line
-  without the limit replays its raw peak, a lower bound under the cap it was
-  killed at, so after a restart that cap rose by the margin alone.
+- **A restart learns what the live runs taught.** A run that has just ended and its
+  outcome line go through one method (`Learner::learn`, `src/learner.rs`), and the
+  sample each container leaves depends only on the run: an OOM is bumped from the
+  limit the container ran under, never from the class's cap at the time. The line
+  carries every fact that takes: those limits (`mem_limit_runner_mib`,
+  `mem_limit_dind_mib`), whether the run had a daemon (`dind`), whether it was
+  adopted (`adopted`, omitted when not) and which containers the VM-wide OOM killer
+  took (`host_oom`, omitted when none). An older line without one of them replays
+  as it always did; without the limit that is its raw peak, a lower bound under the
+  cap it was killed at.
+- **A container nothing measured keeps its cap.** No reading is not a reading of
+  zero, so it is not dropped to the 256 MiB floor. A class with no reading for
+  either container stays `profiling`. A run without a daemon sets the dind cap to 0,
+  which is not a cap to keep: the next run that has one takes its cap from the
+  window, or the profiling ceiling when that is empty.
 - First-ever rollout has a one-time dip (everything profiles ~2-at-a-time until
   each class has run once), then self-heals. No bootstrap is possible — the old
   audit recorded duration, never memory. Best-fit admission softens it: once a
@@ -456,7 +466,7 @@ does not yet.
   ceiling, so a flagged class reserved twice that ceiling, most of the budget: for
   several classes *more* than the want that tripped the guard, enough that one
   such job held the whole pool and every other claim parked behind it. Startup
-  replay (`seed`) goes through the same guard, so a restart cannot seed a cap no
+  replay goes through the same guard, so a restart cannot seed a cap no
   live run would have been granted.
 - **An OOM or a peak above the ceiling lifts the ceiling to the threshold**
   ([ADR-0053](../docs/adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)). The

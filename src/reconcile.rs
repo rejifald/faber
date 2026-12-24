@@ -44,7 +44,7 @@ use crate::host;
 use crate::image::{VariantCache, VariantDisk};
 use crate::instance::{self, PeerView, Peers};
 use crate::limiter::{
-    class_key, fmt_cores, replayed_sample, Limiter, LimiterView, Pause, Rank, Reservation, VmRun,
+    class_key, fmt_cores, FinishedRun, Limiter, LimiterView, Pause, Rank, Reservation, VmRun,
     WaitView,
 };
 use crate::needs;
@@ -2519,13 +2519,7 @@ impl Orchestrator {
     /// `run` comes as its claim knows it: naming the minted job, under the claim's
     /// label and with no class. `since_ms` is when the runner could first have
     /// taken a job.
-    async fn conclude(
-        self: &Arc<Self>,
-        run: Finished<'_>,
-        learns: Learns,
-        since_ms: u64,
-        report: &RunReport,
-    ) {
+    async fn conclude(self: &Arc<Self>, run: Finished<'_>, since_ms: u64, report: &RunReport) {
         let stopped = self.was_stopped_at_start(run.runner);
         let runner = EndedRunner {
             repo: run.repo,
@@ -2536,7 +2530,7 @@ impl Orchestrator {
         let end = RunEnd::of(report, stopped);
         let ran = attribution::ran_job(&self.gh, &self.executed, runner, end).await;
         let class = learns_from(report, stopped)
-            .then(|| self.learn(run.runner, &ran, learns, report))
+            .then(|| self.learn(run.runner, &ran, report))
             .flatten();
         let label = ran.label(run.label);
         self.record_outcome(
@@ -2553,71 +2547,49 @@ impl Orchestrator {
         .await;
     }
 
-    /// Teach the learner what a run that finished its job may teach it, and return
-    /// the class it was taught into. That class is the job's that ran, not the one
-    /// the runner was minted for. Unknown ⇒ don't guess: an unattributable sample
-    /// would poison a class.
-    fn learn(
-        &self,
-        runner: &str,
-        ran: &RanJob,
-        learns: Learns,
-        report: &RunReport,
-    ) -> Option<String> {
+    /// Teach the learner a run that finished its job, and return the class it was
+    /// taught into, or `None` when it taught nothing. That class is the job's that
+    /// ran, not the one the runner was minted for. Unknown ⇒ don't guess: an
+    /// unattributable sample would poison a class.
+    fn learn(&self, runner: &str, ran: &RanJob, report: &RunReport) -> Option<String> {
         let class = ran.class()?;
-        let oom = report.oom_runner || report.oom_dind;
-        let kill_only;
-        let sample = match learns {
-            Learns::Nothing => return None,
-            Learns::WholeRun { dind, capped_mib } => {
-                // Cohort sizing covers every class seen queued in this repo within
-                // COHORT_TTL, so a shortfall here means the class had never been
-                // seen at all — a brand-new job name, or one dormant longer than
-                // the TTL. Name it: it is exactly what an otherwise-inexplicable
-                // OOM looks like from the job log's side.
-                let wanted = self.limiter.reservation_for(&class.key, dind).mib;
-                if ran.other().is_some() && wanted > capped_mib {
-                    warn!(
-                        "runner {runner} ran a job whose class wants {wanted} MiB in containers \
-                         capped at {capped_mib} MiB — that class was not in this repo's sizing \
-                         cohort when the runner launched (oom_runner={} oom_dind={})",
-                        report.oom_runner, report.oom_dind
-                    );
-                }
-                report
-            }
-            Learns::KillOnly if !oom => return None,
-            Learns::KillOnly => {
+        if ran.other().is_some() && !report.adopted {
+            // Cohort sizing covers every class seen queued in this repo within
+            // COHORT_TTL, so a shortfall here means the class had never been
+            // seen at all — a brand-new job name, or one dormant longer than
+            // the TTL. Name it: it is exactly what an otherwise-inexplicable
+            // OOM looks like from the job log's side.
+            let dind = report.dind == Some(true);
+            let wanted = self.limiter.reservation_for(&class.key, dind).mib;
+            let capped_mib = report.applied_runner_mib + report.applied_dind_mib;
+            if wanted > capped_mib {
                 warn!(
-                    "adopted runner {runner} was OOM-killed — bumping class {} on the kill alone \
-                     (its peak predates the adoption and is not learnable)",
-                    class.key
+                    "runner {runner} ran a job whose class wants {wanted} MiB in containers \
+                     capped at {capped_mib} MiB — that class was not in this repo's sizing \
+                     cohort when the runner launched (oom_runner={} oom_dind={})",
+                    report.oom_runner, report.oom_dind
                 );
-                // Peaks stripped, OOM kept: `sample_for` then yields a censored
-                // sample, which is exactly "may widen, never narrow" without the
-                // learner needing to know about adoption. CPU goes too: whatever
-                // this process sampled covers only the part of the run after
-                // adoption, and a partial window can narrow a share.
-                kill_only = RunReport {
-                    runner_peak_mib: None,
-                    dind_peak_mib: None,
-                    runner_cpu: None,
-                    dind_cpu: None,
-                    ..report.clone()
-                };
-                &kill_only
             }
-        };
-        // ADR-0033 §5, under "p75" only: a host OOM is not a class sample. Under
-        // "max" this is the report itself.
-        let Some(learned) = self.limiter.learnable(sample) else {
-            info!(
-                "runner {runner}: killed by the VM-wide OOM killer, not by its own cap — \
-                 keeping this run out of the learner (ADR-0033 §5)"
-            );
+        }
+        let run = FinishedRun::from(report);
+        if !self.limiter.learn(&class.key, &class.label, &run) {
+            // An adopted run that was not killed never teaches anything, which is
+            // nothing to report.
+            if run.oom() || !run.adopted {
+                info!(
+                    "runner {runner}: killed by the VM-wide OOM killer, not by its own cap — \
+                     keeping this run out of the learner (ADR-0033 §5)"
+                );
+            }
             return None;
-        };
-        self.limiter.record_run(&class.key, &class.label, &learned);
+        }
+        if run.adopted {
+            warn!(
+                "adopted runner {runner} was OOM-killed — bumped class {} on the kill alone \
+                 (its peak predates the adoption and is not learnable)",
+                class.key
+            );
+        }
         Some(class.key.clone())
     }
 
@@ -3294,7 +3266,7 @@ impl Orchestrator {
                 None
             }
             .unwrap_or(never);
-            let report = match watch(orch.clone(), minted, charge, timeouts, cancel).await {
+            let ended = match watch(orch.clone(), minted, charge, timeouts, cancel).await {
                 Ok(report) => report,
                 Err(e) => {
                     error!("adopted VM {runner} failed: {e:#}");
@@ -3309,6 +3281,10 @@ impl Orchestrator {
                 return;
             }
             let idx = profile_idx.expect("rebuilt only with a profile");
+            let report = RunReport {
+                adopted: true,
+                ..ended
+            };
             orch.conclude(
                 Finished {
                     repo: &repo,
@@ -3326,7 +3302,6 @@ impl Orchestrator {
                     duration_ms: now_ms().saturating_sub(started_ms),
                     own: None,
                 },
-                Learns::Nothing,
                 started_ms,
                 &report,
             )
@@ -4362,6 +4337,14 @@ impl Orchestrator {
             oom: Some(report.oom_runner || report.oom_dind),
             oom_runner: Some(report.oom_runner),
             oom_dind: Some(report.oom_dind),
+            host_oom: [
+                ("runner", report.host_oom_runner()),
+                ("dind", report.host_oom_dind()),
+            ]
+            .into_iter()
+            .filter_map(|(container, taken)| taken.then_some(container))
+            .collect(),
+            adopted: report.adopted.then_some(true),
             // ADR-0019. Peaks and averages whenever the CPU was read, zero included;
             // throttle ratios and the quota only when non-zero, which is how replay
             // reads their absence anyway. Recorded for every outcome, and replayed
@@ -6630,7 +6613,7 @@ async fn run_adopted<W, F>(
             .max(Duration::from_secs(1))
     };
 
-    let report = match watch(orch.clone(), a.clone(), lifetime, cancel).await {
+    let ended = match watch(orch.clone(), a.clone(), lifetime, cancel).await {
         Ok(report) => report,
         Err(e) => {
             error!("adopted runner {} failed: {e:#}", a.runner());
@@ -6641,6 +6624,10 @@ async fn run_adopted<W, F>(
                 ..Default::default()
             }
         }
+    };
+    let report = RunReport {
+        adopted: true,
+        ..ended
     };
     // The container is gone, so its reservation goes back now, as a fresh run's
     // does, rather than being held while GitHub is asked which job ran.
@@ -6678,7 +6665,6 @@ async fn run_adopted<W, F>(
             duration_ms: now_ms().saturating_sub(a.started_ms.min(start)),
             own: None,
         },
-        Learns::KillOnly,
         a.started_ms,
         &report,
     )
@@ -6777,8 +6763,7 @@ fn spawn_provision(
         // another job on the runner.
         let human = job_label(&repo, workflow_name.as_deref(), &job_name);
         let mut own = None;
-        // How the run ended, and what the learner may take from it.
-        let (report, learns) = if matches!(backend, Backend::Docker(_)) {
+        let report = if matches!(backend, Backend::Docker(_)) {
             let profile_name = orch.cfg.profiles[profile_idx].name.clone();
             // ADR-0026 §Consequences: a daemon only for a job that asks for
             // `[faber, dind]`, on a profile that grants one (`crate::dind`).
@@ -7265,12 +7250,8 @@ fn spawn_provision(
             if ran.services.is_empty() {
                 ran.services = services_of(&backend).names();
             }
-            let learns = Learns::WholeRun {
-                dind,
-                capped_mib: capped,
-            };
             // `guard` drops here, releasing the reservation back to the ledger.
-            (ran, learns)
+            ran
         } else {
             // A macOS VM job takes VM admission (ADR-0026, #263): the hold, the
             // wall, the class cap, the share and the disk floor. A repo hold and a
@@ -7346,7 +7327,7 @@ fn spawn_provision(
                 "provisioning {} runner for {repo} job {job_id}",
                 backend.kind()
             );
-            let report = run_backend(
+            run_backend(
                 &backend,
                 &orch.gh,
                 &repo,
@@ -7359,8 +7340,7 @@ fn spawn_provision(
                 Some(vm),
                 cancel.clone(),
             )
-            .await;
-            (report, Learns::Nothing)
+            .await
         };
 
         orch.conclude(
@@ -7378,7 +7358,6 @@ fn spawn_provision(
                 duration_ms: now_ms().saturating_sub(start),
                 own,
             },
-            learns,
             start + wait_ms,
             &report,
         )
@@ -7710,35 +7689,27 @@ fn merge_cohorts(acc: &mut CohortSightings, fresh: HashMap<usize, Vec<String>>, 
 /// kill, an idle reclaim or an infra failure ran no representative job, and a
 /// runner faber stopped at job start (ADR-0059 §6) took a job that is not the
 /// one it was minted for, so its outcome is recorded (job unknown or not) but
-/// never learned. The one gate for runs this process started and for adopted ones.
+/// never learned. A macOS VM job ran in no container, which its report says by naming
+/// no daemon either way, and the Docker learner does not measure it. The one gate for
+/// runs this process started and for adopted ones; what a run past it teaches is the
+/// learner's to say ([`crate::learner::Learner::learn`]).
 fn learns_from(report: &RunReport, stopped_at_start: bool) -> bool {
-    RunEnd::of(report, stopped_at_start) == RunEnd::Finished
+    RunEnd::of(report, stopped_at_start) == RunEnd::Finished && report.dind.is_some()
 }
 
 /// Rebuild the limiter's learned caps and CPU shares from replayed audit history,
 /// so a restart does not re-profile every class.
 ///
-/// Every replayed record already qualified for learning (it carries a `class`),
-/// and CPU is seeded from exactly those records, through the same censoring rule a
-/// live run gets — a throttled sample comes back as "at least this much", not as
-/// the quota it was held to.
+/// Every replayed record already qualified for learning (it carries a `class`), and
+/// each is learned the way the live run was: the line gives the same facts, and the
+/// learner has one method for both.
 fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
     for o in replayed {
         let label = o
             .label
             .clone()
             .unwrap_or_else(|| o.class.replace("::", " · "));
-        let (oom_runner, oom_dind) = o.censored();
-        let runner = replayed_sample(o.mem_peak_runner_mib, oom_runner, o.mem_limit_runner_mib);
-        let dind = replayed_sample(o.mem_peak_dind_mib, oom_dind, o.mem_limit_dind_mib);
-        limiter.seed_censored(&o.class, &label, (runner, oom_runner), (dind, oom_dind));
-        limiter.seed_cpu(
-            &o.class,
-            &label,
-            o.runner_cpu(),
-            o.cpu_quota_runner_mcpu.unwrap_or(0),
-            o.dind_cpu(),
-        );
+        limiter.replay(&o.class, &label, &FinishedRun::from(o));
     }
 }
 
@@ -9557,21 +9528,6 @@ struct Finished<'a> {
     /// carry. `None` for a run this process did not start (an adoption) and for
     /// a macOS VM, whose line then omits the taken figures.
     own: Option<OwnLaunch>,
-}
-
-/// What a run that finished its job may teach the learner ([`Orchestrator::learn`]).
-#[derive(Debug, Clone, Copy)]
-enum Learns {
-    /// Everything it measured: a container this process watched from its start.
-    /// `dind` and `capped_mib` are what it was launched with.
-    WholeRun { dind: bool, capped_mib: u64 },
-    /// Only that it was OOM-killed: a container adopted after a restart, whose
-    /// peaks from before the adoption nobody saw.
-    KillOnly,
-    /// Nothing: a macOS VM job is not measured by the Docker learner. It still
-    /// names the job GitHub ran on its runner (ADR-0044): a macOS runner is handed
-    /// whichever queued job with its labels is oldest.
-    Nothing,
 }
 
 /// What a runner was launched with that a class's debit depends on: its dind
@@ -16347,12 +16303,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A container this process watched from its start, capped at 1 GiB.
-    const WHOLE_RUN: Learns = Learns::WholeRun {
-        dind: false,
-        capped_mib: 1024,
-    };
-
     /// A refusal at start, as the outcome sees it.
     fn refused_at_start() -> RunReport {
         RunReport {
@@ -16376,7 +16326,7 @@ pub(crate) mod tests {
                 unknown: true,
             }
         );
-        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &refused_at_start())
+        orch.conclude(footprint_run(7, None), 0, &refused_at_start())
             .await;
 
         let rec = &audit_lines(&tmp)[0];
@@ -16419,6 +16369,7 @@ pub(crate) mod tests {
             job_ok: true,
             runner_peak_mib: Some(9000),
             dind_peak_mib: Some(4000),
+            dind: Some(true),
             oom_runner: true,
             ..Default::default()
         };
@@ -16456,8 +16407,7 @@ pub(crate) mod tests {
 
         let ran = outcome_job(&orch, "faber-7-1000", 7).await;
         assert!(ran.unknown);
-        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &heavy)
-            .await;
+        orch.conclude(footprint_run(7, None), 0, &heavy).await;
         let lines = audit_lines(&_tmp);
         let rec = lines.last().unwrap();
         assert_eq!(rec["job_unknown"], true);
@@ -16494,7 +16444,7 @@ pub(crate) mod tests {
                 unknown: false,
             }
         );
-        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &refused_at_start())
+        orch.conclude(footprint_run(7, None), 0, &refused_at_start())
             .await;
 
         let rec = &audit_lines(&tmp)[0];
@@ -16705,12 +16655,14 @@ pub(crate) mod tests {
     fn clean_exit() -> RunReport {
         RunReport {
             job_ok: true,
+            dind: Some(false),
             ..Default::default()
         }
     }
 
     fn oom_kill() -> RunReport {
         RunReport {
+            dind: Some(false),
             oom_runner: true,
             runner_peak_mib: Some(700),
             ..Default::default()
@@ -16730,12 +16682,17 @@ pub(crate) mod tests {
             assert!(rec.get("job_unknown").is_none(), "{rec}");
         };
         // Started by this process: a container, then a macOS VM.
-        for learns in [WHOLE_RUN, Learns::Nothing] {
+        let vm_exit = RunReport {
+            dind: None,
+            ..clean_exit()
+        };
+        for (report, learned) in [(clean_exit(), true), (vm_exit, false)] {
             let (orch, tmp, _) = restarted_orch(sibling_ran, None).await;
             let mut run = footprint_run(7, None);
             run.run_id = Some(40);
-            orch.conclude(run, learns, 0, &clean_exit()).await;
+            orch.conclude(run, 0, &report).await;
             line(&tmp);
+            assert_eq!(outcome_line(&tmp).get("class").is_some(), learned);
             assert!(
                 outcome_line(&tmp).get("run_id").is_none(),
                 "the claim's run is the minted job's"
@@ -16870,8 +16827,7 @@ pub(crate) mod tests {
         assert!(rec.get("executed_job_id").is_none(), "{rec}");
         assert!(seen.lock().unwrap().is_empty());
 
-        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &reclaimed)
-            .await;
+        orch.conclude(footprint_run(7, None), 0, &reclaimed).await;
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -16891,8 +16847,7 @@ pub(crate) mod tests {
         };
         for report in [timed_out.clone(), lost] {
             let (orch, tmp, _) = restarted_orch(sibling_ran, None).await;
-            orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &report)
-                .await;
+            orch.conclude(footprint_run(7, None), 0, &report).await;
             let rec = outcome_line(&tmp);
             assert_eq!(rec["executed_job_id"], 9, "{rec}");
             assert_eq!(rec["label"], "owner/demo · ci · lint");
@@ -16905,8 +16860,7 @@ pub(crate) mod tests {
         orch.gh.job("owner/demo", 1).await.unwrap();
         assert!(orch.gh.rate_budget_low());
         seen.lock().unwrap().clear();
-        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &timed_out)
-            .await;
+        orch.conclude(footprint_run(7, None), 0, &timed_out).await;
         let asked = seen.lock().unwrap().clone();
         assert!(!asked.iter().any(|r| r.contains("/runs")), "{asked:?}");
         let rec = outcome_line(&tmp);
@@ -16930,7 +16884,7 @@ pub(crate) mod tests {
                 orch.harvest_executed(run.repo, &[lint_on(run.runner)], now_ms())
                     .await;
             }
-            orch.conclude(run, WHOLE_RUN, 0, &failed).await;
+            orch.conclude(run, 0, &failed).await;
             let asked = seen.lock().unwrap().clone();
             assert!(asked.is_empty(), "{asked:?}");
             let rec = outcome_line(&tmp);
@@ -17785,11 +17739,11 @@ pub(crate) mod tests {
 
     /// The gate this fix adds. The ledger's whole reason to exist is the promise
     /// that a retry it arms is a *real* second chance: `spawn_provision`'s
-    /// `executed_class` match force-bumps the class cap via `Limiter::record_run`
+    /// `executed_class` match force-bumps the class cap via `Limiter::learn`
     /// before the re-run — but only in the arm where attribution succeeded. When it
     /// misses (the run finished between discovery scans, so faber never learned
     /// which job GitHub actually dispatched to the runner), `class` is `None`,
-    /// `record_run` never runs, and the cap is untouched. Arming the ledger on that
+    /// `learn` never runs, and the cap is untouched. Arming the ledger on that
     /// OOM anyway would let the sweep spend the job's one `attempt_cap` retry on a
     /// rerun at the identical cap — the same kill, and the only attempt burned for
     /// nothing.
@@ -17821,7 +17775,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        // Same OOM shape, but attribution missed — no `record_run`, no cap bump.
+        // Same OOM shape, but attribution missed — nothing learned, no cap bump.
         orch.record_outcome(
             Finished {
                 repo: "o/r",
@@ -18558,6 +18512,380 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(class_view.cpu_status, crate::limiter::CapStatus::Learned);
         assert_eq!(class_view.runner_mib, 750, "memory seeded alongside");
+    }
+
+    // --- a live run and its audit line teach the same (rejifald/faber#217) ---
+
+    /// A run of `job`, in workflow `ci` of `owner/demo`, that ended in `report`.
+    async fn end_run(orch: &Arc<Orchestrator>, job_id: u64, job: &str, report: &RunReport) {
+        let runner = format!("faber-{job_id}-1000");
+        let (mut run, mut jobs) = run_with_job(job_id, "in_progress");
+        run.name = Some("ci".to_string());
+        jobs[0].name = job.to_string();
+        jobs[0].runner_name = Some(runner.clone());
+        orch.harvest_executed("owner/demo", &[(run, jobs)], now_ms())
+            .await;
+        let ended = Finished {
+            runner: &runner,
+            ..footprint_run(job_id, None)
+        };
+        orch.conclude(ended, 0, report).await;
+    }
+
+    /// The learner that `runs` taught as they ended, and the one a restart rebuilds
+    /// from the audit log they left, both under a 20480 MiB budget: the first knew
+    /// it all along, the second measures it once the log is replayed.
+    async fn live_and_restarted(
+        reserve: crate::config::ReserveSetting,
+        runs: &[(&str, RunReport)],
+    ) -> (Arc<Limiter>, Arc<Limiter>) {
+        const VM_MIB: u64 = 20_480 + 2048;
+        let (orch, _tmp) = test_orch();
+        orch.limiter.set_reserve_for_test(reserve.clone());
+        orch.limiter.set_vm_total_for_test(VM_MIB);
+        for (job_id, (job, report)) in (1..).zip(runs) {
+            end_run(&orch, job_id, job, report).await;
+        }
+        let fresh = Limiter::new(orch.cfg.autolimit.clone(), &HashMap::new());
+        fresh.set_reserve_for_test(reserve);
+        seed_limiter(&fresh, &orch.audit.replay_outcomes());
+        assert!(
+            fresh.snapshot().warnings.is_empty(),
+            "a replay warns nobody"
+        );
+        fresh.set_vm_total_for_test(VM_MIB);
+        (orch.limiter.clone(), fresh)
+    }
+
+    /// The one class `lim` has learned.
+    fn only_class(lim: &Limiter) -> crate::limiter::ClassCapView {
+        let mut classes = lim.snapshot().classes;
+        assert_eq!(classes.len(), 1, "{classes:?}");
+        classes.remove(0)
+    }
+
+    /// The defect: replay did not read the line's `dind`, so it kept room for a
+    /// daemon that never ran and gave the runner 6144 MiB.
+    #[tokio::test]
+    async fn a_run_without_a_daemon_replays_with_no_daemon() {
+        let oom = RunReport {
+            dind: Some(false),
+            oom_runner: true,
+            runner_peak_mib: Some(4090),
+            applied_runner_mib: 4096,
+            runner_cpu: cpu(1000, 500, 0.0),
+            ..Default::default()
+        };
+        let (live, restarted) =
+            live_and_restarted(crate::config::ReserveSetting::Max, &[("build", oom)]).await;
+        for (which, lim) in [("live", live), ("restarted", restarted)] {
+            let c = only_class(&lim);
+            // 4096 × OOM_BUMP 1.5 × margin 1.5.
+            assert_eq!((c.runner_mib, c.dind_mib), (9216, 0), "{which}");
+            assert_eq!(c.dind_mcpu, 0, "{which}");
+            assert_eq!(c.status, crate::limiter::CapStatus::Learned, "{which}");
+        }
+    }
+
+    /// A container that ran and was never read keeps the cap it has: no reading is
+    /// not a reading of zero.
+    #[tokio::test]
+    async fn an_unmeasured_container_keeps_its_cap() {
+        let run = |runner, dind| RunReport {
+            job_ok: true,
+            dind: Some(true),
+            runner_peak_mib: runner,
+            dind_peak_mib: dind,
+            applied_runner_mib: 4096,
+            applied_dind_mib: 4096,
+            ..Default::default()
+        };
+        for (report, caps) in [
+            (run(Some(1000), None), (1500, 4096)),
+            (run(None, Some(1000)), (4096, 1500)),
+            (run(None, None), (4096, 4096)),
+        ] {
+            let measured = report.runner_peak_mib.or(report.dind_peak_mib).is_some();
+            let (live, restarted) =
+                live_and_restarted(crate::config::ReserveSetting::Max, &[("build", report)]).await;
+            for (which, lim) in [("live", live), ("restarted", restarted)] {
+                let c = only_class(&lim);
+                assert_eq!((c.runner_mib, c.dind_mib), caps, "{which}");
+                assert_eq!(
+                    c.status == crate::limiter::CapStatus::Profiling,
+                    !measured,
+                    "{which}"
+                );
+            }
+        }
+    }
+
+    /// An adopted run's figures cover only what followed the adoption, so its line
+    /// teaches a restart the OOM alone, as the run did when it ended.
+    #[tokio::test]
+    async fn an_adopted_oom_replays_as_the_kill_alone() {
+        let oom = RunReport {
+            adopted: true,
+            dind: Some(true),
+            oom_runner: true,
+            runner_peak_mib: Some(700),
+            dind_peak_mib: Some(300),
+            runner_cpu: cpu(500, 250, 0.0),
+            dind_cpu: cpu(200, 100, 0.0),
+            applied_runner_mib: 2000,
+            applied_dind_mib: 1000,
+            ..Default::default()
+        };
+        let (live, restarted) =
+            live_and_restarted(crate::config::ReserveSetting::Max, &[("build", oom)]).await;
+        for (which, lim) in [("live", live), ("restarted", restarted)] {
+            let c = only_class(&lim);
+            assert_eq!(c.peaks_runner_mib, [3000], "{which}: 2000 × 1.5");
+            assert!(c.peaks_dind_mib.is_empty(), "{which}: {c:?}");
+            assert_eq!(
+                c.cpu_status,
+                crate::limiter::CapStatus::Profiling,
+                "{which}"
+            );
+        }
+    }
+
+    /// ADR-0033 §5 on both sides: the VM-wide OOM killer took the runner while dind
+    /// hit its own cap, so under `"p75"` only dind's kill is a sample. Under `"max"`
+    /// both are.
+    #[tokio::test]
+    async fn a_vm_wide_kill_beside_a_cap_breach_replays_as_it_was_learned() {
+        use crate::config::ReserveSetting;
+        use crate::docker::MemEvents;
+        let run = RunReport {
+            dind: Some(true),
+            oom_runner: true,
+            oom_dind: true,
+            runner_mem_events: Some(MemEvents {
+                oom: 0,
+                oom_kill: 1,
+            }),
+            dind_mem_events: Some(MemEvents {
+                oom: 1,
+                oom_kill: 1,
+            }),
+            runner_peak_mib: Some(900),
+            dind_peak_mib: Some(500),
+            applied_runner_mib: 2000,
+            applied_dind_mib: 512,
+            ..Default::default()
+        };
+        for (reserve, runner) in [
+            (ReserveSetting::P75, vec![]),
+            (ReserveSetting::Max, vec![3000]),
+        ] {
+            let (live, restarted) =
+                live_and_restarted(reserve.clone(), &[("build", run.clone())]).await;
+            for (which, lim) in [("live", live), ("restarted", restarted)] {
+                let c = only_class(&lim);
+                assert_eq!(c.peaks_runner_mib, runner, "{which} {reserve:?}");
+                assert_eq!(c.peaks_dind_mib, [768], "{which} {reserve:?}: 512 × 1.5");
+            }
+        }
+    }
+
+    /// The two facts a replay needs that no other field gives, each left off the line
+    /// when there is nothing to say.
+    #[tokio::test]
+    async fn the_outcome_line_says_adopted_and_what_the_vm_wide_killer_took() {
+        let (orch, tmp) = test_orch();
+        end_run(&orch, 1, "build", &clean_exit()).await;
+        let line = outcome_line(&tmp);
+        assert!(line.get("adopted").is_none() && line.get("host_oom").is_none());
+
+        let killed = RunReport {
+            adopted: true,
+            runner_mem_events: Some(crate::docker::MemEvents {
+                oom: 0,
+                oom_kill: 1,
+            }),
+            ..oom_kill()
+        };
+        let (orch, tmp) = test_orch();
+        end_run(&orch, 2, "build", &killed).await;
+        let line = outcome_line(&tmp);
+        assert_eq!(line["adopted"], true);
+        assert_eq!(line["host_oom"], serde_json::json!(["runner"]));
+    }
+
+    /// A dind cap of 0 says the last run had no daemon. It is no cap to keep: the
+    /// next run that has one takes its cap from the window, or, with nothing ever
+    /// measured, from the profiling defaults.
+    #[tokio::test]
+    async fn a_daemon_that_comes_back_is_sized_again() {
+        let run = |daemon: bool, peak, mcpu: Option<u64>| RunReport {
+            job_ok: true,
+            dind: Some(daemon),
+            runner_peak_mib: Some(1000),
+            dind_peak_mib: peak,
+            dind_cpu: mcpu.and_then(|m| cpu(m, m, 0.0)),
+            applied_runner_mib: 4096,
+            applied_dind_mib: if daemon { 4096 } else { 0 },
+            ..Default::default()
+        };
+        let series = [
+            (run(false, None, None), (0, 0)),
+            (run(true, None, None), (4096, 1000)),
+            (run(true, Some(1000), Some(400)), (1500, 600)),
+            (run(false, None, None), (0, 0)),
+            (run(true, None, None), (1500, 600)),
+        ];
+        for n in 1..=series.len() {
+            let runs: Vec<_> = series[..n]
+                .iter()
+                .map(|(r, _)| ("build", r.clone()))
+                .collect();
+            let (live, restarted) =
+                live_and_restarted(crate::config::ReserveSetting::Max, &runs).await;
+            for (which, lim) in [("live", live), ("restarted", restarted)] {
+                let c = only_class(&lim);
+                assert_eq!((c.dind_mib, c.dind_mcpu), series[n - 1].1, "{which} {n}");
+            }
+        }
+    }
+
+    /// A seeded generator of finished runs (splitmix64): the same seed always gives
+    /// the same series.
+    struct Runs(u64);
+
+    impl Runs {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        }
+
+        fn one_in(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len() as u64) as usize]
+        }
+
+        /// What one container that ran leaves on a report: its limit, its peak, its
+        /// OOM flag, its `memory.events` and its CPU.
+        #[allow(clippy::type_complexity)]
+        fn container(
+            &mut self,
+        ) -> (
+            u64,
+            Option<u64>,
+            bool,
+            Option<crate::docker::MemEvents>,
+            Option<crate::docker::CpuUsage>,
+        ) {
+            let limit = self.pick(&[256, 600, 1500, 4096, 6144, 9216]);
+            let events = |oom, oom_kill| Some(crate::docker::MemEvents { oom, oom_kill });
+            let (oom, events) = match self.below(8) {
+                0 => (true, events(1, 1)),
+                1 => (true, None),
+                // The VM-wide OOM killer, with and without the flag it can raise.
+                2 => (true, events(0, 1)),
+                3 => (false, events(0, 1)),
+                _ => (false, events(0, 0)),
+            };
+            let peak = (!self.one_in(4)).then(|| self.below(limit + 1));
+            let ratio = self.pick(&[0.0, 0.05, 0.1, 0.42]);
+            let usage = cpu(self.below(5000), 100, ratio).filter(|_| !self.one_in(4));
+            (limit, peak, oom, events, usage)
+        }
+
+        fn run(&mut self) -> RunReport {
+            let (limit, peak, oom, events, usage) = self.container();
+            let mut report = RunReport {
+                job_ok: !oom,
+                adopted: self.one_in(4),
+                dind: Some(false),
+                oom_runner: oom,
+                runner_mem_events: events,
+                runner_peak_mib: peak,
+                applied_runner_mib: limit,
+                runner_cpu: usage,
+                applied_runner_mcpu: self.pick(&[0, 1000, 2500]),
+                ..Default::default()
+            };
+            if !self.one_in(4) {
+                let (limit, peak, oom, events, usage) = self.container();
+                report = RunReport {
+                    dind: Some(true),
+                    oom_dind: oom,
+                    dind_mem_events: events,
+                    dind_peak_mib: peak,
+                    applied_dind_mib: limit,
+                    dind_cpu: usage,
+                    ..report
+                };
+            }
+            report
+        }
+    }
+
+    /// Everything the views say of `lim`'s classes, but for the four run and trip
+    /// counters. Those cannot match: each run is judged against the caps its class
+    /// held at the time, and a replay runs before any budget is known, so an
+    /// OOM-proven cap is still at the profiling ceiling when it judges.
+    fn learned_state(lim: &Limiter) -> (BTreeMap<String, serde_json::Value>, serde_json::Value) {
+        let view = lim.snapshot();
+        let classes = view
+            .classes
+            .iter()
+            .map(|c| {
+                let mut json = serde_json::to_value(c).unwrap();
+                for counter in ["p75_runs", "p75_trips", "p90_runs", "p90_trips"] {
+                    assert!(json.as_object_mut().unwrap().remove(counter).is_some());
+                }
+                (c.key.clone(), json)
+            })
+            .collect();
+        (classes, serde_json::to_value(&view.oom_held).unwrap())
+    }
+
+    /// The property behind the tests above: any series of runs, learned as each
+    /// ended or replayed from the lines they wrote, gives the same classes.
+    #[tokio::test]
+    async fn a_restart_learns_what_the_live_runs_taught() {
+        use crate::config::ReserveSetting;
+        let (mut held, mut warned, mut no_daemon, mut profiling) = (0, 0, 0, 0);
+        for seed in 0..60 {
+            let mut gen = Runs(seed);
+            let longest = gen.pick(&[3, 20]);
+            let len = 1 + gen.below(longest);
+            let runs: Vec<_> = (0..len)
+                .map(|_| (gen.pick(&["build", "lint", "e2e"]), gen.run()))
+                .collect();
+            for reserve in [ReserveSetting::Max, ReserveSetting::P75] {
+                let (live, restarted) = live_and_restarted(reserve.clone(), &runs).await;
+                let state = learned_state(&live);
+                assert_eq!(
+                    state,
+                    learned_state(&restarted),
+                    "live, then restarted: seed {seed}, {reserve:?}, runs {runs:#?}"
+                );
+                held += state.1.as_array().unwrap().len();
+                for c in state.0.values() {
+                    warned += usize::from(c["status"] == "warned");
+                    no_daemon += usize::from(c["dind_mib"] == 0);
+                    profiling += usize::from(c["status"] == "profiling");
+                }
+            }
+        }
+        // The series reach every state the two paths used to disagree in.
+        for (what, seen) in [
+            ("held", held),
+            ("warned", warned),
+            ("no daemon", no_daemon),
+            ("profiling", profiling),
+        ] {
+            assert!(seen > 0, "{what} never came up");
+        }
     }
 
     #[test]
