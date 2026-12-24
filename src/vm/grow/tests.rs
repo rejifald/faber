@@ -28,32 +28,32 @@ fn inputs() -> Inputs {
 #[test]
 fn below_the_floor_counts_only_after_30_minutes_and_a_fruitless_pass() {
     let mut c = Clocks::default();
-    c.vm_free(Some(20 * 1024), 25, T0);
+    c.vm_free(Some(20 * 1024), 25, T0, false);
     assert_eq!(c.trigger(T0 + 31 * MIN, false), None, "no janitor pass yet");
-    c.janitor(true, T0 + 5 * MIN);
+    c.janitor(true, T0 + 5 * MIN, false);
     assert_eq!(
         c.trigger(T0 + 31 * MIN, false),
         None,
         "the last pass freed something"
     );
-    c.janitor(false, T0 + 10 * MIN);
+    c.janitor(false, T0 + 10 * MIN, false);
     assert_eq!(c.trigger(T0 + 29 * MIN, false), None, "not yet 30 minutes");
     assert_eq!(c.trigger(T0 + 30 * MIN, false), Some(Trigger::BelowFloor));
     // Above the floor again: the clock and the janitor's verdict start over.
-    c.vm_free(Some(30 * 1024), 25, T0 + 31 * MIN);
+    c.vm_free(Some(30 * 1024), 25, T0 + 31 * MIN, false);
     assert_eq!(c.trigger(T0 + 40 * MIN, false), None);
     // An unread reading leaves the clock alone.
-    c.vm_free(Some(20 * 1024), 25, T0 + 41 * MIN);
-    c.vm_free(None, 25, T0 + 42 * MIN);
-    c.janitor(false, T0 + 50 * MIN);
+    c.vm_free(Some(20 * 1024), 25, T0 + 41 * MIN, false);
+    c.vm_free(None, 25, T0 + 42 * MIN, false);
+    c.janitor(false, T0 + 50 * MIN, false);
     assert_eq!(c.trigger(T0 + 72 * MIN, false), Some(Trigger::BelowFloor));
 }
 
 #[test]
 fn a_pass_from_before_the_episode_does_not_count() {
     let mut c = Clocks::default();
-    c.janitor(false, T0 - MIN);
-    c.vm_free(Some(1024), 25, T0);
+    c.janitor(false, T0 - MIN, false);
+    c.vm_free(Some(1024), 25, T0, false);
     assert_eq!(c.trigger(T0 + 60 * MIN, false), None);
 }
 
@@ -61,7 +61,7 @@ fn a_pass_from_before_the_episode_does_not_count() {
 fn the_gate_trigger_needs_no_janitor_and_ends_when_it_admits() {
     let mut c = Clocks::default();
     // 28 GiB free, above the janitor's 25 GiB floor: no pass ever runs.
-    c.vm_free(Some(28 * 1024), 25, T0);
+    c.vm_free(Some(28 * 1024), 25, T0, false);
     c.gate_refused(T0);
     c.gate_refused(T0 + 29 * MIN);
     assert_eq!(c.trigger(T0 + 29 * MIN, false), None);
@@ -503,20 +503,97 @@ async fn the_operator_applies_a_pending_grow_at_once() {
 }
 
 #[tokio::test]
-async fn a_grow_that_stops_being_pending_releases_the_hold() {
+async fn a_job_the_gate_lets_through_does_not_call_off_an_asked_for_grow() {
     let (a, host) = short_host();
     host.w().busy = 1;
     refusing(&a, T0 + 31 * MIN);
     a.tick(&host, T0 + 31 * MIN).await;
     a.grow.force().unwrap();
+    // A small job gets in before the next tick holds the claims.
+    a.grow.gate_passed();
     host.w().retires = VecDeque::from([jobs(1)]);
-    refusing(&a, T0 + 32 * MIN);
     a.tick(&host, T0 + 32 * MIN).await;
     assert!(host.w().held);
-    // The gate lets a job through: no longer short.
+    a.tick(&host, T0 + 33 * MIN).await;
+    assert_eq!(host.w().stops, 1);
+}
+
+/// A host below the janitor's floor for 31 minutes whose passes free nothing, one
+/// job running, with the operator's `faber engine grow` just asked for.
+async fn forced_below_the_floor() -> (Applier, Fake) {
+    let (a, host) = short_host();
     a.grow.gate_passed();
+    {
+        let mut w = host.w();
+        w.vm_free_mib = Some(8 * 1024);
+        w.busy = 1;
+        w.retires = VecDeque::from([jobs(1)]);
+    }
+    a.tick(&host, T0).await;
+    a.grow.janitor(false, T0 + MIN);
+    a.tick(&host, T0 + 31 * MIN).await;
+    a.grow.force().unwrap();
+    (a, host)
+}
+
+#[tokio::test]
+async fn a_drain_outlasts_the_space_its_own_jobs_free_as_they_finish() {
+    let (a, host) = forced_below_the_floor().await;
+    a.tick(&host, T0 + 32 * MIN).await;
+    assert!(host.w().held);
+    assert_eq!(host.w().stops, 0, "a job is still running");
+    // The last job ends: its containers go, and the disk reads above the floor.
+    host.w().vm_free_mib = Some(40 * 1024);
+    a.tick(&host, T0 + 33 * MIN).await;
+    assert_eq!(host.w().stops, 1, "restarted to grow, not released");
+    assert_eq!(a.grow.start_size(), Some(96 * GIB));
+}
+
+#[tokio::test]
+async fn a_drain_outlasts_a_janitor_pass_that_frees_something() {
+    let (a, host) = forced_below_the_floor().await;
+    a.tick(&host, T0 + 32 * MIN).await;
+    a.grow.janitor(true, T0 + 32 * MIN);
+    a.tick(&host, T0 + 33 * MIN).await;
+    assert_eq!(host.w().stops, 1);
+}
+
+#[tokio::test]
+async fn an_asked_for_grow_survives_room_that_appears_before_the_next_tick() {
+    let (a, host) = forced_below_the_floor().await;
+    host.w().vm_free_mib = Some(40 * 1024);
+    a.tick(&host, T0 + 32 * MIN).await;
+    assert!(host.w().held, "the operator was told it is growing");
+}
+
+#[tokio::test]
+async fn room_that_appears_while_a_grow_only_waits_still_calls_it_off() {
+    let (a, host) = short_host();
+    a.grow.gate_passed();
+    {
+        let mut w = host.w();
+        w.vm_free_mib = Some(8 * 1024);
+        w.busy = 1;
+    }
+    a.tick(&host, T0).await;
+    a.grow.janitor(false, T0 + MIN);
+    a.tick(&host, T0 + 31 * MIN).await;
+    assert_eq!(a.grow.start_size(), Some(96 * GIB));
+    host.w().vm_free_mib = Some(40 * 1024);
+    a.tick(&host, T0 + 32 * MIN).await;
+    assert_eq!(a.grow.start_size(), None);
+    assert!(!host.w().held);
+}
+
+#[tokio::test]
+async fn a_drain_still_ends_when_the_mac_has_no_room_left_for_the_grow() {
+    let (a, host) = forced_below_the_floor().await;
+    a.tick(&host, T0 + 32 * MIN).await;
+    assert!(host.w().held);
+    host.w().host_free = Some(20 * GIB);
     a.tick(&host, T0 + 33 * MIN).await;
     assert!(!host.w().held);
+    assert_eq!(host.w().stops, 0);
     assert_eq!(a.grow.start_size(), None);
 }
 
