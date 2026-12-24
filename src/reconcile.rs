@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::attribution::{
-    self, harvest_executed, job_label, names_in, EndedRunner, ExecutedJob, Harvest, RanJob, RunEnd,
-    EXECUTED_TTL,
+    self, harvest_executed, job_label, names_in, taken_by, EndedRunner, ExecutedJob, Harvest,
+    RanJob, RunEnd, EXECUTED_TTL,
 };
 use crate::audit::{now_ms, Audit, OutcomeReplay, Record};
 use crate::authorship::{self, Deferred};
@@ -2119,7 +2119,7 @@ pub struct Orchestrator {
     /// [`Orchestrator::record_outcome`] and [`Orchestrator::record_freeze`], and
     /// rebuilt from the log at startup. Read by [`reconcile_retries`].
     ends: Mutex<EndLedger>,
-    /// Runner name → the job GitHub actually dispatched to it, harvested from the
+    /// Runner → the job GitHub actually dispatched to it, harvested from the
     /// discovery scan (a job carries its `runner_name` from the moment it starts).
     /// The autolimiter's per-class learning keys on this, not on the job the runner
     /// was minted for — see [`ExecutedJob`].
@@ -2505,10 +2505,10 @@ impl Orchestrator {
 
     // --- learning attribution ----------------------------------------------
 
-    /// Record which job GitHub dispatched to each of faber's runners, from the jobs
-    /// this cycle's discovery scan already fetched.
-    async fn harvest_executed(&self, runs: &[(WorkflowRun, Vec<Job>)], now: u64) {
-        harvest_executed(&mut *self.executed.lock().await, runs, now);
+    /// Record which job GitHub dispatched to each of faber's runners on `repo`, from
+    /// the jobs this cycle's discovery scan already fetched.
+    async fn harvest_executed(&self, repo: &str, runs: &[(WorkflowRun, Vec<Job>)], now: u64) {
+        harvest_executed(&mut *self.executed.lock().await, repo, runs, now);
     }
 
     /// Settle and record a run that has ended: ask which job ran on its runner
@@ -4277,11 +4277,7 @@ impl Orchestrator {
         // when the harvest names the same job; otherwise the verdict fetch fills
         // what it can, with no PR.
         let ran_sibling = match run.ran.other() {
-            Some(ran) => self
-                .executed
-                .lock()
-                .await
-                .get(run.runner)
+            Some(ran) => taken_by(&*self.executed.lock().await, run.repo, run.runner)
                 .filter(|e| e.job_id == ran)
                 .map(Occupant::of),
             None => None,
@@ -5491,7 +5487,7 @@ async fn reconcile_repo(
     // seam. `live` is the claim-liveness signal: only a job GitHub still reports as
     // queued/in-progress keeps its claim un-checked, and of those, a parked claim
     // on one in `started` is reclaimed (see `reconcile_claims`).
-    orch.harvest_executed(&run_jobs, now_ms()).await;
+    orch.harvest_executed(repo, &run_jobs, now_ms()).await;
     live.extend(live_job_ids(&run_jobs));
     started.extend(started_job_ids(&run_jobs));
     // Whose code each run the gate judges this cycle carries (ADR-0059 §3).
@@ -8057,15 +8053,15 @@ fn frozen_job_over(own: JobLife, sibling: Option<JobLife>, runner: RunnerLife) -
         && matches!(runner, RunnerLife::Idle | RunnerLife::Missing)
 }
 
-/// Whether this cycle's scan saw the runner registered as `name` executing a job
-/// GitHub still reports queued or in progress.
+/// Whether this cycle's scan saw the runner registered on `repo` as `name`
+/// executing a job GitHub still reports queued or in progress.
 ///
 /// Read from the same `runner_name` harvest the learner attributes runs by (see
 /// [`ExecutedJob`]): a job carries its runner's name from the moment it is
 /// dispatched, which is exactly the swap this guards — a runner minted for a job
 /// that has since finished elsewhere, busy with a sibling's.
-fn executing_live_job(executed: &Harvest, name: &str, live: &HashSet<u64>) -> bool {
-    executed.get(name).is_some_and(|e| live.contains(&e.job_id))
+fn executing_live_job(executed: &Harvest, repo: &str, name: &str, live: &HashSet<u64>) -> bool {
+    taken_by(executed, repo, name).is_some_and(|e| live.contains(&e.job_id))
 }
 
 /// Whether the claim's runner **container** is running on this host — the one
@@ -8431,11 +8427,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
         // runner→job harvest. It is what the row names and whose step it shows;
         // the verdict below never reads it, beyond the frozen check's release.
         let sibling: Option<ExecutedJob> = match mine {
-            Some(name) if !holds_own => orch
-                .executed
-                .lock()
-                .await
-                .get(name)
+            Some(name) if !holds_own => taken_by(&*orch.executed.lock().await, &c.repo, name)
                 .filter(|e| e.job_id != c.job_id)
                 .cloned(),
             _ => None,
@@ -8498,7 +8490,8 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started
         // nothing is known.
         let runner = match c.runner_name.as_deref() {
             Some(name) => {
-                let executing = executing_live_job(&*orch.executed.lock().await, name, live);
+                let executing =
+                    executing_live_job(&*orch.executed.lock().await, &c.repo, name, live);
                 match runners_by_repo[&c.repo].as_deref() {
                     Some(rs) => runner_life(rs, name, executing),
                     None if executing => RunnerLife::Busy,
@@ -9661,7 +9654,7 @@ impl Orchestrator {
         for r in lost {
             // The job GitHub dispatched to it when the discovery scan saw one,
             // else the job its name says it was minted for.
-            let executed = self.executed.lock().await.get(&r.name).map(|e| e.job_id);
+            let executed = taken_by(&*self.executed.lock().await, repo, &r.name).map(|e| e.job_id);
             let job_id = executed.or_else(|| faber_job_id(&r.name)).unwrap_or(0);
             info!(
                 "{repo}: peer {}'s runner {} went offline holding job {job_id}",
@@ -10571,7 +10564,7 @@ impl Orchestrator {
         // The job found by `runner_name` is the one the runner took, whatever
         // follows: recorded so the runner's outcome names it should faber stop
         // the runner here (#103), even when no later scan lists its run.
-        self.harvest_executed(&[(run.clone(), vec![job.clone()])], now_ms())
+        self.harvest_executed(&w.repo, &[(run.clone(), vec![job.clone()])], now_ms())
             .await;
         let unread = |why: String| Miss::Unread {
             job_id: job.id,
@@ -12768,8 +12761,8 @@ pub(crate) mod tests {
     #[test]
     fn executing_live_job_needs_a_still_live_job_that_names_the_runner() {
         let ours = "faber-42-1700";
-        let executed: HashMap<String, ExecutedJob> = [(
-            ours.to_string(),
+        let executed: Harvest = [(
+            ("owner/demo".to_string(), ours.to_string()),
             ExecutedJob {
                 job_id: 7,
                 workflow_id: 1,
@@ -12780,11 +12773,33 @@ pub(crate) mod tests {
             },
         )]
         .into();
-        assert!(executing_live_job(&executed, ours, &[7].into()));
+        assert!(executing_live_job(
+            &executed,
+            "owner/demo",
+            ours,
+            &[7].into()
+        ));
         // The job it ran has finished: a JIT runner runs exactly one, so it is done.
-        assert!(!executing_live_job(&executed, ours, &HashSet::new()));
+        assert!(!executing_live_job(
+            &executed,
+            "owner/demo",
+            ours,
+            &HashSet::new()
+        ));
+        // One of the same name on another repo is another runner.
+        assert!(!executing_live_job(
+            &executed,
+            "owner/other",
+            ours,
+            &[7].into()
+        ));
         // Another runner, including a peer's twin, is not ours.
-        assert!(!executing_live_job(&executed, "faber-42-1703", &[7].into()));
+        assert!(!executing_live_job(
+            &executed,
+            "owner/demo",
+            "faber-42-1703",
+            &[7].into()
+        ));
     }
 
     #[test]
@@ -13107,8 +13122,8 @@ pub(crate) mod tests {
         });
 
         // The job GitHub records as running on runner A, harvested from the scan.
-        let executed: HashMap<String, ExecutedJob> = [(
-            runner_a.to_string(),
+        let executed: Harvest = [(
+            ("owner/demo".to_string(), runner_a.to_string()),
             ExecutedJob {
                 job_id: JOB_2,
                 workflow_id: 1,
@@ -13149,7 +13164,7 @@ pub(crate) mod tests {
                 1..=6 => [JOB_2].into(),
                 _ => HashSet::new(),
             };
-            let executing = executing_live_job(&executed, runner_a, &live);
+            let executing = executing_live_job(&executed, "owner/demo", runner_a, &live);
             let life = runner_life(&listed, runner_a, executing);
             let (verdict, window) =
                 admitted_verdict(job_1, life, ContainerLife::Unknown, idle_since, now, grace);
@@ -15393,7 +15408,7 @@ pub(crate) mod tests {
         {
             let mut executed = orch.executed.lock().await;
             executed.insert(
-                "faber-7-1000".to_string(),
+                ("owner/demo".to_string(), "faber-7-1000".to_string()),
                 ExecutedJob {
                     job_id: 20,
                     workflow_id: 2,
@@ -15406,7 +15421,7 @@ pub(crate) mod tests {
                 },
             );
             executed.insert(
-                "faber-10-4000".to_string(),
+                ("owner/demo".to_string(), "faber-10-4000".to_string()),
                 ExecutedJob {
                     job_id: 9,
                     workflow_id: 1,
@@ -16461,7 +16476,7 @@ pub(crate) mod tests {
     async fn a_runner_stopped_at_start_whose_job_is_found_is_recorded_against_that_job() {
         let (orch, tmp, window) = stopped_at_start_orch().await;
         orch.executed.lock().await.insert(
-            "faber-7-1000".to_string(),
+            ("owner/demo".to_string(), "faber-7-1000".to_string()),
             ExecutedJob {
                 job_id: 9,
                 workflow_id: 900,
@@ -16516,7 +16531,7 @@ pub(crate) mod tests {
             }
         );
         orch.executed.lock().await.insert(
-            "faber-7-1000".to_string(),
+            ("owner/demo".to_string(), "faber-7-1000".to_string()),
             ExecutedJob {
                 job_id: 9,
                 workflow_id: 900,
@@ -16803,7 +16818,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("the runner is named");
-        harvest_executed(&mut harvest, &[lint_on(&name)], now_ms());
+        harvest_executed(&mut harvest, "owner/demo", &[lint_on(&name)], now_ms());
         drop(harvest);
         tokio::time::timeout(Duration::from_secs(30), task)
             .await
@@ -16912,7 +16927,7 @@ pub(crate) mod tests {
             let (orch, tmp, seen) = restarted_orch(sibling_ran, None).await;
             let run = footprint_run(7, None);
             if harvested {
-                orch.harvest_executed(&[lint_on(run.runner)], now_ms())
+                orch.harvest_executed(run.repo, &[lint_on(run.runner)], now_ms())
                     .await;
             }
             orch.conclude(run, WHOLE_RUN, 0, &failed).await;
@@ -22427,7 +22442,7 @@ pub(crate) mod tests {
         let (orch, _tmp) = test_orch_with(profiles());
         orch.inflight.lock().await.insert(7, pr_claim(2741));
         orch.executed.lock().await.insert(
-            "faber-7-100".to_string(),
+            ("owner/demo".to_string(), "faber-7-100".to_string()),
             ExecutedJob {
                 job_id: 107,
                 workflow_id: 2,

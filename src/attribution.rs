@@ -45,8 +45,16 @@ pub(crate) struct ExecutedJob {
     pub(crate) seen_ms: u64,
 }
 
-/// Runner name → the job GitHub says it was handed.
-pub(crate) type Harvest = HashMap<String, ExecutedJob>;
+/// `(repo, runner name)` → the job GitHub says that runner was handed. Read with
+/// [`taken_by`]. The repo is part of the key because a runner is registered on one
+/// repo, and only that repo's jobs can say what it ran: a runner of the same name
+/// on another repo is another runner.
+pub(crate) type Harvest = HashMap<(String, String), ExecutedJob>;
+
+/// The job `runner`, registered on `repo`, was handed, when the harvest names one.
+pub(crate) fn taken_by<'a>(map: &'a Harvest, repo: &str, runner: &str) -> Option<&'a ExecutedJob> {
+    map.get(&(repo.to_string(), runner.to_string()))
+}
 
 /// How long a runner→job mapping is kept. Only needs to outlive one job (a runner
 /// takes exactly one), with slack for a long job plus its teardown.
@@ -304,14 +312,19 @@ pub(crate) fn names_in(label: &str, job: Option<&str>) -> Option<(String, String
     Some((workflow.to_string(), job.to_string()))
 }
 
-/// Fold this cycle's scan into the runner→executed-job map, then drop mappings past
+/// Fold this cycle's scan of `repo` into the runner→executed-job map, then drop mappings past
 /// [`EXECUTED_TTL`] so it tracks the live working set instead of growing forever.
 ///
 /// A job carries its `runner_name` from the moment GitHub dispatches it, so a run
 /// lasting longer than one poll interval is always captured before its runner tears
 /// down. Only faber's own runners are recorded — a peer's or a human's runner is not
 /// ours to learn from.
-pub(crate) fn harvest_executed(map: &mut Harvest, runs: &[(WorkflowRun, Vec<Job>)], now: u64) {
+pub(crate) fn harvest_executed(
+    map: &mut Harvest,
+    repo: &str,
+    runs: &[(WorkflowRun, Vec<Job>)],
+    now: u64,
+) {
     for (run, jobs) in runs {
         for job in jobs {
             let Some(runner) = job.runner_name.as_deref() else {
@@ -321,7 +334,7 @@ pub(crate) fn harvest_executed(map: &mut Harvest, runs: &[(WorkflowRun, Vec<Job>
                 continue;
             }
             map.insert(
-                runner.to_string(),
+                (repo.to_string(), runner.to_string()),
                 ExecutedJob {
                     job_id: job.id,
                     workflow_id: run.workflow_id,
@@ -342,7 +355,7 @@ pub(crate) fn harvest_executed(map: &mut Harvest, runs: &[(WorkflowRun, Vec<Job>
 /// The job `runner` was handed and the class its measurements belong to, when the
 /// harvest names one.
 fn executed_class(map: &Harvest, repo: &str, runner: &str) -> Option<(u64, Class)> {
-    let e = map.get(runner)?;
+    let e = taken_by(map, repo, runner)?;
     Some((
         e.job_id,
         Class {
@@ -378,7 +391,7 @@ async fn look_up(
         }
     };
     let mut map = harvest.lock().await;
-    harvest_executed(&mut map, &runs, now_ms());
+    harvest_executed(&mut map, repo, &runs, now_ms());
     executed_class(&map, repo, runner)
 }
 
@@ -425,7 +438,7 @@ mod tests {
         // Learning must land on job 1's class, not job 2's.
         let mut map = HashMap::new();
         let runs = vec![fanout_run(&[(1, "completed", Some("faber-2-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
+        harvest_executed(&mut map, "owner/demo", &runs, 1_000);
         let (ran, Class { key, label }) =
             executed_class(&map, "owner/demo", "faber-2-100").expect("mapping harvested");
         assert_eq!(key, class_key("owner/demo", 900, "job1"));
@@ -441,11 +454,28 @@ mod tests {
             (1, "queued", None),
             (2, "completed", Some("gh-hosted-7")),
         ])];
-        harvest_executed(&mut map, &runs, 1_000);
+        harvest_executed(&mut map, "owner/demo", &runs, 1_000);
         assert!(map.is_empty());
         // An unmapped runner yields no attribution, so its run is kept out of the
         // learner rather than attributed to the job it was minted for.
         assert!(executed_class(&map, "owner/demo", "faber-9-100").is_none());
+    }
+
+    /// A runner is registered on one repo, so one of the same name on another repo
+    /// neither answers for it nor displaces its answer.
+    #[test]
+    fn a_runner_of_the_same_name_in_another_repo_is_another_runner() {
+        let mut map = HashMap::new();
+        let ours = vec![fanout_run(&[(1, "completed", Some("faber-2-100"))])];
+        let theirs = vec![fanout_run(&[(5, "completed", Some("faber-2-100"))])];
+        let ran = |map: &Harvest, repo| executed_class(map, repo, "faber-2-100").map(|(j, _)| j);
+
+        harvest_executed(&mut map, "owner/other", &theirs, 1_000);
+        assert_eq!(ran(&map, "owner/demo"), None);
+        harvest_executed(&mut map, "owner/demo", &ours, 1_000);
+        harvest_executed(&mut map, "owner/other", &theirs, 1_001);
+        assert_eq!(ran(&map, "owner/demo"), Some(1));
+        assert_eq!(ran(&map, "owner/other"), Some(5));
     }
 
     /// The October 2026 miss: a runner minted for one job took an older job of its
@@ -515,13 +545,13 @@ mod tests {
     fn attribution_map_is_bounded_by_ttl() {
         let mut map = HashMap::new();
         let runs = vec![fanout_run(&[(1, "completed", Some("faber-1-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
+        harvest_executed(&mut map, "owner/demo", &runs, 1_000);
         assert_eq!(map.len(), 1);
         // A later cycle with nothing new ages the stale mapping out.
         let ttl = EXECUTED_TTL.as_millis() as u64;
-        harvest_executed(&mut map, &[], 1_000 + ttl);
+        harvest_executed(&mut map, "owner/demo", &[], 1_000 + ttl);
         assert_eq!(map.len(), 1, "still inside the TTL");
-        harvest_executed(&mut map, &[], 1_001 + ttl);
+        harvest_executed(&mut map, "owner/demo", &[], 1_001 + ttl);
         assert!(map.is_empty(), "past the TTL");
     }
 
