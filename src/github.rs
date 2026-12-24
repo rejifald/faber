@@ -1247,6 +1247,11 @@ impl Write<'_> {
     }
 }
 
+/// Run-level statuses that may hide a job still waiting for a runner. A run goes
+/// `in_progress` the moment *any* job starts, so a self-hosted job queued under a
+/// running multi-job run is only found by scanning both.
+pub(crate) const ACTIVE_STATUSES: [&str; 2] = ["queued", "in_progress"];
+
 /// The remaining rate-limit budget below which optional reads are dropped
 /// ([`Github::rate_budget_low`]).
 const RATE_BUDGET_FLOOR: u64 = 500;

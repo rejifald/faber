@@ -21,6 +21,9 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::attribution::{
+    self, harvest_executed, job_label, Class, ExecutedJob, Harvest, EXECUTED_TTL,
+};
 use crate::audit::{now_ms, Audit, OutcomeReplay, Record};
 use crate::authorship::{self, Deferred};
 use crate::backend::{match_profile, Backend, Profile};
@@ -35,7 +38,7 @@ use crate::footprint::{Footprint, JobTimes, Timeline};
 use crate::gate::{
     self, BypassClass, Code, JobContext, OnBypass, RefuseReason, SkipReason, Verdict,
 };
-use crate::github::{Github, GithubError, Job, Runner, Step, WorkflowRun};
+use crate::github::{Github, GithubError, Job, Runner, Step, WorkflowRun, ACTIVE_STATUSES};
 use crate::host;
 use crate::image::{VariantCache, VariantDisk};
 use crate::instance::{self, PeerView, Peers};
@@ -50,11 +53,6 @@ use crate::retry::{
     self, EndKind, EndLedger, Ending, OutcomeFacts, RetryMemory, RetryMode, RetryVerdict,
 };
 use crate::runner_retirement::{self, Candidate, Change, Retirements};
-
-/// Run-level statuses that may hide a job still waiting for a runner. A run goes
-/// `in_progress` the moment *any* job starts, so a self-hosted job queued under a
-/// running multi-job run is only found by scanning both.
-const ACTIVE_STATUSES: [&str; 2] = ["queued", "in_progress"];
 
 /// How long a job routed to a profile may sit `queued` with no decision recorded
 /// for it before the scan names it as a fault (`stale_queued`). Long enough that a
@@ -186,49 +184,6 @@ const IDLE_RECLAIM_GRACE: Duration = Duration::from_secs(120);
 /// wedged `docker` client) — without it, that claim would hold the drain open
 /// until launchd's `ExitTimeOut` turned a graceful stop into a SIGKILL.
 const DRAIN_RECHECK: Duration = Duration::from_secs(15);
-
-// --- learning attribution ----------------------------------------------------
-//
-// A JIT runner is *not* job-pinned: faber mints it for a specific job, but GitHub
-// dispatches whichever queued job it likes to the freshly-registered runner. The
-// names come apart routinely — observed live, consecutive runs executed a job
-// other than the one their runner was named for. The autolimiter used to feed
-// each run's measured memory into the class of the job the runner was *minted*
-// for, so a lint class absorbed an E2E job's footprint and learned caps drifted far
-// above anything those jobs really use (a small job learned a runner peak of many
-// GiB). Inflated caps then trip the escalation guard and exhaust the
-// budget, which is what parks every other claim. Attribution therefore keys on
-// GitHub's own `job.runner_name`, harvested each discovery cycle.
-
-/// The job GitHub actually dispatched to one of faber's runners — enough to build
-/// the autolimiter's class key and human label for it, and the identity an
-/// in-flight row shows for the slot it occupies (see [`Occupant`]).
-#[derive(Debug, Clone, Default)]
-struct ExecutedJob {
-    job_id: u64,
-    workflow_id: u64,
-    workflow_name: Option<String>,
-    job_name: String,
-    /// The run's same-repo PR, head branch and triggering event, read off the
-    /// run the job was harvested with, in [`Claim`]'s shapes.
-    pr: Option<u64>,
-    branch: Option<String>,
-    event: String,
-    /// When this mapping was harvested, so the map can be bounded by age.
-    seen_ms: u64,
-}
-
-/// How long a runner→job mapping is kept. Only needs to outlive one job (a runner
-/// takes exactly one), with slack for a long job plus its teardown.
-const EXECUTED_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-
-/// How many recently changed runs a direct runner→job lookup reads the jobs of,
-/// so a busy repo bounds what one miss costs in API calls.
-const EXECUTED_LOOKUP_RUNS: usize = 10;
-
-/// Clock slack on a direct lookup's "changed since admission" bound: GitHub's
-/// `updated_at` and this host's clock need not agree to the second.
-const EXECUTED_LOOKUP_SLACK: Duration = Duration::from_secs(60);
 
 /// How far back the job-start search's wide listing reads runs by creation
 /// time (ADR-0059 §2). A job can wait hours for a runner; a run older than
@@ -2167,7 +2122,7 @@ pub struct Orchestrator {
     /// discovery scan (a job carries its `runner_name` from the moment it starts).
     /// The autolimiter's per-class learning keys on this, not on the job the runner
     /// was minted for — see [`ExecutedJob`].
-    executed: Mutex<HashMap<String, ExecutedJob>>,
+    executed: Mutex<Harvest>,
     /// repo → profile index → class → when that class was last seen queued.
     ///
     /// The classes a runner minted for that profile could be handed. Accumulated
@@ -2557,27 +2512,15 @@ impl Orchestrator {
 
     /// The class a finished runner's measurements belong to: the job GitHub actually
     /// dispatched to it. `None` when that is unknown — the run is then kept out of
-    /// the learner entirely rather than attributed to a guess.
-    ///
-    /// The map is fed by the discovery scan, which a short job can beat: a runner
-    /// that took a job and exited between two scans is not in it yet, and a run
-    /// that went from queued to completed in that gap never reaches the scan at
-    /// all (it lists active runs only). So a miss asks GitHub itself, once, over
-    /// the runs that changed since `since_ms` (the runner's admission).
-    async fn executed_class(&self, repo: &str, runner: &str, since_ms: u64) -> Option<Attribution> {
-        if let Some(found) = executed_class(&*self.executed.lock().await, repo, runner) {
-            return Some(found);
-        }
-        let runs = match self.runs_changed_since(repo, since_ms).await {
-            Ok(runs) => runs,
-            Err(e) => {
-                warn!("runner {runner}: cannot ask GitHub which job it ran: {e}");
-                return None;
-            }
-        };
-        let mut map = self.executed.lock().await;
-        harvest_executed(&mut map, &runs, now_ms());
-        executed_class(&map, repo, runner)
+    /// the learner entirely rather than attributed to a guess. See
+    /// [`attribution::look_up`].
+    async fn executed_class(
+        &self,
+        repo: &str,
+        runner: &str,
+        since_ms: u64,
+    ) -> Option<(u64, Class)> {
+        attribution::look_up(&self.gh, &self.executed, repo, runner, since_ms).await
     }
 
     /// The job the outcome of a runner faber stopped at job start names (#103).
@@ -2598,7 +2541,12 @@ impl Orchestrator {
         since_ms: u64,
     ) -> OutcomeJob {
         match self.executed_class(repo, runner, since_ms).await {
-            Some((_, ran_label, ran_job)) => OutcomeJob {
+            Some((
+                ran_job,
+                Class {
+                    label: ran_label, ..
+                },
+            )) => OutcomeJob {
                 executed: (ran_job != minted_for).then_some(ran_job),
                 label: Some(ran_label),
                 unknown: false,
@@ -2632,38 +2580,6 @@ impl Orchestrator {
             label: Some(label.to_string()),
             unknown: false,
         }
-    }
-
-    /// The runs (with their jobs) GitHub last changed at or after `since_ms`, newest
-    /// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct
-    /// [`Self::executed_class`] lookup. A job starting or finishing updates its run,
-    /// so a run untouched since the runner was admitted cannot hold its job.
-    async fn runs_changed_since(
-        &self,
-        repo: &str,
-        since_ms: u64,
-    ) -> Result<Vec<(WorkflowRun, Vec<Job>)>, GithubError> {
-        let floor = since_ms.saturating_sub(EXECUTED_LOOKUP_SLACK.as_millis() as u64);
-        let mut runs: Vec<WorkflowRun> = Vec::new();
-        for status in ACTIVE_STATUSES.iter().chain(&["completed"]) {
-            runs.extend(self.gh.runs_with_status(repo, status).await?);
-        }
-        let mut ids = HashSet::new();
-        runs.retain(|r| {
-            ids.insert(r.id)
-                && r.updated_at
-                    .as_deref()
-                    .and_then(crate::retry::parse_rfc3339_to_ms)
-                    .is_some_and(|at| at >= floor)
-        });
-        runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        runs.truncate(EXECUTED_LOOKUP_RUNS);
-        let mut out = Vec::with_capacity(runs.len());
-        for run in runs {
-            let jobs = self.gh.run_jobs(repo, run.id).await?;
-            out.push((run, jobs));
-        }
-        Ok(out)
     }
 
     /// This host's Docker-custody policy (ADR-0007), for the janitor.
@@ -7316,7 +7232,13 @@ fn spawn_provision(
                 // the one it was minted for — they differ routinely (see `ExecutedJob`).
                 // Unknown ⇒ don't guess: an unattributable sample would poison a class.
                 match orch.executed_class(&repo, &name, start + wait_ms).await {
-                    Some((ran_key, ran_human, ran_job)) => {
+                    Some((
+                        ran_job,
+                        Class {
+                            key: ran_key,
+                            label: ran_human,
+                        },
+                    )) => {
                         if ran_job != job_id {
                             info!(
                                 "runner {name} ran job {ran_job} ({ran_human}), not the job it was \
@@ -7458,7 +7380,12 @@ fn spawn_provision(
             label = Some(job_label(&repo, workflow_name.as_deref(), &job_name));
             if !report.timed_out && !report.reclaimed && !report.infra_error {
                 match orch.executed_class(&repo, &name, start + wait_ms).await {
-                    Some((_, ran_human, ran_job)) if ran_job != job_id => {
+                    Some((
+                        ran_job,
+                        Class {
+                            label: ran_human, ..
+                        },
+                    )) if ran_job != job_id => {
                         info!(
                             "runner {name} ran job {ran_job} ({ran_human}), not the job it was \
                              minted for ({job_id})"
@@ -7717,11 +7644,6 @@ async fn run_backend(
         }
     }
 }
-
-/// The autolimiter class + human label a finished runner's measurements belong to,
-/// plus the id of the job that actually ran (for the log line when it differs from
-/// the claim).
-type Attribution = (String, String, u64);
 
 /// Whether a runner registered with `runner_labels` could be handed a job asking
 /// for `job_labels`.
@@ -8022,63 +7944,6 @@ fn started_job_ids(runs: &[(WorkflowRun, Vec<Job>)]) -> HashSet<u64> {
         .collect()
 }
 
-/// Fold this cycle's scan into the runner→executed-job map, then drop mappings past
-/// [`EXECUTED_TTL`] so it tracks the live working set instead of growing forever.
-///
-/// A job carries its `runner_name` from the moment GitHub dispatches it, so a run
-/// lasting longer than one poll interval is always captured before its runner tears
-/// down. Only faber's own runners are recorded — a peer's or a human's runner is not
-/// ours to learn from.
-fn harvest_executed(
-    map: &mut HashMap<String, ExecutedJob>,
-    runs: &[(WorkflowRun, Vec<Job>)],
-    now: u64,
-) {
-    for (run, jobs) in runs {
-        for job in jobs {
-            let Some(runner) = job.runner_name.as_deref() else {
-                continue; // still queued — no runner assigned yet
-            };
-            if !runner.starts_with("faber-") {
-                continue;
-            }
-            map.insert(
-                runner.to_string(),
-                ExecutedJob {
-                    job_id: job.id,
-                    workflow_id: run.workflow_id,
-                    workflow_name: run.name.clone(),
-                    job_name: job.name.clone(),
-                    pr: run.pull_requests.first().map(|p| p.number),
-                    branch: run.head_branch.clone(),
-                    event: run.event.clone(),
-                    seen_ms: now,
-                },
-            );
-        }
-    }
-    let ttl = EXECUTED_TTL.as_millis() as u64;
-    map.retain(|_, e| now.saturating_sub(e.seen_ms) <= ttl);
-}
-
-/// Look up the class to attribute a finished runner's measurements to.
-fn executed_class(
-    map: &HashMap<String, ExecutedJob>,
-    repo: &str,
-    runner: &str,
-) -> Option<Attribution> {
-    let e = map.get(runner)?;
-    Some((
-        class_key(repo, e.workflow_id, &e.job_name),
-        format!(
-            "{repo} · {} · {}",
-            e.workflow_name.as_deref().unwrap_or("workflow"),
-            e.job_name
-        ),
-        e.job_id,
-    ))
-}
-
 /// Resolve only on a genuine cancel; pend forever if every sender has dropped, so
 /// a dropped sender never reads as a cancel. Mirrors the docker-side helper; used
 /// to race an admission wait against a reclaim.
@@ -8232,11 +8097,7 @@ fn frozen_job_over(own: JobLife, sibling: Option<JobLife>, runner: RunnerLife) -
 /// [`ExecutedJob`]): a job carries its runner's name from the moment it is
 /// dispatched, which is exactly the swap this guards — a runner minted for a job
 /// that has since finished elsewhere, busy with a sibling's.
-fn executing_live_job(
-    executed: &HashMap<String, ExecutedJob>,
-    name: &str,
-    live: &HashSet<u64>,
-) -> bool {
+fn executing_live_job(executed: &Harvest, name: &str, live: &HashSet<u64>) -> bool {
     executed.get(name).is_some_and(|e| live.contains(&e.job_id))
 }
 
@@ -9782,14 +9643,6 @@ impl OwnLaunch {
         r.mib = r.mib.saturating_add(self.services_mib);
         r
     }
-}
-
-/// The human label for a job: `repo · workflow · job`. One shape, one function,
-/// because a decision line and its outcome line are meant to be greppable by the
-/// same string — two independently-formatted "labels" that differ by a token are
-/// exactly the sort of thing that makes a log searchable only by accident.
-fn job_label(repo: &str, workflow: Option<&str>, job_name: &str) -> String {
-    format!("{repo} · {} · {job_name}", workflow.unwrap_or("workflow"))
 }
 
 /// A short, stable label for a verdict (dashboard + audit).
@@ -12137,7 +11990,7 @@ pub(crate) mod tests {
     /// A fan-out run: many jobs under one run id, each with its own status and the
     /// runner GitHub gave it. Mirrors the live shape that stranded claims — a wide
     /// deploy run where all but one job had finished.
-    fn fanout_run(jobs: &[(u64, &str, Option<&str>)]) -> (WorkflowRun, Vec<Job>) {
+    pub(crate) fn fanout_run(jobs: &[(u64, &str, Option<&str>)]) -> (WorkflowRun, Vec<Job>) {
         let (run, _) = run_with_job(0, "queued");
         let jobs = jobs
             .iter()
@@ -12456,114 +12309,6 @@ pub(crate) mod tests {
         assert!(!labels_compatible(&runner, &["macOS".to_string()]));
         // A profile with no labels routes nothing (mirrors `match_profile`).
         assert!(!labels_compatible(&[], &["faber".to_string()]));
-    }
-
-    #[test]
-    fn attribution_keys_on_the_job_the_runner_actually_ran() {
-        // Live-observed scrambling: the runner minted for job 2 was handed job 1.
-        // Learning must land on job 1's class, not job 2's.
-        let mut map = HashMap::new();
-        let runs = vec![fanout_run(&[(1, "completed", Some("faber-2-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
-        let (key, label, ran) =
-            executed_class(&map, "owner/demo", "faber-2-100").expect("mapping harvested");
-        assert_eq!(key, class_key("owner/demo", 900, "job1"));
-        assert_eq!(label, "owner/demo · workflow · job1");
-        assert_eq!(ran, 1);
-    }
-
-    #[test]
-    fn attribution_is_absent_for_an_unknown_or_foreign_runner() {
-        let mut map = HashMap::new();
-        // A queued job has no runner; a non-faber runner is not ours to learn from.
-        let runs = vec![fanout_run(&[
-            (1, "queued", None),
-            (2, "completed", Some("gh-hosted-7")),
-        ])];
-        harvest_executed(&mut map, &runs, 1_000);
-        assert!(map.is_empty());
-        // An unmapped runner yields no attribution, so its run is kept out of the
-        // learner rather than attributed to the job it was minted for.
-        assert!(executed_class(&map, "owner/demo", "faber-9-100").is_none());
-    }
-
-    /// The October 2026 miss: a runner minted for one job took an older job of its
-    /// run, ran it in seconds, and exited before the next scan, so the scan-fed map
-    /// had nothing and the run went down as the minted-for job's. A miss asks GitHub
-    /// over the runs changed since admission, and only those.
-    #[tokio::test]
-    async fn attribution_asks_github_when_the_runner_beat_the_scan() {
-        let (base, seen) = spawn_routed_api(|req| match req {
-            r if r.contains("/actions/runs?status=completed") => (
-                "200 OK",
-                r#"{"workflow_runs":[
-                    {"id":41,"event":"release","workflow_id":900,"name":"Release",
-                     "repository":{"full_name":"owner/demo","private":true},
-                     "updated_at":"2026-03-02T10:01:30Z"},
-                    {"id":7,"event":"push","workflow_id":901,"name":"CI",
-                     "repository":{"full_name":"owner/demo","private":true},
-                     "updated_at":"2026-03-02T04:00:00Z"}]}"#,
-            ),
-            r if r.contains("/actions/runs?status=") => ("200 OK", r#"{"workflow_runs":[]}"#),
-            r if r.contains("/actions/runs/41/jobs") => (
-                "200 OK",
-                r#"{"jobs":[
-                    {"id":671,"name":"build","status":"completed",
-                     "runner_name":"faber-904-100"},
-                    {"id":904,"name":"test","status":"queued"}]}"#,
-            ),
-            _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
-        })
-        .await;
-        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
-        let admitted = crate::retry::parse_rfc3339_to_ms("2026-03-02T10:00:00Z").unwrap();
-
-        let (key, label, ran) = orch
-            .executed_class("owner/demo", "faber-904-100", admitted)
-            .await
-            .expect("found by asking GitHub");
-        assert_eq!(ran, 671);
-        assert_eq!(key, class_key("owner/demo", 900, "build"));
-        assert_eq!(label, "owner/demo · Release · build");
-        let asked = seen.lock().unwrap().clone();
-        assert!(
-            !asked.iter().any(|r| r.contains("/runs/7/jobs")),
-            "a run untouched since admission is not read: {asked:?}"
-        );
-
-        // The answer is kept, so asking again costs nothing.
-        let before = seen.lock().unwrap().len();
-        assert!(orch
-            .executed_class("owner/demo", "faber-904-100", admitted)
-            .await
-            .is_some());
-        assert_eq!(seen.lock().unwrap().len(), before);
-    }
-
-    /// A runner no job names stays unattributed after the lookup, rather than
-    /// falling back to the job it was minted for.
-    #[tokio::test]
-    async fn attribution_stays_absent_when_github_names_no_job() {
-        let (base, _seen) = spawn_routed_api(|_| ("200 OK", r#"{"workflow_runs":[]}"#)).await;
-        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
-        assert!(orch
-            .executed_class("owner/demo", "faber-9-100", 0)
-            .await
-            .is_none());
-    }
-
-    #[test]
-    fn attribution_map_is_bounded_by_ttl() {
-        let mut map = HashMap::new();
-        let runs = vec![fanout_run(&[(1, "completed", Some("faber-1-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
-        assert_eq!(map.len(), 1);
-        // A later cycle with nothing new ages the stale mapping out.
-        let ttl = EXECUTED_TTL.as_millis() as u64;
-        harvest_executed(&mut map, &[], 1_000 + ttl);
-        assert_eq!(map.len(), 1, "still inside the TTL");
-        harvest_executed(&mut map, &[], 1_001 + ttl);
-        assert!(map.is_empty(), "past the TTL");
     }
 
     #[tokio::test]
@@ -15876,7 +15621,7 @@ pub(crate) mod tests {
 
     /// A stand-in for api.github.com that records each request line and answers
     /// it with whatever `route` gives for that line: a status and a JSON body.
-    async fn spawn_routed_api(
+    pub(crate) async fn spawn_routed_api(
         route: fn(&str) -> (&'static str, &'static str),
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
