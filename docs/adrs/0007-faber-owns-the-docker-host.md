@@ -162,3 +162,26 @@ for the latter would mean never reclaiming on a busy host.
   this incident) is still the operator's problem. faber can keep its own
   footprint from being the cause and can survive the squeeze; it cannot make room
   that was never its to take.
+
+## Amendment (2026-12-23): a failed probe is not a dead daemon
+
+Decision 1 restarts a daemon that is *unresponsive*, and the boundary above reserves
+that for one that is already unusable. The code took a weaker sign for it. The probe
+that reads the VM's memory runs a container, and every failure of it counted as Docker
+not answering, a missing or broken probe image included. Three in a row closed Gate 0,
+and after `revive_after_secs` faber could restart a healthy engine under its jobs.
+
+The decision stands; this says what counts as evidence for it.
+
+- After a failed probe faber asks the daemon itself (`docker version`, bounded). Only a
+  failure the daemon does not answer through counts towards an outage and a restart. A
+  daemon that hangs answers neither, so it is revived as before.
+- A probe that fails while Docker answers is a fault of its own, `memory-probe`, which
+  names the image and the error. It never leads to a restart.
+- Gate 0 refuses in both cases, as it did, under a gate that says which. It does not
+  open with memory unknown: a p75 reservation leans on that reading
+  ([ADR-0033](0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md) §3),
+  and a Docker that cannot start the probe may not start a job either.
+
+**Cost.** An engine whose API answers while it can start no container was restarted
+before and is not now. It stays shut under the `memory-probe` fault until someone acts.

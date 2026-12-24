@@ -43,7 +43,7 @@ Docker Desktop's VM was not faber's. Since ADR-0026 it is:
   configuration without exactly one (`launcher/Sources/Wall.swift`).
 - Nothing sets its target. No code calls `targetVirtualMachineMemorySize`, and the
   supervisor and child protocols have no request for it (`docs/vm-supervisor-protocol.md`,
-  protocol 4; `launcher/Sources/Proto.swift`, child protocols 1 and 2).
+  protocol 5; `launcher/Sources/Proto.swift`, child protocols 1 and 2).
 - The Linux VM boots through EFI from its own disk (`linuxConfiguration`,
   `VZEFIBootLoader`). faber passes no kernel command line, and nothing in the guest files
   under `launcher/linux/` sets one, so the guest runs Debian's defaults.
@@ -221,12 +221,13 @@ idle VM's memory is what the first comment on #38 found the Mac holding.
 The VM's balloon lives in the launcher child that runs it, so setting it crosses both
 protocols:
 
-- **Supervisor protocol 5** adds a `balloon` request, `{"slot": 14, "target_mib": 4096}`,
-  answered with the VM's record, and the VM record gains `balloon_target_mib`, so a daemon
-  that adopts a running VM reads the target back instead of remembering it (ADR-0026's
-  adoption). As with protocol 4 (ADR-0061 §4) there is no negotiation: faber and the
-  supervisor update in lockstep, and while their versions differ faber starts no new VMs.
-  If ADR-0065 §5's `usage` request is accepted too, both can ship in one bump.
+- **The next free supervisor protocol version** adds a `balloon` request,
+  `{"slot": 14, "target_mib": 4096}`, answered with the VM's record, and the VM record gains
+  `balloon_target_mib`, so a daemon that adopts a running VM reads the target back instead
+  of remembering it (ADR-0026's adoption). As with protocol 4 (ADR-0061 §4) there is no
+  negotiation: faber and the supervisor update in lockstep, and while their versions differ
+  faber starts no new VMs. If ADR-0065 §5's `usage` request is accepted too, both can ship
+  in one bump.
 - **Child protocol 3** adds the same operation between the supervisor and the child, which
   sets `targetVirtualMachineMemorySize` on the VM's one balloon device. A supervisor keeps
   speaking child protocols 1 and 2 to older children and never sends them `balloon`, as it
@@ -362,9 +363,9 @@ encroachment warning and AGENTS.md's "a bigger VM is not spare capacity" still h
 busy VM.
 
 **What changes elsewhere, once accepted, in the change that implements it:** the two docs in
-§5, `docs/vm-supervisor-protocol.md` (protocol 5), AGENTS.md (*faber owns the Docker host*:
-"a Linux VM never gives memory back" gains the idle balloon), and status notes on ADR-0021
-and, if accepted, ADR-0065.
+§5, `docs/vm-supervisor-protocol.md` (the new protocol version), AGENTS.md (*faber owns the
+Docker host*: "a Linux VM never gives memory back" gains the idle balloon), and status notes
+on ADR-0021 and, if accepted, ADR-0065.
 
 ## Alternatives considered
 

@@ -8820,6 +8820,15 @@ async fn observe_host(orch: &Orchestrator, now: u64) -> Option<host::Outage> {
         // custody starts empty after a restart, so a replayed open fault would
         // never close. `observe_fault` is transition-gated, so this stays quiet.
         orch.observe_fault("host", "docker", None).await;
+        // A probe that fails while Docker answers is a fault of its own: named, and
+        // never a reason to restart the engine under the jobs it is running.
+        let probe = orch.limiter.probe_fault().map(|why| {
+            format!(
+                "{why}. Not restarting Docker. Admission refused until the probe works: check \
+                 that Docker can run autolimit.probe_image and that it has sh, grep and cat"
+            )
+        });
+        orch.observe_fault("host", "memory-probe", probe).await;
         return None;
     }
 
@@ -18458,6 +18467,74 @@ pub(crate) mod tests {
         let due = observe_host(&orch, t(2_400)).await.unwrap();
         assert_eq!(due.revival, host::Revival::Restart);
         assert_eq!(orch.docker_custody.lock().await.restarting(t(2_400)), 2);
+    }
+
+    /// One failed pressure probe, as the limiter's loop reports it.
+    fn fail_probe(orch: &Orchestrator, error: &str, docker_answers: bool) {
+        let failure = crate::limiter::ProbeFailure {
+            error: error.to_string(),
+            docker_answers,
+        };
+        orch.limiter
+            .observe_probe("example-probe:1", Err(failure), now_ms());
+    }
+
+    #[tokio::test]
+    async fn a_broken_probe_image_never_restarts_docker_and_the_fault_names_it() {
+        let (orch, _tmp) = test_orch_host(floor(None, 25));
+        let t = |s: u64| 1_790_000_000_000 + s * 1000;
+        // Far past every clock revival has: an hour of failures, Docker answering.
+        for s in (0..3_600).step_by(20) {
+            fail_probe(
+                &orch,
+                "vm-pressure probe failed: Unable to find image 'example-probe:1' locally",
+                true,
+            );
+            assert!(observe_host(&orch, t(s)).await.is_none(), "at {s}s");
+        }
+        let faults = orch.view().await.faults;
+        assert_eq!(faults.len(), 1, "said once, and no Docker fault beside it");
+        assert_eq!(
+            (faults[0].scope.as_str(), faults[0].action.as_str()),
+            ("memory-probe", "failed")
+        );
+        assert_eq!(
+            faults[0].cause,
+            "the memory probe (image example-probe:1) fails although Docker answers: vm-pressure \
+             probe failed: Unable to find image 'example-probe:1' locally. Not restarting Docker. \
+             Admission refused until the probe works: check that Docker can run \
+             autolimit.probe_image and that it has sh, grep and cat"
+        );
+        let good = crate::docker::VmPressure {
+            mem_available_mib: 8_192,
+            cpu_some_avg60: None,
+        };
+        orch.limiter
+            .observe_probe("example-probe:1", Ok(good), now_ms());
+        assert!(observe_host(&orch, t(3_600)).await.is_none());
+        assert_eq!(orch.view().await.faults[0].action, "recovered");
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_times_out_is_still_restarted() {
+        let (orch, _tmp) = test_orch_host(floor(None, 25));
+        let t = |s: u64| 1_790_000_000_000 + s * 1000;
+        for _ in 0..3 {
+            fail_probe(
+                &orch,
+                "docker run --rm exceeded 180s — no answer in time",
+                false,
+            );
+        }
+        let first = observe_host(&orch, t(0)).await.expect("an outage");
+        assert_eq!(first.revival, host::Revival::Wait);
+        let due = observe_host(&orch, t(600)).await.unwrap();
+        assert_eq!(due.revival, host::Revival::Restart);
+        assert_eq!(orch.view().await.faults[0].scope, "docker");
+        // It answers again before the restart, with only the probe still failing:
+        // nothing is due any more.
+        fail_probe(&orch, "vm-pressure probe failed: no such image", true);
+        assert!(observe_host(&orch, t(620)).await.is_none());
     }
 
     #[tokio::test]

@@ -574,7 +574,8 @@ refreshed at every retry. Admission's gates, in the order they are checked:
 | `paused` | faber is paused — by the operator, or by the janitor for the length of a reclamation; the detail says which. |
 | `machine-pressure` | The machine itself reports memory pressure `warn` or `critical` (ADR-0021 §2c; macOS, once `[host] keep_memory_gib` is above 0). With no Docker job admitted, one is let through anyway (#160), and the detail names a Docker VM larger than the share. With `[host] machine_hold_light_extras = true`, up to 2 Docker claims capped at 1 GiB or less also run beside a job that is not one of them (ADR-0021's amendment of 2026-11-28). |
 | `swap` | The machine's swap use grew, net, by 5% of its memory (1 GiB at least) within 5 minutes, and has not yet been flat for 2, while macOS pressure is `normal` (under `warn` or `critical` the gate is `machine-pressure`) (ADR-0032 §3, ADR-0021's amendment of 2026-11-27; same condition). It keeps the same floor of one job, and the same light extras when that key is on. |
-| `docker` | Gate 0: the availability probe has missed enough times that Docker counts as down. |
+| `docker` | Gate 0: the availability probe has failed three times in a row and Docker itself did not answer either, so it counts as down. |
+| `memory-probe` | Gate 0: the same probe has failed three times in a row although Docker answers, so nothing reads the VM's memory. The detail names the probe image and the error. faber does not restart Docker for it. |
 | `disk` | The disk gate: free space on the Docker volume, less what the Docker jobs still held (admitted in the last ten minutes and not yet ended) were charged and less this job's own charge (10 GiB with dind, 3 GiB without), is under `[host] disk_admission_floor_gib` (ADR-0024, ADR-0032; only when that floor is set). The detail names the job's charge. |
 | `ceiling` | The hard ceiling: *N of N Docker jobs running*. |
 | `adoption` | Gate 0b: containers from before the restart are still being enumerated (ADR-0011). |
@@ -724,6 +725,11 @@ design. Here is the short version.
   disk that cannot be read is not acted on: the gate falls back to the Mac's
   volume, `budget.disk.vm_unreadable` says why, and the janitor raises a
   `vm-disk` fault. macOS VM jobs and revival weigh the Mac's volume alone.
+- **Revival needs a Docker that does not answer.** The probe is a container, so it
+  can fail on a healthy engine: a missing or broken `probe_image`, say. After each
+  failed probe faber asks the daemon itself (`docker version`). Only a Docker that
+  does not answer is restarted; otherwise the fault is `memory-probe` and names the
+  image.
 - **Revival waits for room.** With the floor set, faber does not restart a wedged
   Docker onto a disk below it; the Docker fault says why. In every mode, a restart
   counts as having worked only once Docker has then stayed up for
