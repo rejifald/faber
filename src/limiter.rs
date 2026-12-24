@@ -6233,13 +6233,9 @@ mod tests {
             assert!(lim.docker_reachable(), "{error}");
             let view = lim.try_admit(NO_TICKET, 1024).unwrap_err().view();
             assert_eq!(view.gate, "memory-probe");
-            assert!(
-                view.detail.starts_with(
-                    "the memory probe (image example-probe:1) fails although Docker answers: "
-                ),
-                "{}",
-                view.detail
-            );
+            assert!(view.detail.starts_with(
+                "the memory probe (image example-probe:1) fails although Docker answers: "
+            ));
             let snap = lim.snapshot();
             assert!(snap.docker_reachable);
             assert_eq!(snap.headroom.unwrap().binds, "memory-probe");

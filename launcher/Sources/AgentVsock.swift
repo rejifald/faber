@@ -47,7 +47,7 @@ final class VsockAgentConnector {
                     self.channel.connect(fd: connection.fileDescriptor, owner: connection)
                 case .failure:
                     // The agent is not listening yet: the guest is still booting.
-                    guard Date() < self.channel.readyDeadline else {
+                    guard MonotonicTime.now() < self.channel.readyDeadline else {
                         self.channel.fail(.timeout)
                         return
                     }

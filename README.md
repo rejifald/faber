@@ -24,9 +24,6 @@ work.
 > those secrets while the job runs. Give faber only the jobs whose secrets you're
 > comfortable having there.
 
-> **Status:** faber is moving into this repository from its previous home, piece by
-> piece. Commands that use files not here yet will work once those files arrive.
-
 ## Start here
 
 | You want to | Go to |
@@ -348,15 +345,17 @@ of everyone else's.
 - faber warns you weeks ahead when GitHub is about to retire the runner version in your
   image, so jobs don't suddenly stop.
 
-### Automatic updates · In progress
+### Automatic updates · Opt-in
 
-A Mac will be able to follow new faber releases on its own. It checks that each
-release really came from this project before downloading it, waits a day before
-installing, swaps only when no job is running, and rolls back a version that won't
-start. The switch exists (`[update] enabled = true`), and
-[guide/operating.md](guide/operating.md#updating) says whether releases install on their
-own yet. Until they do, you update by hand, from source:
-[guide/manual-update.md](guide/manual-update.md) is the full procedure: it also builds
+A Mac can follow new faber releases on its own. Turn it on with
+`sudo faber config set update.enabled true`. It checks that a release really came from
+this project before downloading any of its binaries, waits a day before installing it
+(`[update] maturity_secs`), swaps without cutting off running jobs, and rolls back a
+version that keeps crashing at startup.
+[guide/operating.md](guide/operating.md#updating) has the details.
+
+To run a build of `main` instead, you update by hand, from source:
+[guide/manual-update.md](guide/manual-update.md) is the full procedure. It also builds
 the VM launcher and guest agent from the same commit, and `sudo faber setup` lets
 running jobs finish before it swaps the daemon. On a set-up Mac,
 `deploy/update-from-source.sh` does all of it in one run.

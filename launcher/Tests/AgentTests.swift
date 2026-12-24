@@ -183,7 +183,7 @@ private func testHandoffCodec(_ t: Harness) {
 @MainActor
 private func testPhaseMachine(_ t: Harness) {
     let d = AgentDeadlines(ready: 600, reply: 1.5, started: 120)
-    let t0 = Date(timeIntervalSince1970: 1_760_700_000)
+    let t0 = MonotonicTime(uptime: 1_000)
     func machine(_ phases: [AgentPhase], probe: Bool = false, begin: Bool = false) throws -> AgentPhaseMachine {
         var m = AgentPhaseMachine(deadlines: d, since: t0)
         for p in phases { _ = try m.observe(AgentStatus(p)) }
@@ -289,10 +289,10 @@ private func testPhaseMachine(_ t: Harness) {
         t.check("probe is not allowed after begin", !begun.mayProbe)
 
         // Deadlines.
-        t.accepts("ready inside its deadline") { try fresh.checkDeadlines(now: t0.addingTimeInterval(599)) }
-        t.check("ready missed is timeout", (try? fresh.checkDeadlines(now: t0.addingTimeInterval(601))) == nil)
-        t.accepts("once ready, the ready deadline is spent") { try ready.checkDeadlines(now: t0.addingTimeInterval(10_000)) }
-        t.check("begin without running in 120 s is timeout", (try? s2.checkDeadlines(now: t0.addingTimeInterval(121))) == nil)
+        t.accepts("ready inside its deadline") { try fresh.checkDeadlines(now: t0 + 599) }
+        t.check("ready missed is timeout", (try? fresh.checkDeadlines(now: t0 + 601)) == nil)
+        t.accepts("once ready, the ready deadline is spent") { try ready.checkDeadlines(now: t0 + 10_000) }
+        t.check("begin without running in 120 s is timeout", (try? s2.checkDeadlines(now: t0 + 121)) == nil)
         let guestBegin = HandoffDeadline.untilStarted
             + Double(updatesOffWrites().count) * (UpdatePolicy.writeTimeout + Checks.readerGrace)
         t.check("the guest's hand-off counts its three launchctl runs",
@@ -300,7 +300,7 @@ private func testPhaseMachine(_ t: Harness) {
                     + HandoffDeadline.connect + HandoffDeadline.config + HandoffDeadline.started)
         t.check("the default started deadline outlasts the guest's Software Update writes and hand-off",
                 AgentDeadlines().started > guestBegin, "\(guestBegin)")
-        t.accepts("begin then running in time") { try running.checkDeadlines(now: t0.addingTimeInterval(10_000)) }
+        t.accepts("begin then running in time") { try running.checkDeadlines(now: t0 + 10_000) }
     } catch {
         t.check("phase machine fixtures", false, "\(error)")
     }
@@ -383,7 +383,7 @@ private func testStreamFrameReader(_ t: Harness) {
     }
     defer { close(a); close(b) }
     setNonBlocking(a)
-    let deadline = { Date().addingTimeInterval(2) }
+    let deadline = { MonotonicTime.now() + 2 }
     let one = line(#"{"a":1}"#), two = line(#"{"b":2}"#), three = line(#"{"c":3}"#)
     let all = one + two + three
     _ = all.withUnsafeBytes { write(b, $0.baseAddress, $0.count) }
@@ -425,8 +425,8 @@ private func socketPair() -> (Int32, Int32)? {
 
 /// Poll until `ok` holds, for up to `seconds`.
 private func eventually(_ seconds: Double = 3, _ ok: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
+    let deadline = MonotonicTime.now() + seconds
+    while MonotonicTime.now() < deadline {
         if ok() { return true }
         usleep(20_000)
     }
@@ -638,10 +638,10 @@ private func testAgentStatusSilence(_ t: Harness) {
     t.check("the job with late answers still finishes", finished)
 
     // An agent that falls silent mid-job is still stopped, as timeout.
-    let started = Date()
+    let started = MonotonicTime.now()
     let (silent, _) = walk("silent in service", wait: 4) { k, id in k <= 2 ? running(id) : nil }
     t.check("an agent silent past statusSilence in service is timeout", silent == .timeout, "\(String(describing: silent))")
-    t.check("…and not before statusSilence", Date().timeIntervalSince(started) >= d.statusSilence)
+    t.check("…and not before statusSilence", MonotonicTime.now().seconds(since: started) >= d.statusSilence)
 
     // Before begin, a late status is timeout at `reply`, unchanged.
     guard let (host, guest) = socketPair() else { return t.check("socketpair", false) }
@@ -844,7 +844,7 @@ private func testHandoffGate(_ t: Harness, _ scratch: Scratch) {
             setNonBlocking(listener)
             let client = try connectUnix(path, timeoutSeconds: 2)
             do {
-                let conn = try acceptHandoff(listener, runnerUID: runnerUID, until: Date().addingTimeInterval(0.5))
+                let conn = try acceptHandoff(listener, runnerUID: runnerUID, until: .now() + 0.5)
                 t.check(name, admitted)
                 close(conn)
             } catch {
