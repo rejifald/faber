@@ -877,7 +877,8 @@ store to keep coherent, and caps become **auditable** — "why is this class at
   start *watching* it.
 - **Per-class `pin`** = the manual override: pin a class to an operator-set cap the
   learner won't touch. Un-pinned = auto. Finer than the old global knob, not
-  coarser.
+  coarser. Runs under a pin still fill the class's windows, so once the pin is gone
+  the next run sizes the class from all of them, as a restart does.
 - **Two real knobs:** the `native_concurrency` count, and global budget settings
   (reserve / headroom / margin / profiling ceiling).
 - **Limits panel → per-class table:** class → learned cap (runner + dind) → status

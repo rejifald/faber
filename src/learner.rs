@@ -647,7 +647,8 @@ impl Learner {
     /// Fold one finished run into its class's learned caps and CPU shares: the one
     /// way the learner learns, for a run that has just ended and for one replayed
     /// from the audit log at startup. Pinned caps and pinned shares are each left
-    /// untouched, independently.
+    /// untouched, independently; what the run showed still joins the windows, so
+    /// that it counts once the pin is gone.
     ///
     /// `None` when the run teaches nothing ([`FinishedRun::teaches`]), and then no
     /// class is touched.
@@ -674,8 +675,14 @@ impl Learner {
         // CPU first: the memory pin's early return below must not freeze the CPU
         // shares as well. Learned in every CPU mode, so turning `auto` on starts
         // from history rather than from a profiling storm.
+        if let Some(sample) = run.runner.cpu_sample() {
+            push(&mut entry.cpu_peaks_runner, sample, rules.window);
+        }
+        if let Some(sample) = run.dind.cpu_sample() {
+            push(&mut entry.cpu_peaks_dind, sample, rules.window);
+        }
         if !entry.cpu_pinned {
-            if let Some(msg) = learn_cpu(entry, &run, daemon, rules) {
+            if let Some(msg) = learn_cpu(entry, daemon, rules) {
                 // A held share only holds anything once CPU admission is on; before
                 // that it would bury the memory warnings under advice with no effect.
                 // The class still reads `warned`, so the dashboard shows what `auto`
@@ -688,10 +695,6 @@ impl Learner {
             } else if entry.cpu_status != CapStatus::Warned {
                 outcome.cpu = Some(Warning::Clear);
             }
-        }
-
-        if entry.pinned {
-            return Some(outcome); // operator owns this cap
         }
 
         // ADR-0033 rollout step 1: judge the run against the p75 reservation the
@@ -712,6 +715,9 @@ impl Learner {
             &run.dind,
             rules.window,
         );
+        if entry.pinned {
+            return Some(outcome); // operator owns this cap
+        }
         outcome.memory = Some(match relearn(entry, daemon, rules, budget) {
             Some(msg) => Warning::Raise(msg),
             None => {
@@ -1129,27 +1135,16 @@ fn pin_cpu(entry: &mut ClassCap, limits: &Limits) {
     }
 }
 
-/// Push a run's CPU samples and re-derive the class's shares: rolling max ×
-/// `margin`, clamped to `[floor, ceiling]` per container.
+/// Derive a class's CPU shares from its windows: rolling max × `margin`, clamped to
+/// `[floor, ceiling]` per container.
 ///
 /// A container with no samples keeps its current share — no reading is not a
 /// reading of zero — and a class with none for either keeps its status too. Without
 /// a `daemon` dind's share is 0, which is no share to keep: see [`relearn`]. A want
 /// above the ceiling ([`cpu_ceiling`]) is held at it and marks the class `warned`;
 /// the returned message says what was held, for the caller to surface.
-fn learn_cpu(
-    entry: &mut ClassCap,
-    run: &FinishedRun,
-    daemon: bool,
-    rules: &Rules,
-) -> Option<String> {
+fn learn_cpu(entry: &mut ClassCap, daemon: bool, rules: &Rules) -> Option<String> {
     let (margin, ceiling) = (rules.margin, cpu_ceiling(&rules.cpu));
-    if let Some(s) = run.runner.cpu_sample() {
-        push(&mut entry.cpu_peaks_runner, s, rules.window);
-    }
-    if let Some(s) = run.dind.cpu_sample() {
-        push(&mut entry.cpu_peaks_dind, s, rules.window);
-    }
     if !daemon {
         entry.dind_mcpu = 0;
     } else if entry.dind_mcpu == 0 {
@@ -2548,8 +2543,10 @@ mod tests {
         let c = class_view(&lim, k);
         assert!(!c.cpu_pinned);
         assert_eq!(c.cpu_status, CapStatus::Learned);
+        // The run under the pin counts now: 6000 × 1.5, held at the ceiling. A replay
+        // of the two runs' lines says the same.
         lim.record_run(k, "pinned", &cpu_report(2000, 400));
-        assert_eq!(class_view(&lim, k).runner_mcpu, 3000);
+        assert_eq!(class_view(&lim, k).runner_mcpu, 4000);
     }
 
     #[test]

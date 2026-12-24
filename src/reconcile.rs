@@ -18749,6 +18749,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// The lines of a pinned class's runs carry its class, so a replay after the pin
+    /// is gone learns from them. The live learner must too: the pin holds the caps
+    /// and the shares, not what the runs showed.
+    #[tokio::test]
+    async fn runs_under_a_pin_are_learned_for_when_it_is_gone() {
+        let run = |peak: u64, mcpu: u64| RunReport {
+            job_ok: true,
+            dind: Some(true),
+            runner_peak_mib: Some(peak),
+            dind_peak_mib: Some(peak / 2),
+            runner_cpu: cpu(mcpu, mcpu, 0.0),
+            dind_cpu: cpu(mcpu / 2, mcpu / 2, 0.0),
+            applied_runner_mib: 8192,
+            applied_dind_mib: 4096,
+            ..Default::default()
+        };
+        let (orch, _tmp) = test_orch();
+        orch.limiter.set_vm_total_for_test(20_480 + 2048);
+        let key = class_key("owner/demo", 900, "build");
+        let mut pin = crate::docker::Limits::default();
+        (pin.runner.memory_mib, pin.dind.memory_mib) = (8192, 4096);
+        pin.runner.cpus = 5.0;
+        orch.limiter.pin(&key, pin);
+        end_run(&orch, 1, "build", &run(3000, 3000)).await;
+        let held = only_class(&orch.limiter);
+        assert_eq!((held.runner_mib, held.dind_mib), (8192, 4096), "untouched");
+        assert_eq!(held.runner_mcpu, 5000, "untouched");
+
+        orch.limiter.unpin(&key);
+        end_run(&orch, 2, "build", &run(1000, 1000)).await;
+        let live = only_class(&orch.limiter);
+        assert_eq!(live.runner_mib, 4096, "3000 × 1.5, at the ceiling");
+
+        let fresh = Limiter::new(orch.cfg.autolimit.clone(), &HashMap::new());
+        seed_limiter(&fresh, &orch.audit.replay_outcomes());
+        fresh.set_vm_total_for_test(20_480 + 2048);
+        assert_eq!(learned_state(&orch.limiter), learned_state(&fresh));
+    }
+
     /// A seeded generator of finished runs (splitmix64): the same seed always gives
     /// the same series.
     struct Runs(u64);
