@@ -2573,11 +2573,15 @@ mod tests {
                 .map(|n| newest(&root.join(n)))
                 .max()
                 .unwrap();
-            while host_now() <= cutoff {
+            // Until the file itself is stamped later: a filesystem may stamp from a
+            // clock that runs behind `host_now` (Linux's coarse one, by up to a tick).
+            loop {
+                std::fs::write(root.join("new"), "n").unwrap();
+                if newest(&root.join("new")) > cutoff {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::fs::write(root.join("new"), "n").unwrap();
-            assert!(newest(&root.join("new")) > cutoff, "the fixture's premise");
 
             // `find` failing on one entry, as on an unreadable directory: a shell
             // function shadows the tool, whoever runs the test.
