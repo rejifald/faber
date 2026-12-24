@@ -220,6 +220,9 @@ macro_rules! text_newtype {
             }
         }
 
+        // Beside the `String` one, so a caller converts either the same way.
+        // `unknown_lints` is for a Clippy older than the lint (1.101).
+        #[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
         impl TryFrom<&str> for $name {
             type Error = ProtoError;
             fn try_from(s: &str) -> Result<Self, ProtoError> {
@@ -333,6 +336,9 @@ impl TryFrom<String> for JitConfig {
     }
 }
 
+// Beside the `String` one, so a caller converts either the same way.
+// `unknown_lints` is for a Clippy older than the lint (1.101).
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for JitConfig {
     type Error = ProtoError;
     fn try_from(s: &str) -> Result<Self, ProtoError> {
