@@ -109,13 +109,16 @@ const AVAILABLE_UNKNOWN: u64 = u64::MAX;
 const ENCROACHMENT_KEY: &str = "machine:encroachment";
 /// The [`crate::logline::Repeats`] key of the failing VM-pressure probe.
 const PRESSURE_PROBE_KEY: &str = "autolimiter:pressure-probe";
-/// Consecutive failed availability probes before faber calls Docker *unreachable*
-/// and stops admitting (Gate 0).
+/// Consecutive failed availability probes before Gate 0 stops admitting.
 ///
-/// The probe runs a throwaway container, so a single failure is ambiguous — a
-/// missing image or a momentary blip reads the same as a dead daemon. Requiring a
-/// run of them keeps a transient miss from stalling CI, while a real outage still
-/// closes the gate in `UNHEALTHY_AFTER × MEM_TICK` (~24s). One success clears it.
+/// The probe runs a throwaway container, so a failure alone does not say Docker is
+/// down: a missing image fails it too. So after each failure faber asks the daemon
+/// itself ([`docker::daemon_answers`]). Only a run of failures with no answer makes
+/// Docker *unreachable* ([`Limiter::docker_reachable`]), the one state that can end
+/// in a restart (ADR-0007). A run in which Docker answered is the probe's own fault
+/// ([`Limiter::probe_fault`]): admission is refused all the same, for that reason.
+///
+/// Requiring a run keeps a transient miss from stalling CI. One success clears it.
 const UNHEALTHY_AFTER: u32 = 3;
 /// Floor on any single container cap, so a trivially-small learned value can't
 /// OOM the job on ordinary startup overhead.
@@ -1002,9 +1005,13 @@ pub struct Limiter {
     gates: Arc<GateTally>,
     /// Last probed `MemAvailable` (MiB), or [`AVAILABLE_UNKNOWN`].
     available_mib: AtomicU64,
-    /// Consecutive availability-probe failures; at [`UNHEALTHY_AFTER`] Gate 0
-    /// treats Docker as unreachable and refuses admission.
+    /// Consecutive availability-probe failures in which Docker itself did not
+    /// answer either; at [`UNHEALTHY_AFTER`] Gate 0 treats Docker as unreachable
+    /// and refuses admission.
     probe_misses: AtomicU32,
+    /// The run of failed probes, whoever was at fault ([`Limiter::probe_fault`]).
+    /// Never held while another lock is taken.
+    probe_failures: Mutex<ProbeFailures>,
     /// Why faber's Linux VM is not serving Docker (ADR-0026), from the engine
     /// driver ([`crate::vm::engine`]); `None` while it is in service, and always on
     /// a host without one. Gate 0 refuses while it is set.
@@ -1196,6 +1203,7 @@ impl Limiter {
             gates: Arc::default(),
             available_mib: AtomicU64::new(AVAILABLE_UNKNOWN),
             probe_misses: AtomicU32::new(0),
+            probe_failures: Mutex::default(),
             engine_fault: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             classes: Mutex::new(classes),
@@ -1804,13 +1812,30 @@ impl Limiter {
 
     /// Whether the Docker daemon is answering, per the availability probe's recent
     /// record. `false` only after [`UNHEALTHY_AFTER`] consecutive misses, so a
-    /// one-off failure doesn't read as an outage.
+    /// one-off failure doesn't read as an outage, and a probe that fails while the
+    /// daemon answers is not a miss at all ([`Self::probe_fault`]).
     ///
     /// Also `false` while faber's Linux VM is not in service ([`Self::engine_fault`]):
     /// the Docker it serves is unreachable then whatever a probe says, and the fault
     /// says why.
     pub fn docker_reachable(&self) -> bool {
         self.probe_misses.load(Ordering::SeqCst) < UNHEALTHY_AFTER && self.engine_fault().is_none()
+    }
+
+    /// Why the memory probe has failed [`UNHEALTHY_AFTER`] times in a row although
+    /// Docker answers: a missing or broken `probe_image`, say. Gate 0 refuses while
+    /// it is set, because nothing then reads the VM's memory, and nothing restarts
+    /// Docker for it. `None` while Docker is unreachable, which is its own fault.
+    pub fn probe_fault(&self) -> Option<String> {
+        if !self.docker_reachable() {
+            return None;
+        }
+        let failures = self.probe_failures.lock().unwrap();
+        // A run this long always has a reason while Docker is reachable: without
+        // one, every failure in it was a miss.
+        (failures.run >= UNHEALTHY_AFTER)
+            .then(|| failures.answered.clone())
+            .flatten()
     }
 
     /// Why faber's Linux VM is not serving Docker, while it is not (ADR-0026).
@@ -2959,6 +2984,12 @@ impl Limiter {
         if !self.docker_reachable() {
             return Err(Wait::DockerUnreachable);
         }
+        // Docker answers but the probe cannot run. Still closed: nothing reads the
+        // VM's memory, which a p75 reservation leans on (ADR-0033 §3), and a Docker
+        // that cannot start the probe may not start a job either.
+        if let Some(why) = self.probe_fault() {
+            return Err(Wait::MemoryProbe { why });
+        }
 
         // The disk gate — ADR-0024 §1, right behind liveness because it guards the
         // same thing: a VM that can keep running what it already has. The memory
@@ -3685,6 +3716,77 @@ impl Limiter {
         }
     }
 
+    /// Fold one pressure probe into Gate 0, both Gate 2s and the fallback.
+    pub(crate) fn observe_probe(
+        &self,
+        probe_image: &str,
+        probe: Result<docker::VmPressure, ProbeFailure>,
+        now_ms: u64,
+    ) {
+        let failure = match probe {
+            Ok(pressure) => {
+                self.available_mib
+                    .store(pressure.mem_available_mib, Ordering::SeqCst);
+                self.observe_memory(Some(pressure.mem_available_mib), now_ms);
+                // A kernel without PSI answers the memory half and not this
+                // one: CPU Gate 2 then fails open, and liveness is unaffected.
+                self.observe_cpu_pressure(pressure.cpu_some_avg60);
+                // One good probe is proof of life: reopen Gate 0 immediately
+                // rather than making a recovered daemon serve out a penalty.
+                let run = std::mem::take(&mut *self.probe_failures.lock().unwrap()).run;
+                if self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER {
+                    info!("autolimiter: Docker reachable again — resuming admission");
+                } else if run >= UNHEALTHY_AFTER {
+                    info!("autolimiter: the memory probe works again — resuming admission");
+                }
+                crate::logline::repeats().cleared(PRESSURE_PROBE_KEY);
+                return;
+            }
+            Err(failure) => failure,
+        };
+        let e = &failure.error;
+        // Every tick while it fails: once per error, and hourly.
+        if crate::logline::repeats().fresh(PRESSURE_PROBE_KEY, e, std::time::Instant::now()) {
+            warn!("autolimiter: VM pressure probe failed: {e}");
+        }
+        self.available_mib
+            .store(AVAILABLE_UNKNOWN, Ordering::SeqCst);
+        self.observe_cpu_pressure(None);
+        // ADR-0033 §3: under real pressure the probe is what fails, so a failure
+        // right after a low reading trips the fallback, whether Docker answers or not.
+        self.observe_memory(None, now_ms);
+        let run = {
+            let mut failures = self.probe_failures.lock().unwrap();
+            failures.run = failures.run.saturating_add(1);
+            if failure.docker_answers {
+                failures.answered = Some(format!(
+                    "the memory probe (image {probe_image}) fails although Docker answers: {}",
+                    crate::untrusted::for_log(e, 200)
+                ));
+            }
+            failures.run
+        };
+        // Only the crossings log, so a long outage doesn't spam.
+        if failure.docker_answers {
+            let was_down = self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER;
+            if was_down || run == UNHEALTHY_AFTER {
+                warn!(
+                    "autolimiter: Docker answers but the memory probe (image {probe_image}) \
+                     has failed {run} times in a row — refusing admission until it works, \
+                     not restarting Docker"
+                );
+            }
+        } else {
+            let misses = self.probe_misses.fetch_add(1, Ordering::SeqCst) + 1;
+            if misses == UNHEALTHY_AFTER {
+                warn!(
+                    "autolimiter: Docker unreachable after {misses} probes — \
+                     refusing admission until it answers"
+                );
+            }
+        }
+    }
+
     /// The background memory-tick: re-probe the VM's pressure (and, less often, its
     /// total and core count), then wake waiters so both Gate 2s re-check. Runs for
     /// the process life.
@@ -3693,46 +3795,16 @@ impl Limiter {
         loop {
             tokio::time::sleep(MEM_TICK).await;
             let probe_image = self.cfg.read().unwrap().probe_image.clone();
-            match docker::probe_vm_pressure(&probe_image).await {
-                Ok(pressure) => {
-                    self.available_mib
-                        .store(pressure.mem_available_mib, Ordering::SeqCst);
-                    self.observe_memory(Some(pressure.mem_available_mib), now_ms());
-                    // A kernel without PSI answers the memory half and not this
-                    // one: CPU Gate 2 then fails open, and liveness is unaffected.
-                    self.observe_cpu_pressure(pressure.cpu_some_avg60);
-                    // One good probe is proof of life: reopen Gate 0 immediately
-                    // rather than making a recovered daemon serve out a penalty.
-                    if self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER {
-                        info!("autolimiter: Docker reachable again — resuming admission");
-                    }
-                    crate::logline::repeats().cleared(PRESSURE_PROBE_KEY);
-                }
-                Err(e) => {
-                    // Every tick while Docker is down: once per error, and hourly.
-                    if crate::logline::repeats().fresh(
-                        PRESSURE_PROBE_KEY,
-                        &e.to_string(),
-                        std::time::Instant::now(),
-                    ) {
-                        warn!("autolimiter: VM pressure probe failed: {e}");
-                    }
-                    self.available_mib
-                        .store(AVAILABLE_UNKNOWN, Ordering::SeqCst);
-                    self.observe_cpu_pressure(None);
-                    // ADR-0033 §3: under real pressure the probe is what fails, so
-                    // a failure right after a low reading trips the fallback.
-                    self.observe_memory(None, now_ms());
-                    // Only the crossing logs, so a long outage doesn't spam.
-                    let misses = self.probe_misses.fetch_add(1, Ordering::SeqCst) + 1;
-                    if misses == UNHEALTHY_AFTER {
-                        warn!(
-                            "autolimiter: Docker unreachable after {misses} probes — \
-                             refusing admission until it answers"
-                        );
-                    }
-                }
-            }
+            let probe = match docker::probe_vm_pressure(&probe_image).await {
+                Ok(pressure) => Ok(pressure),
+                // The probe is a container, so its failure may be its own. Ask the
+                // daemon before anything reads this as Docker being down.
+                Err(e) => Err(ProbeFailure {
+                    error: e.to_string(),
+                    docker_answers: docker::daemon_answers().await,
+                }),
+            };
+            self.observe_probe(&probe_image, probe, now_ms());
             tick = tick.wrapping_add(1);
             let periodic = tick.is_multiple_of(TOTAL_EVERY);
             // Re-probe the VM total periodically — or every tick until the budget
@@ -3850,6 +3922,7 @@ impl Limiter {
             })
             .collect();
         let docker_reachable = self.docker_reachable();
+        let probe_failing = self.probe_fault().is_some();
         // Before `inner` is taken: it locks `machine` and then `inner` itself.
         let vm = self.vm_view();
         let floor = self.cfg.read().unwrap().reserve_mib;
@@ -3935,6 +4008,8 @@ impl Limiter {
                 Some(m.view().0)
             } else if !docker_reachable {
                 Some("docker")
+            } else if probe_failing {
+                Some("memory-probe")
             } else if disk.closed {
                 Some("disk")
             } else if adoption_pending {
@@ -4904,8 +4979,9 @@ pub struct GoldenView {
 pub struct LimiterView {
     pub budget_mib: u64,
     pub available_mib: Option<u64>,
-    /// `false` once Gate 0 has closed — the admission stall is a dead daemon, not
-    /// a full budget. Without this the two look identical from the outside.
+    /// `false` once Gate 0 has closed on a daemon that does not answer — the
+    /// admission stall is a dead daemon, not a full budget. Without this the two
+    /// look identical from the outside. `true` when only the probe is broken.
     pub docker_reachable: bool,
     pub reserved_mib: u64,
     /// What the running jobs would hold under ADR-0033's p75 reservation (MiB),
@@ -4998,8 +5074,8 @@ pub struct HeadroomView {
     pub jobs: u64,
     /// The gate that binds first, keyed like [`WaitView::gate`]: `ceiling`,
     /// `memory`, `vm-memory`, `cpu`, `disk`, or — when admission is shut outright,
-    /// `jobs` 0 — `held`, `paused`, `machine-pressure`/`swap`, `docker`, `disk`,
-    /// `adoption`, `vm-memory` (frozen) or `cpu-pressure`.
+    /// `jobs` 0 — `held`, `paused`, `machine-pressure`/`swap`, `docker`,
+    /// `memory-probe`, `disk`, `adoption`, `vm-memory` (frozen) or `cpu-pressure`.
     pub binds: String,
     /// The typical job size the count is in.
     pub job_mib: u64,
@@ -5091,6 +5167,24 @@ fn setaside_for(priority: bool) -> &'static str {
     }
 }
 
+/// A pressure probe that gave no reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeFailure {
+    pub error: String,
+    /// Whether the daemon answered when asked right after
+    /// ([`docker::daemon_answers`]): the evidence that tells a broken probe from a
+    /// dead Docker.
+    pub docker_answers: bool,
+}
+
+/// The failed probes since the last good one.
+#[derive(Debug, Default)]
+struct ProbeFailures {
+    run: u32,
+    /// What the latest of them that Docker answered through said.
+    answered: Option<String>,
+}
+
 /// Why [`Limiter::try_admit_charged`] refused: the first gate that said no, with the
 /// numbers it said no on, in the order the gates are checked.
 ///
@@ -5121,6 +5215,9 @@ pub enum Wait {
     /// Gate 0: the availability probe has missed enough times in a row that
     /// Docker counts as down.
     DockerUnreachable,
+    /// Gate 0 too: the probe has failed as many times in a row while Docker
+    /// answers ([`Limiter::probe_fault`]), so nothing reads the VM's memory.
+    MemoryProbe { why: String },
     /// The disk gate (ADR-0024 §1): free space on the Docker volume, less what
     /// `ramping` recent admissions were charged (`held_mib`) and less this job's
     /// own charge (`charge_mib`, ADR-0032 §1), is under the admission floor.
@@ -5243,6 +5340,7 @@ impl Wait {
                 )
             }),
             Wait::DockerUnreachable => ("docker", "Docker is not answering".to_string()),
+            Wait::MemoryProbe { why } => ("memory-probe", why.clone()),
             Wait::Disk {
                 free_mib,
                 volume,
@@ -5369,9 +5467,9 @@ impl Wait {
 /// that holds it, and a line saying why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WaitView {
-    /// `held`, `paused`, `machine-pressure`, `swap`, `docker`, `disk`, `adoption`,
-    /// `ceiling`, `memory`, `cpu`, `vm-memory` or `cpu-pressure` from admission
-    /// ([`Wait`]); `image`, `image-pull`, `pool`, `repo-held`, `refused-job`,
+    /// `held`, `paused`, `machine-pressure`, `swap`, `docker`, `memory-probe`,
+    /// `disk`, `adoption`, `ceiling`, `memory`, `cpu`, `vm-memory` or `cpu-pressure`
+    /// from admission ([`Wait`]); `image`, `image-pull`, `pool`, `repo-held`, `refused-job`,
     /// `image-missing` or `github` from the waits a claim can park in before it
     /// gets there; `wasted` for a claim demoted as likely wasted (ADR-0063 §5),
     /// whatever gate refused it.
@@ -5971,6 +6069,92 @@ mod tests {
             .store(UNHEALTHY_AFTER - 1, Ordering::SeqCst);
         assert!(lim.docker_reachable());
         assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
+    }
+
+    fn probe_failed(error: &str, docker_answers: bool) -> Result<docker::VmPressure, ProbeFailure> {
+        Err(ProbeFailure {
+            error: error.to_string(),
+            docker_answers,
+        })
+    }
+
+    fn probe_read(mem_available_mib: u64) -> Result<docker::VmPressure, ProbeFailure> {
+        Ok(docker::VmPressure {
+            mem_available_mib,
+            cpu_some_avg60: None,
+        })
+    }
+
+    #[test]
+    fn a_probe_that_fails_while_docker_answers_is_not_a_dead_docker() {
+        for error in [
+            "vm-pressure probe failed: Unable to find image 'example-probe:1' locally",
+            "vm-pressure probe failed: exec: \"sh\": executable file not found in $PATH",
+            "vm-pressure probe failed: exec sh: permission denied",
+            "vm-pressure probe failed: grep: /proc/meminfo: No such file or directory",
+            "unparsable MemAvailable line: \"\"",
+            // A pull that hangs times the probe out on a healthy engine.
+            "docker run --rm exceeded 180s — no answer in time",
+        ] {
+            let lim = Limiter::new(cfg(), &HashMap::new());
+            lim.set_vm_total_for_test(20_480);
+            for _ in 1..UNHEALTHY_AFTER {
+                lim.observe_probe("example-probe:1", probe_failed(error, true), now_ms());
+            }
+            assert!(lim.probe_fault().is_none(), "a blip is tolerated");
+            assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
+
+            lim.observe_probe("example-probe:1", probe_failed(error, true), now_ms());
+            assert!(lim.docker_reachable(), "{error}");
+            let view = lim.try_admit(NO_TICKET, 1024).unwrap_err().view();
+            assert_eq!(view.gate, "memory-probe");
+            assert!(view.detail.starts_with(
+                "the memory probe (image example-probe:1) fails although Docker answers: "
+            ));
+            let snap = lim.snapshot();
+            assert!(snap.docker_reachable);
+            assert_eq!(snap.headroom.unwrap().binds, "memory-probe");
+
+            // The first good answer reopens it.
+            lim.observe_probe("example-probe:1", probe_read(16_384), now_ms());
+            assert!(lim.probe_fault().is_none());
+            assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_docker_that_does_not_answer_is_unreachable_and_outranks_the_probe() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(20_480);
+        let hang = || probe_failed("docker run --rm exceeded 180s — no answer in time", false);
+        let broken = || probe_failed("vm-pressure probe failed: no such image", true);
+        for _ in 0..UNHEALTHY_AFTER {
+            lim.observe_probe("example-probe:1", hang(), now_ms());
+        }
+        assert!(!lim.docker_reachable());
+        assert!(lim.probe_fault().is_none(), "one fault at a time");
+        assert_eq!(
+            lim.try_admit(NO_TICKET, 1024).unwrap_err(),
+            Wait::DockerUnreachable
+        );
+        // Docker is back and the probe is not: no restart is due any more, and
+        // admission waits for a good probe, as ever.
+        lim.observe_probe("example-probe:1", broken(), now_ms());
+        assert!(lim.docker_reachable());
+        assert!(matches!(
+            lim.try_admit(NO_TICKET, 1024),
+            Err(Wait::MemoryProbe { .. })
+        ));
+        // Misses count from the last answer; the gate stays shut throughout.
+        for _ in 1..UNHEALTHY_AFTER {
+            lim.observe_probe("example-probe:1", hang(), now_ms());
+            assert!(lim.docker_reachable());
+            assert!(lim.try_admit(NO_TICKET, 1024).is_err());
+        }
+        lim.observe_probe("example-probe:1", hang(), now_ms());
+        assert!(!lim.docker_reachable());
+        lim.observe_probe("example-probe:1", probe_read(16_384), now_ms());
+        assert!(lim.docker_reachable() && lim.try_admit(NO_TICKET, 1024).is_ok());
     }
 
     #[test]
@@ -7735,6 +7919,9 @@ mod tests {
             Wait::Machine(MachineHold::Pressure(PressureLevel::Warn)),
             Wait::Machine(MachineHold::Swap { rise_mib: 1024 }),
             Wait::DockerUnreachable,
+            Wait::MemoryProbe {
+                why: "no image".to_string(),
+            },
             Wait::Disk {
                 free_mib: 0,
                 volume: crate::host::DiskVolume::Docker,
@@ -7785,6 +7972,7 @@ mod tests {
                 "machine-pressure",
                 "swap",
                 "docker",
+                "memory-probe",
                 "disk",
                 "adoption",
                 "ceiling",
@@ -9938,6 +10126,20 @@ mod tests {
         let readings = lim.memory_readings();
         assert_eq!(readings.borrow().seq, 3);
         assert_eq!(readings.borrow().available_mib, Some(1537));
+    }
+
+    #[test]
+    fn a_probe_failing_after_a_low_reading_trips_the_fallback_though_docker_answers() {
+        for docker_answers in [true, false] {
+            let (lim, _) = skewed(ReserveSetting::P75);
+            let now = now_ms();
+            lim.observe_probe("example-probe:1", probe_read(1000), now);
+            assert!(lim.take_reserve_events().is_empty());
+            let failed = probe_failed("cannot allocate memory", docker_answers);
+            lim.observe_probe("example-probe:1", failed, now + 8_000);
+            assert_eq!(lim.take_reserve_events().len(), 1, "{docker_answers}");
+            assert!(!lim.reserving_p75(now + 9_000));
+        }
     }
 
     // §5 — the learner, under "p75" only.

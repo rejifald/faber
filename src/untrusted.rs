@@ -74,7 +74,7 @@ pub(crate) async fn output_within(
 ) -> anyhow::Result<Output> {
     match tokio::time::timeout(limit, output_capped(cmd, cap, what)).await {
         Ok(out) => out,
-        Err(_) => anyhow::bail!("{what} exceeded {limit:?} — daemon unresponsive"),
+        Err(_) => anyhow::bail!("{what} exceeded {limit:?} — no answer in time"),
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) async fn output_within_fed(
 ) -> anyhow::Result<Output> {
     match tokio::time::timeout(limit, run_capped(cmd, Some(input), cap, what)).await {
         Ok(out) => out,
-        Err(_) => anyhow::bail!("{what} exceeded {limit:?} — daemon unresponsive"),
+        Err(_) => anyhow::bail!("{what} exceeded {limit:?} — no answer in time"),
     }
 }
 
