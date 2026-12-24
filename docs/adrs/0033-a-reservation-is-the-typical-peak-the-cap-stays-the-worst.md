@@ -33,7 +33,7 @@ It amends two sections of [guide/autolimiter.md](../../guide/autolimiter.md):
 
 faber reserves each job class's learned cap: the rolling max of the class's last 20
 peaks × `margin` 1.4, clamped to the profiling ceiling (`cap_from`,
-`src/limiter.rs`). The same number is the container's `--memory` limit and the
+`src/learner.rs`). The same number is the container's `--memory` limit and the
 ledger's debit.
 
 On the peer host, in the seven days to 2026-10-11, one watched repo's PR workflow

@@ -120,7 +120,7 @@ ship together, then both are deleted. Repositories stays out of the sidebar unti
   (`src/control.rs`). `ui/src/session.ts` reads them; a 401 is `SessionEnded`.
 - **Popover rows are frozen** (`docs/design/popover.md`). `dashboardAlarms` composes the
   popover's producers and must not change their output (`ui/scripts/dashboard.test.mjs`).
-- **Classes:** `ClassCapView` in `src/limiter.rs`. `runner_mib` and `dind_mib` are the cap in
+- **Classes:** `ClassCapView` in `src/learner.rs`. `runner_mib` and `dind_mib` are the cap in
   force; `pinned` marks an operator pin; `samples` is the window length. Peaks are added in this
   step (S6).
 - **Pins:** `POST /api/pin` (`set_pin`, `src/web.rs`). A pin is live; `overrides.json` is read at

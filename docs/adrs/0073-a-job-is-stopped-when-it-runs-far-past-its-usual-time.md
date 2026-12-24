@@ -155,8 +155,8 @@ with `multiplier = 4` and `floor = 20 minutes` by default (decision A).
   that hanging is normal.
 - **The history is the limiter's own.** It is read from the audit log at boot, as the
   retry ledger reads its endings (`src/retry.rs:347`), and grows with each outcome. It is
-  not the jobs view's window. The p90 is the limiter's existing `p90` over a window
-  (`src/limiter.rs:4491`), the same nearest rank the jobs view uses.
+  not the jobs view's window. The p90 is the learner's existing `p90` over a window
+  (`src/learner.rs`), the same nearest rank the jobs view uses.
 - **macOS VM outcomes gain their class.** The VM branch writes the executed job's
   `class_key` on its `outcome` line, for the run limit only. The memory and CPU learner
   still ignores VM runs, as it does today.
