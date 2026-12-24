@@ -263,18 +263,13 @@ fn gates(f: &Facts<'_>, res: &Reservation, after: &mut After) -> Result<Pass, Wa
     // Gate 2 — live pressure, with freeze hysteresis. Skipped entirely while
     // availability is unknown (probe failing) — Gate 1 still bounds us.
     if let Some(available) = f.available_mib {
-        let resume = f.headroom_mib + f.band_mib;
-        if available < f.headroom_mib {
-            after.frozen = true;
-        } else if available >= resume {
-            after.frozen = false;
-        }
+        after.frozen = memory_hysteresis(f.frozen, available, f.headroom_mib, f.band_mib);
         if after.frozen || available < res.mib + f.headroom_mib {
             return Err(Wait::VmMemory {
                 need_mib: res.mib,
                 available_mib: available,
                 headroom_mib: f.headroom_mib,
-                resume_mib: resume,
+                resume_mib: f.headroom_mib + f.band_mib,
                 frozen: after.frozen,
             });
         }
@@ -295,6 +290,23 @@ fn gates(f: &Facts<'_>, res: &Reservation, after: &mut After) -> Result<Pass, Wa
         debit_mib: need,
         extra,
     })
+}
+
+/// Gate 2's freeze after a reading of `available_mib`: on below the headroom, off
+/// from a band above it, and as it was in between.
+pub(super) fn memory_hysteresis(
+    frozen: bool,
+    available_mib: u64,
+    headroom_mib: u64,
+    band_mib: u64,
+) -> bool {
+    if available_mib < headroom_mib {
+        true
+    } else if available_mib >= headroom_mib + band_mib {
+        false
+    } else {
+        frozen
+    }
 }
 
 impl Facts<'_> {

@@ -1050,7 +1050,8 @@ pub struct Limiter {
     /// it, as it does the hold.
     pause: watch::Sender<Option<Pause>>,
     /// The machine faber runs on and the share declared for it (ADR-0021).
-    /// Locked on its own, never while `inner` is held.
+    /// Locked last: [`Self::facts`] reads it while `inner` is held, so nothing may
+    /// take `inner` or `cfg` while it holds this.
     machine: Mutex<MachineState>,
     /// Why the machine is holding admission, if it is: its memory pressure or
     /// growing swap. A channel rather than a flag so that a wait can hear the
@@ -3928,7 +3929,13 @@ impl Limiter {
             window: cfg.window,
             reserve,
             docker_inflight: inner.docker_inflight,
-            frozen: inner.frozen,
+            // The flag is only stepped when a claim asks, so memory that recovered
+            // with nobody waiting must not read as frozen; nor, as for CPU below,
+            // must a stale flag without a reading.
+            frozen: inner.frozen
+                && available_mib.is_some_and(|mib| {
+                    admission::memory_hysteresis(true, mib, cfg.headroom_mib, cfg.band_mib)
+                }),
             reserve_mib: cfg.reserve_mib,
             headroom_mib: cfg.headroom_mib,
             margin: cfg.margin,
@@ -5749,10 +5756,12 @@ mod tests {
         // Inside the band the freeze stands, whatever the job.
         lim.available_mib.store(1100, Ordering::SeqCst);
         assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+        assert!(lim.snapshot().frozen);
 
         // Recovered, with no claim having asked since.
         lim.available_mib.store(20_000, Ordering::SeqCst);
         assert_eq!(forecast(&lim), (2, "memory".to_string()));
+        assert!(!lim.snapshot().frozen, "nor does the state call it frozen");
         assert_eq!(flags(), (true, false), "and thaws nothing");
         assert_eq!(
             forecast_checked(&lim, res(TYPICAL_MIB, TYPICAL_MCPU)),
