@@ -117,8 +117,8 @@ done
 [[ -f /etc/faber/setup.json ]] \
   || die "this Mac has not been through 'sudo faber setup': see guide/manual-update.md for the per-user layout"
 [[ -x "$CLI" ]] || die "no faber CLI copy at $CLI: this host's setup is incomplete"
-need="git jq gh curl plutil tar"
-[[ -n "$FROM" ]] || need="$need cargo npm swiftc perl"
+need="git jq gh curl plutil tar perl"
+[[ -n "$FROM" ]] || need="$need cargo npm swiftc"
 for tool in $need; do
   command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
@@ -164,11 +164,27 @@ drop_worktree() {
   WT_BASE=""
 }
 
+# The host's uptime in whole seconds, or a failure. Deadlines do not use `date` or bash's
+# SECONDS: both follow the wall clock, which can step. CLOCK_UPTIME_RAW is the launcher's
+# clock too (launcher/Shared/MonotonicTime.swift).
+uptime_seconds() {
+  local up
+  up=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_UPTIME_RAW -e '
+    my $t = clock_gettime(CLOCK_UPTIME_RAW);
+    exit 1 if $t <= 0;
+    printf "%d", $t;') || return 1
+  case "$up" in ""|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$up"
+}
+
 # wait_unloaded SECONDS: launchctl bootout can return before launchd lets the job go.
 wait_unloaded() {
-  local until=$(( $(date +%s) + $1 ))
+  local until now
+  now="$(uptime_seconds)" || return 1
+  until=$(( now + $1 ))
   while loaded; do
-    (( $(date +%s) < until )) || return 1
+    now="$(uptime_seconds)" || return 1
+    (( now < until )) || return 1
     sleep 3
   done
 }
@@ -496,7 +512,7 @@ fi
 # daemon's claims are not the whole truth: ask GitHub whether any of this host's
 # runners is still busy.
 github_idle() {
-  local deadline skip=" " last="" busy repo names
+  local deadline now skip=" " last="" busy repo names
   say "GitHub: wait until none of this host's runners is busy"
   if ! [[ "$INSTANCE" =~ ^[A-Za-z0-9._-]+$ ]]; then
     warn "the daemon reports no usable instance id ('$INSTANCE'): relying on the drain alone"
@@ -506,7 +522,8 @@ github_idle() {
     info "no repository in the daemon's recent outcomes: nothing to ask"
     return 0
   fi
-  deadline=$(( $(date +%s) + GITHUB_WAIT_SECS ))
+  now="$(uptime_seconds)" || die "cannot read the uptime clock"
+  deadline=$(( now + GITHUB_WAIT_SECS ))
   while :; do
     busy=""
     for repo in $REPOS; do
@@ -528,7 +545,8 @@ github_idle() {
       info "none busy"
       return 0
     fi
-    (( $(date +%s) < deadline )) || die "still busy after $(( GITHUB_WAIT_SECS / 60 )) min:$busy"
+    now="$(uptime_seconds)" || die "cannot read the uptime clock"
+    (( now < deadline )) || die "still busy after $(( GITHUB_WAIT_SECS / 60 )) min:$busy"
     [[ "$busy" == "$last" ]] || info "busy:$busy"
     last="$busy"
     sleep 60
@@ -571,13 +589,16 @@ fi
 
 # --- 7. verify -----------------------------------------------------------------------------
 wait_for() { # seconds, what, a jq test on /api/state
-  local until=$(( $(date +%s) + $1 ))
+  local until now
+  now="$(uptime_seconds)" || return 1
+  until=$(( now + $1 ))
   while :; do
     if S="$(state)" && [[ "$(jq -r "$3" <<<"$S")" == true ]]; then
       info "ok: $2"
       return 0
     fi
-    if (( $(date +%s) >= until )); then
+    now="$(uptime_seconds)" || return 1
+    if (( now >= until )); then
       warn "not after $1 s: $2"
       return 1
     fi

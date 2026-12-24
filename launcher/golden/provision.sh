@@ -95,13 +95,28 @@ net_ready() {
   case "$ifc" in ""|*[!a-z0-9]*) return 1 ;; esac
   ifconfig "$ifc" 2>/dev/null | /usr/bin/grep -q 'inet 192\.168\.239\.'
 }
+# The guest's uptime in whole seconds, or a failure. Not `date`: this guest has just booted, and
+# its wall clock steps when it first syncs. CLOCK_UPTIME_RAW is the launcher's clock too
+# (launcher/Shared/MonotonicTime.swift); macOS's CLOCK_MONOTONIC follows time adjustments.
+uptime_seconds() {
+  up=$(perl -MTime::HiRes=clock_gettime,CLOCK_UPTIME_RAW -e '
+    my $t = clock_gettime(CLOCK_UPTIME_RAW);
+    exit 1 if $t <= 0;
+    printf "%d", $t;') || return 1
+  case "$up" in ""|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$up"
+}
 # Returns 0 for a wall, 1 for none by the deadline, 2 for never an address on the build
-# network by the deadline (so nothing could be judged).
+# network by the deadline (so nothing could be judged). A clock that cannot be read is 1: the
+# wait has no bound without it, so no wall is reported and nothing is fetched.
 wall_gate() {
   misses=0
   had_net=0
-  deadline=$(( $(date +%s) + 120 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
+  now=$(uptime_seconds) || return 1
+  deadline=$((now + 120))
+  while :; do
+    now=$(uptime_seconds) || return 1
+    [ "$now" -lt "$deadline" ] || break
     if ! net_ready; then
       misses=0
       sleep 1
