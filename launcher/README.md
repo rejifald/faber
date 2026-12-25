@@ -12,11 +12,9 @@ with no package manager and no third-party code (the ADR's check 19).
 It holds slice 1, the launcher core; slice 3, the VM supervisor (`supervise`, below);
 slice 5, the macOS guest agent and its vsock control channel (*The guest agent*, below); and
 slice 7, the Linux VM's guest agent and Docker bridge (*The Docker engine*, below).
-Several pieces are other slices and are not here yet:
-
-- the `_faber_vm` account and the supervisor's LaunchDaemon (setup, slice 6)
-- the pf anchor
-- the release asset
+The rest lives outside this directory: `sudo faber setup` creates the `_faber_vm`
+account, the supervisor's LaunchDaemon and the pf anchor, and each release ships the
+launcher and the guest agent as assets.
 
 ## The wall is built in
 
@@ -74,6 +72,11 @@ launcher/ci.sh              # build both, test, and validate --wall-only over a 
 
 The sources: `Sources/` is the launcher, `agent/` the guest agent, and `Shared/` the strict
 codec and socket plumbing both compile (Foundation and Darwin only, never Virtualization).
+
+Every wait, timeout and elapsed time is a `MonotonicTime` (`Shared/MonotonicTime.swift`),
+never a `Date`: the wall clock can step, and a guest's does soon after boot, when it first
+syncs. A unit test scans the sources for the wall clock and allows only the timestamps that
+are logged or recorded.
 
 `run`'s first line is `faber_vm=<version> protocol=<n>`, and `faber-vm protocol` prints
 the child protocol (below) that `run` speaks to its supervisor. `--version` prints the same stamp as faber: `<Cargo.toml version>+g<commit>`, or

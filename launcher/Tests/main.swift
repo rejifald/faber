@@ -24,6 +24,7 @@ do {
     print("FAIL cannot create a temporary directory: \(error)")
     exit(1)
 }
+testMonotonicTime(harness, sources: entitlementsPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })
 testSlots(harness)
 testLogTimestamps(harness)
 testSubnets(harness)
@@ -51,6 +52,7 @@ testVerify(harness)
 testArmFileVault(harness, arm: armPath)
 testVerifyDiagnostics(harness, scratch)
 testUpdates(harness, provision: provisionPath)
+testWallGate(harness, scratch, provision: provisionPath)
 scratch.remove()
 
 print("faber-vm-tests: \(harness.passed) passed, \(harness.failed) failed, \(harness.skipped) skipped")

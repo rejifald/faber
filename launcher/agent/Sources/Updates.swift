@@ -124,11 +124,11 @@ final class UpdateWatch: @unchecked Sendable {
     private let read: @Sendable () -> [String: Any]?
     private let run: GuestCommand
     private let console: @Sendable (String) -> Void
-    private let now: @Sendable () -> Date
-    private let since: Date
+    private let now: @Sendable () -> MonotonicTime
+    private let since: MonotonicTime
 
     init(read: @escaping @Sendable () -> [String: Any]?, run: @escaping GuestCommand,
-         console: @escaping @Sendable (String) -> Void, now: @escaping @Sendable () -> Date = { Date() }) {
+         console: @escaping @Sendable (String) -> Void, now: @escaping @Sendable () -> MonotonicTime = { .now() }) {
         self.read = read
         self.run = run
         self.console = console
@@ -154,7 +154,7 @@ final class UpdateWatch: @unchecked Sendable {
         lock.lock()
         restoreCount += 1
         let n = restoreCount
-        let after = max(0, Int(now().timeIntervalSince(since)))
+        let after = max(0, Int(now().seconds(since: since)))
         if first == nil { first = (why, after) }
         lock.unlock()
         guard n <= UpdatePolicy.loudRestores || n % UpdatePolicy.quietEvery == 0 else { return }

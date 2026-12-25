@@ -613,7 +613,7 @@ func guestConsoleWriter(path: String = Diagnostics.console) -> @Sendable (String
         // non-blocking: a burst of lines (the runner's tail) waits for room, a second at most,
         // rather than losing bytes to EAGAIN.
         let bytes = Array(("\n" + line + "\n").utf8)
-        try? writeAll(fd, bytes, until: Date().addingTimeInterval(1))
+        try? writeAll(fd, bytes, until: .now() + 1)
     }
 }
 

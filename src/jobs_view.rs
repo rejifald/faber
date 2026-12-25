@@ -491,7 +491,7 @@ fn class_view(key: String, runs: &[&RunLine]) -> ClassView {
         .zip(&spans)
         .filter_map(|(r, s)| Some((s[parked_index].ms?, r.wall_ms()?)))
         .fold((0u64, 0u64), |(p, w), (rp, rw)| (p + rp, w + rw));
-    let parked_share = (wall > 0).then(|| parked as f64 / wall as f64);
+    let parked_share = (wall > 0).then_some(parked as f64 / wall as f64);
 
     let mut gates: HashMap<&str, usize> = HashMap::new();
     for gate in runs.iter().filter_map(|r| r.wait_gate.as_deref()) {

@@ -141,8 +141,8 @@ private func testReapplyInTheCore(_ t: Harness) {
     _ = core.answer(.probe(addr: "192.168.100.1", port: 9, count: 1), greeted: &greeted)
     let jit = JitConfig("c2VjcmV0LWppdC1jb25maWctZm9yLXRlc3Rz")!
     t.check("begin is accepted at once", core.answer(.begin(jitConfig: jit), greeted: &greeted) == (.accepted, true))
-    let deadline = Date().addingTimeInterval(3)
-    while events.all.count < 3, Date() < deadline { usleep(20_000) }
+    let deadline = MonotonicTime.now() + 3
+    while events.all.count < 3, MonotonicTime.now() < deadline { usleep(20_000) }
     t.check("begin writes the keys again, before the hand-off", events.all == ["reapply serve", "reapply begin", "start"],
             "\(events.all)")
     t.check("each failed re-apply was a line", lines.all.count == 2 && lines.all.allSatisfy { $0.contains("ok=false") })
