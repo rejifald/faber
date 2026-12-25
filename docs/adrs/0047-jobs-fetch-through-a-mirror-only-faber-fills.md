@@ -361,12 +361,20 @@ what a job controls:
 
 - **Memory.** Packuments and their rewritten copies draw on one byte budget,
   80 MiB, at most 40 MiB of it for one job network. The bytes are held until the
-  answer is written out. The budget does not fail a fetch: a packument from the
-  registry that gets no room is streamed as it came, neither kept nor rewritten.
-  Only a cached one waits for room to be rewritten, `503` after 30 s, or `502`
-  if it can never fit.
+  answer is written out. Nothing waits for room and nothing is refused for want
+  of it: a packument that gets none is streamed from the registry as it came,
+  neither kept nor rewritten.
 - **Connections.** 128 per job network; the next one is closed. A connection
-  whose write makes no progress for 60 s is closed.
+  whose write makes no progress for 60 s is closed. Each holds little: the
+  server's and the socket's buffers are capped, and bodies go out in 16 KiB
+  pieces.
+- **Upstream downloads.** 32 open per job network; the next request waits.
+- **LFS batches.** Read only after the token is checked, at most 256 KiB within
+  30 s, from a budget of 4 MiB per job network.
+- **The limit.** The container gets 384 MiB, not 256. Two job networks at every
+  cap hold about 310 MiB: cache 64, answers 80, connections 64, upstream
+  downloads 64, batches 8, the process 30. More such networks than two can still
+  exceed it.
 - **Disk.** A fill's temp file is removed however the fill ends, also when the
   job closes the connection, before its reservation is given back.
 - **After a restart** npm answers `503` until the first sync, so a client

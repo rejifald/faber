@@ -88,7 +88,7 @@ the running container at the next janitor pass.
 
 | | |
 |---|---|
-| Container | `faber-mirror`, labelled `org.faber.owned=true` and `org.faber.kind=mirror`, `--restart unless-stopped`, `--memory 256m`, on the default bridge for its own upstream traffic |
+| Container | `faber-mirror`, labelled `org.faber.owned=true` and `org.faber.kind=mirror`, `--restart unless-stopped`, `--memory 384m`, on the default bridge for its own upstream traffic |
 | Cache | the named volume `faber-mirror-cache`, same labels, mounted at `/cache` |
 | Port | 7470, inside the container only. Nothing is published to the host |
 | Health | `GET /healthz` answers `{"version", "status": "ok" \| "passing_through", "reason"?}`. faber reads it every 15 s with `docker exec faber-mirror faber-mirror health`, so it needs no published port |
@@ -396,8 +396,9 @@ seconds after a replace, is counted as `(unattributed)`.
    service's memory, for 5 minutes, and served stale when the registry fails
    (a `5xx` or no answer; a `404` is passed on). Each version's `dist.tarball`
    on the registry is rewritten to point at the mirror. A packument over 16 MiB
-   (a few full packuments of very prolific packages) is passed through as the
-   registry sent it.
+   (a few full packuments of very prolific packages), or one the mirror has no
+   memory free to hold just then, is passed through as the registry sent it,
+   its links unrewritten.
 4. **Passing through**: with `fill = "off"`, an unwritable store, or the host's
    disk low (as for LFS), a tarball miss is streamed without being kept. When the
    mirror knows its hash it still checks it on the way, holding the last chunk

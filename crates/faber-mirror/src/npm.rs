@@ -38,11 +38,11 @@
 //!
 //! **Memory.** A packument is buffered and rewritten, so both copies are taken
 //! from a byte budget ([`crate::limits`]) before they are made, and given back
-//! when the answer has been written out. A packument from the registry that
-//! gets no room is streamed as it came, neither kept nor rewritten, without
-//! waiting. Only a cached one that must be rewritten waits for room, and gets
-//! `503`, which its client retries, when none comes: sent unrewritten instead,
-//! an unread answer would keep an evicted cache entry alive outside the budget.
+//! when the answer has been written out. Nothing waits for room and nothing is
+//! refused for want of it: a packument that gets none, cached or not, is
+//! streamed from the registry as it came, neither kept nor rewritten. A cached
+//! one is not sent unrewritten instead, since an unread answer would keep an
+//! evicted entry alive outside the budget.
 //!
 //! **Who is asking** is the address the request arrived on ([`crate::Peer`]),
 //! which the daemon's sync names per container. It attributes the counters and
@@ -69,11 +69,12 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::control::{Control, Grant};
 use crate::egress::Egress;
 use crate::lfs::{href_base, serve_file, ByteStream, UpstreamError};
-use crate::limits::{owned, Budget, Held};
+use crate::limits::{forwarded, owned, Budget, Held};
 use crate::store::{valid_key, NotStored, Reservation, Store, TempFill};
 use crate::{Fill, Peer};
 
@@ -96,7 +97,7 @@ const PACKUMENT_MAX: usize = 16 << 20;
 
 /// What is held for a packument of undeclared length before its first chunk;
 /// it grows as the body does.
-const PACKUMENT_FIRST: usize = 1 << 20;
+const PACKUMENT_FIRST: usize = 64 << 10;
 
 /// What a packument of `len` bytes and its rewritten copy hold.
 fn with_copy(len: usize) -> usize {
@@ -731,8 +732,6 @@ fn busy(message: &str) -> Response {
     res
 }
 
-const NO_ROOM: &str = "the mirror is holding as many answers as it can; try again";
-
 /// Who a request is counted against.
 struct Asker {
     grant: Option<Grant>,
@@ -821,6 +820,17 @@ fn counted(
     })
 }
 
+/// Ask the registry, holding `slot` for as long as its answer is read.
+async fn send<U: Upstream>(
+    npm: &Npm<U>,
+    slot: OwnedSemaphorePermit,
+    ask: Ask,
+) -> Result<Reply, UpstreamError> {
+    let mut reply = npm.upstream.send(ask).await?;
+    reply.body = forwarded(reply.body, slot);
+    Ok(reply)
+}
+
 /// Forward the request to the registry as it came, and its answer back as it
 /// went: never cached, never redirected by the mirror.
 async fn forward<U: Upstream>(npm: &Npm<U>, asker: &Asker, req: Request) -> Response {
@@ -837,7 +847,8 @@ async fn forward<U: Upstream>(npm: &Npm<U>, asker: &Asker, req: Request) -> Resp
         body,
         follow: false,
     };
-    let reply = match npm.upstream.send(ask).await {
+    let slot = npm.control.streams.take(asker.network).await;
+    let reply = match send(npm, slot, ask).await {
         Ok(r) => r,
         Err(UpstreamError::Upstream { status, message }) => {
             let s = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -870,26 +881,68 @@ enum Fetched {
     Streaming(Reply),
 }
 
-/// Fetch `name`'s packument in `form`, anonymously, reading it whole when it
-/// is at most [`PACKUMENT_MAX`].
+/// Ask the registry for `name`'s packument in `form`, anonymously.
+async fn ask_packument<U: Upstream>(
+    npm: &Npm<U>,
+    network: Option<IpAddr>,
+    name: &str,
+    form: Form,
+) -> Result<Reply, UpstreamError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static(form.accept()));
+    let slot = npm.control.streams.take(network).await;
+    let ask = Ask {
+        method: Method::GET,
+        path: packument_path(name),
+        headers,
+        body: Body::empty(),
+        follow: true,
+    };
+    send(npm, slot, ask).await
+}
+
+/// A packument neither kept nor rewritten: the registry's answer, streamed.
+fn as_it_came<U: Upstream>(npm: &Npm<U>, asker: &Asker, reply: Reply) -> Response {
+    npm.control.count_npm(asker.repo(), |c| {
+        c.misses += 1;
+        c.passed_through += 1;
+    });
+    let body = counted(reply.body, npm.control.clone(), asker.repo().to_string());
+    let mut res = Body::from_stream(body).into_response();
+    *res.status_mut() = reply.status;
+    *res.headers_mut() = end_to_end(&reply.headers);
+    res
+}
+
+/// Stream `name`'s packument from the registry.
+async fn stream_packument<U: Upstream>(
+    npm: &Npm<U>,
+    asker: &Asker,
+    name: &str,
+    form: Form,
+) -> Response {
+    match ask_packument(npm, asker.network, name, form).await {
+        Ok(reply) => as_it_came(npm, asker, reply),
+        Err(UpstreamError::Upstream { status, message }) => npm_error(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &message,
+        ),
+        Err(UpstreamError::Local(message)) => {
+            asker.fail(&npm.control, &message);
+            npm_error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+        }
+    }
+}
+
+/// Fetch `name`'s packument in `form`, reading it whole when it is at most
+/// [`PACKUMENT_MAX`] and there is room for it.
 async fn fetch_packument<U: Upstream>(
     npm: &Npm<U>,
     network: Option<IpAddr>,
     name: &str,
     form: Form,
 ) -> Result<Fetched, UpstreamError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT, HeaderValue::from_static(form.accept()));
-    let mut reply = npm
-        .upstream
-        .send(Ask {
-            method: Method::GET,
-            path: packument_path(name),
-            headers,
-            body: Body::empty(),
-            follow: true,
-        })
-        .await?;
+    let mut reply = ask_packument(npm, network, name, form).await?;
     let declared = reply
         .headers
         .get(header::CONTENT_LENGTH)
@@ -1041,15 +1094,7 @@ async fn get_packument<U: Upstream>(
                     return Ok(got);
                 }
             }
-            npm.control.count_npm(asker.repo(), |c| {
-                c.misses += 1;
-                c.passed_through += 1;
-            });
-            let body = counted(reply.body, npm.control.clone(), asker.repo().to_string());
-            let mut res = Body::from_stream(body).into_response();
-            *res.status_mut() = reply.status;
-            *res.headers_mut() = end_to_end(&reply.headers);
-            Err(Box::new(res))
+            Err(Box::new(as_it_came(npm, asker, reply)))
         }
     }
 }
@@ -1082,18 +1127,14 @@ async fn packument<U: Upstream>(
             }
             h
         }
-        None => {
-            if !npm.budget.fits(cost) {
-                return npm_error(
-                    StatusCode::BAD_GATEWAY,
-                    "this packument is larger than the mirror can rewrite",
-                );
+        None => match npm.budget.try_take(asker.network, cost) {
+            Some(h) => h,
+            None => {
+                // Not held while the registry answers.
+                drop(got.body);
+                return stream_packument(npm, asker, name, form).await;
             }
-            match npm.budget.take(asker.network, cost).await {
-                Some(h) => h,
-                None => return busy(NO_ROOM),
-            }
-        }
+        },
     };
     let body = rewrite_tarballs(&got.body, &base);
     drop(got.body);
@@ -1178,10 +1219,9 @@ async fn tarball<U: Upstream>(
             let p = path.to_string();
             // Parsing holds memory too. With no room for it the tarball is
             // streamed uncached.
-            let held = match got.held {
-                Some(h) => Some(h),
-                None => npm.budget.take(asker.network, body.len()).await,
-            };
+            let held = got
+                .held
+                .or_else(|| npm.budget.try_take(asker.network, body.len()));
             if let Some(held) = held {
                 want = tokio::task::spawn_blocking(move || {
                     let _held = held;
@@ -1206,13 +1246,16 @@ async fn tarball<U: Upstream>(
         return stream_tarball(npm, asker, path, Some(want)).await;
     }
 
+    // The download's slot is taken before the fill lock, which other networks
+    // wait on: its holder never waits for one.
+    let slot = npm.control.streams.take(asker.network).await;
     // Fill: one per key at a time; a second request waits and finds it stored.
     let lock = npm.fill_lock(&want.hex);
-    let _held = lock.lock().await;
+    let held = lock.lock().await;
     if let Some(r) = from_store(npm, asker, &want.hex, true).await {
         return r;
     }
-    let reply = match open_tarball(npm, asker, path).await {
+    let reply = match open_tarball(npm, asker, path, slot).await {
         Ok(r) => r,
         Err(res) => return *res,
     };
@@ -1232,7 +1275,10 @@ async fn tarball<U: Upstream>(
     match filled {
         Filled::Stored => match from_store(npm, asker, &want.hex, false).await {
             Some(r) => r,
-            None => stream_tarball(npm, asker, path, Some(want)).await,
+            None => {
+                drop(held);
+                stream_tarball(npm, asker, path, Some(want)).await
+            }
         },
         Filled::Kept(tmp, f, n) => {
             // Verified but not storable: served from the temp file, unlinked
@@ -1242,7 +1288,10 @@ async fn tarball<U: Upstream>(
         }
         Filled::Mismatch(why) => npm_error(StatusCode::BAD_GATEWAY, &why),
         Filled::Upstream(why) => npm_error(StatusCode::BAD_GATEWAY, &why),
-        Filled::LocalFault => stream_tarball(npm, asker, path, Some(want)).await,
+        Filled::LocalFault => {
+            drop(held);
+            stream_tarball(npm, asker, path, Some(want)).await
+        }
     }
 }
 
@@ -1252,18 +1301,16 @@ async fn open_tarball<U: Upstream>(
     npm: &Npm<U>,
     asker: &Asker,
     path: &str,
+    slot: OwnedSemaphorePermit,
 ) -> Result<Reply, Box<Response>> {
-    let reply = npm
-        .upstream
-        .send(Ask {
-            method: Method::GET,
-            path: path.to_string(),
-            headers: HeaderMap::new(),
-            body: Body::empty(),
-            follow: true,
-        })
-        .await;
-    match reply {
+    let ask = Ask {
+        method: Method::GET,
+        path: path.to_string(),
+        headers: HeaderMap::new(),
+        body: Body::empty(),
+        follow: true,
+    };
+    match send(npm, slot, ask).await {
         Ok(r) if r.status == StatusCode::OK => Ok(r),
         Ok(r) => {
             let status = r.status;
@@ -1294,7 +1341,8 @@ async fn stream_tarball<U: Upstream>(
     path: &str,
     want: Option<Integrity>,
 ) -> Response {
-    match open_tarball(npm, asker, path).await {
+    let slot = npm.control.streams.take(asker.network).await;
+    match open_tarball(npm, asker, path, slot).await {
         Ok(reply) => streamed(npm, asker, reply, want),
         Err(res) => *res,
     }
@@ -1321,7 +1369,7 @@ fn streamed<U: Upstream>(
     // connection and the job's client sees a truncated download, never a whole
     // wrong file. Checking after the last chunk would be too late: hyper ends a
     // response once its declared length is written.
-    let state = Held {
+    let state = Checked {
         body: reply.body,
         hasher: want.as_ref().map(Integrity::hasher),
         want: want.map(|w| w.hex),
@@ -1387,7 +1435,7 @@ fn streamed<U: Upstream>(
 
 /// A streamed tarball's state: the download, its hash so far, the hash it
 /// must have, and the chunk held back until that is known.
-struct Held {
+struct Checked {
     body: ByteStream,
     hasher: Option<Hasher>,
     want: Option<String>,

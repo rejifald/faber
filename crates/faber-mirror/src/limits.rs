@@ -11,7 +11,26 @@
 //!   buffered, so the budget does not fail an install that fetches.
 //! - **Connections** are capped per job network, and one that takes none of its
 //!   answer for [`WRITE_STALL`] is closed ([`Guarded`]), so an unread answer
-//!   cannot keep its bytes.
+//!   cannot keep its bytes. Each holds little: hyper's buffer and the socket's
+//!   are capped ([`serve`], [`Guarded::bind`]), and bodies go out in pieces of
+//!   [`PIECE`].
+//! - **Downloads from upstream** open at once are capped per job network
+//!   ([`Slots`]): one that is not being read holds the client's read buffer. A
+//!   request past the cap waits for one; it is not refused.
+//! - **LFS batches** have a small budget of their own ([`Budget::batches`]).
+//!
+//! What that sums to for two job networks, each at every cap, with the
+//! container's limit at 384 MiB:
+//!
+//! | | MiB |
+//! |---|---|
+//! | packument cache | 64 |
+//! | [`ANSWER_BYTES`] | 80 |
+//! | connections: 2 × 128 × ¼ | 64 |
+//! | upstream downloads: 2 × 32 × 1 | 64 |
+//! | LFS batches: 2 × 4 | 8 |
+//! | the process | 30 |
+//! | **all** | **310** |
 //!
 //! A job network is known by the service's own address on it
 //! ([`crate::Peer`]).
@@ -26,10 +45,22 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::ConnectInfo;
+use axum::http::Request;
+use axum::Router;
+use futures_util::StreamExt;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::{service_fn, Service as _};
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
+
+use crate::lfs::ByteStream;
+use crate::Peer;
 
 /// The bytes all buffered answers in flight may hold together.
 pub const ANSWER_BYTES: usize = 80 << 20;
@@ -39,8 +70,7 @@ pub const ANSWER_BYTES: usize = 80 << 20;
 pub const NETWORK_BYTES: usize = 40 << 20;
 
 /// The connections one job network may have open: above what npm, pnpm, yarn,
-/// bun and git-lfs open by default. It also bounds what streamed answers hold
-/// outside the budget, up to about 1 MiB of buffers each.
+/// bun and git-lfs open by default.
 pub const NETWORK_CONNECTIONS: usize = 128;
 
 /// How long a write may make no progress before its connection is closed.
@@ -48,6 +78,24 @@ pub const WRITE_STALL: Duration = Duration::from_secs(60);
 
 /// How long a request waits for room in the budget before it is refused.
 const BUDGET_WAIT: Duration = Duration::from_secs(30);
+
+/// The downloads from upstream one job network may have open at once.
+pub const UPSTREAM_STREAMS: usize = 32;
+
+/// The size bodies are forwarded in.
+pub const PIECE: usize = 16 << 10;
+
+/// The most hyper buffers for one connection, in either direction.
+const SERVER_BUFFER: usize = 32 << 10;
+
+/// Each of a job connection's socket buffers (Linux doubles it).
+const SOCKET_BUFFER: u32 = 32 << 10;
+
+/// What LFS batches in flight may hold, per network and in all. The total is
+/// far above one network's share, so that one job's batches do not make
+/// another's wait.
+const BATCH_SHARE: usize = 4 << 20;
+const BATCH_TOTAL: usize = 64 << 20;
 
 /// The budget's unit.
 const UNIT: usize = 1024;
@@ -83,6 +131,11 @@ impl Budget {
             wait,
             networks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The LFS adapter's budget for batches.
+    pub fn batches() -> Self {
+        Self::new(BATCH_TOTAL, BATCH_SHARE, BUDGET_WAIT)
     }
 
     /// Whether `bytes` can ever be held by one network.
@@ -209,6 +262,105 @@ pub fn owned(data: Vec<u8>, held: Held) -> Bytes {
     Bytes::from_owner(Answer { data, _held: held })
 }
 
+/// Upstream downloads open per job network.
+pub struct Slots {
+    each: usize,
+    networks: Mutex<HashMap<Option<IpAddr>, Arc<Semaphore>>>,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self::new(UPSTREAM_STREAMS)
+    }
+}
+
+impl Slots {
+    pub fn new(each: usize) -> Self {
+        Self {
+            each,
+            networks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// One of `network`'s, waited for as long as the caller lives: a request
+    /// that holds one must not ask for another.
+    pub async fn take(&self, network: Option<IpAddr>) -> OwnedSemaphorePermit {
+        let own = {
+            let mut networks = self.networks.lock().unwrap();
+            networks.retain(|_, s| Arc::strong_count(s) > 1);
+            networks
+                .entry(network)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.each)))
+                .clone()
+        };
+        own.acquire_owned().await.expect("never closed")
+    }
+}
+
+/// `body` in pieces of at most [`PIECE`], keeping `slot` until it ends or is
+/// dropped. The pieces are copies, so one waiting to be written does not keep
+/// the download's read buffer alive.
+pub fn forwarded(body: ByteStream, slot: OwnedSemaphorePermit) -> ByteStream {
+    let state = (body, Bytes::new(), slot);
+    Box::pin(futures_util::stream::unfold(
+        state,
+        |(mut body, mut rest, slot)| async move {
+            while rest.is_empty() {
+                match body.next().await {
+                    Some(Ok(chunk)) => rest = chunk,
+                    Some(Err(e)) => return Some((Err(e), (body, rest, slot))),
+                    None => return None,
+                }
+            }
+            let piece = Bytes::copy_from_slice(&rest.split_to(rest.len().min(PIECE)));
+            Some((Ok(piece), (body, rest, slot)))
+        },
+    ))
+}
+
+/// Serve `app` on `listener` until `stop` resolves, then let what is in flight
+/// finish. As `axum::serve`, with hyper's per-connection buffer capped, and
+/// each request told its [`Peer`].
+pub async fn serve(mut listener: Guarded, app: Router, stop: impl Future<Output = ()>) {
+    let (stopping, watch) = tokio::sync::watch::channel(());
+    tokio::pin!(stop);
+    loop {
+        let (conn, _) = tokio::select! {
+            accepted = axum::serve::Listener::accept(&mut listener) => accepted,
+            _ = &mut stop => break,
+        };
+        let peer = Peer {
+            local: conn.get_ref().local_addr().ok(),
+        };
+        let app = TowerToHyperService::new(app.clone());
+        let service = service_fn(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            app.call(req)
+        });
+        let mut watch = watch.clone();
+        tokio::spawn(async move {
+            let mut http = http1::Builder::new();
+            http.max_buf_size(SERVER_BUFFER);
+            let conn = http.serve_connection(TokioIo::new(conn), service);
+            tokio::pin!(conn);
+            let served = tokio::select! {
+                served = conn.as_mut() => served,
+                _ = watch.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(e) = served {
+                tracing::debug!("a connection ended: {e}");
+            }
+        });
+    }
+    drop((listener, watch));
+    let _ = stopping.send(());
+    // Every connection's task holds a receiver until it is done.
+    stopping.closed().await;
+}
+
 /// Connections open per local address.
 type Open = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
@@ -240,6 +392,21 @@ pub struct Guarded {
 }
 
 impl Guarded {
+    /// Listen on `addr` with small socket buffers, which accepted connections
+    /// inherit: what waits in them counts against the service's memory.
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.set_reuseaddr(true)?;
+        socket.set_send_buffer_size(SOCKET_BUFFER)?;
+        socket.set_recv_buffer_size(SOCKET_BUFFER)?;
+        socket.bind(addr)?;
+        Ok(Self::new(socket.listen(1024)?))
+    }
+
     pub fn new(inner: TcpListener) -> Self {
         Self::with_limits(inner, NETWORK_CONNECTIONS, WRITE_STALL)
     }
@@ -442,6 +609,55 @@ mod tests {
         assert_eq!(b.in_use(), 5 * KIB, "held while any reference lives");
         drop(again);
         assert_eq!(b.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_download_goes_out_in_pieces_and_holds_its_slot_until_it_ends() {
+        let slots = Slots::new(1);
+        let chunk = Bytes::from(vec![7; 2 * PIECE + 1]);
+        let body: ByteStream = Box::pin(futures_util::stream::iter([Ok(chunk)]));
+        let mut out = forwarded(body, slots.take(net(1)).await);
+        let other = tokio::time::timeout(Duration::from_secs(5), slots.take(net(2))).await;
+        assert!(other.is_ok(), "another network has its own");
+        let second = tokio::time::timeout(Duration::from_millis(50), slots.take(net(1))).await;
+        assert!(second.is_err(), "waits");
+        let mut sizes = Vec::new();
+        while let Some(piece) = out.next().await {
+            sizes.push(piece.unwrap().len());
+        }
+        assert_eq!(sizes, [PIECE, PIECE, 1]);
+        tokio::time::timeout(Duration::from_secs(5), slots.take(net(1)))
+            .await
+            .expect("given back");
+    }
+
+    #[tokio::test]
+    async fn a_served_request_knows_the_address_it_came_to() {
+        let listener = Guarded::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = listener.inner.local_addr().unwrap();
+        let app = Router::new().route(
+            "/",
+            axum::routing::get(|ConnectInfo(p): ConnectInfo<Peer>| async move {
+                p.local.unwrap().to_string()
+            }),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, app, async {
+            let _ = stopped.await;
+        }));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with(&addr.to_string()), "{answer}");
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("stops")
+            .unwrap();
     }
 
     #[tokio::test]

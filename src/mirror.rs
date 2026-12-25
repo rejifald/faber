@@ -113,9 +113,10 @@ pub const HEALTHY_WINDOW_MS: u64 = 60_000;
 
 /// The mirror container's memory cap. The LFS adapter and npm's tarballs stream
 /// through files, so their memory does not grow with object size; npm's
-/// packuments are held in memory, bounded (64 MiB of cache, 16 MiB per
-/// packument read whole).
-const MEMORY: &str = "256m";
+/// packuments are held in memory, bounded (64 MiB of cache, 80 MiB of answers in
+/// flight). What two jobs can make the service hold at all its caps is about
+/// 310 MiB (`crates/faber-mirror/src/limits.rs`).
+const MEMORY: &str = "384m";
 
 /// The most of a sync's answer faber reads.
 const SYNC_CAP: usize = faber_mirror::SYNC_CAP;

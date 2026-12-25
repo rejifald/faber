@@ -107,7 +107,10 @@ async fn serve() -> ExitCode {
     let app = faber_mirror::router(&registry, service.clone());
     let admin = faber_mirror::admin_router(service);
 
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", faber_mirror::PORT)).await {
+    // What one job network can make the service hold is bounded
+    // (`faber_mirror::limits`).
+    let address = std::net::SocketAddr::from(([0, 0, 0, 0], faber_mirror::PORT));
+    let listener = match faber_mirror::limits::Guarded::bind(address) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("faber-mirror: binding port {}: {e}", faber_mirror::PORT);
@@ -139,18 +142,9 @@ async fn serve() -> ExitCode {
         config.max_size_gib,
         registry.names()
     );
-    // What one job network can hold open is bounded (`faber_mirror::limits`).
-    let listener = faber_mirror::limits::Guarded::new(listener);
-    // With the address each connection arrived on: which job network, so which
-    // container, an npm request came from (`faber_mirror::Peer`).
-    let app = app.into_make_service_with_connect_info::<faber_mirror::Peer>();
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-    {
-        warn!("faber-mirror: server stopped: {e}");
-        return ExitCode::FAILURE;
-    }
+    // Each request is told the address it arrived on: which job network, so
+    // which container, it came from (`faber_mirror::Peer`).
+    faber_mirror::limits::serve(listener, app, shutdown()).await;
     ExitCode::SUCCESS
 }
 

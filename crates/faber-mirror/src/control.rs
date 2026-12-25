@@ -20,6 +20,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use crate::limits::Slots;
 use crate::{Fill, JobFailures, RepoCounters, Stats, SyncRequest};
 
 /// The repo a token speaks for, and the container (by its network) it was
@@ -45,6 +46,9 @@ pub struct Control {
     lfs: RwLock<Option<Fill>>,
     npm: RwLock<Option<Fill>>,
     low_disk: AtomicBool,
+    /// The downloads from upstream each job network has open, for both
+    /// adapters.
+    pub streams: Slots,
     /// Whether any sync has been applied since the service started.
     synced: AtomicBool,
     counters: Mutex<BTreeMap<String, RepoCounters>>,
@@ -71,6 +75,7 @@ impl Control {
             lfs: RwLock::new(None),
             npm: RwLock::new(None),
             low_disk: AtomicBool::new(false),
+            streams: Slots::default(),
             synced: AtomicBool::new(false),
             counters: Mutex::new(BTreeMap::new()),
             npm_counters: Mutex::new(BTreeMap::new()),

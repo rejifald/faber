@@ -402,9 +402,8 @@ pub fn builtin<L: lfs::Upstream, N: npm::Upstream>(
 /// The address a request arrived on: the service's own end of the connection.
 /// The service has one address per job network it is connected to, so this
 /// names the network, and through the sync's [`SyncEntry::addr`], the
-/// container. Served with `into_make_service_with_connect_info::<Peer>()`; a
-/// router driven without it (a unit test) sees no peer, and its requests are
-/// [`UNATTRIBUTED`].
+/// container. [`limits::serve`] tells each request it; a router driven without
+/// it (a unit test) sees no peer, and its requests are [`UNATTRIBUTED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     pub local: Option<SocketAddr>,
@@ -417,16 +416,6 @@ impl
     fn connect_info(target: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
         Self {
             local: target.io().local_addr().ok(),
-        }
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, limits::Guarded>>
-    for Peer
-{
-    fn connect_info(target: axum::serve::IncomingStream<'_, limits::Guarded>) -> Self {
-        Self {
-            local: target.io().get_ref().local_addr().ok(),
         }
     }
 }

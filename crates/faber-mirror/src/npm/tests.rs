@@ -851,28 +851,35 @@ async fn a_packument_holds_its_room_until_the_answer_is_gone() {
 }
 
 #[tokio::test]
-async fn with_no_room_a_fetched_packument_is_streamed_and_a_cached_one_retried() {
+async fn with_no_room_a_packument_and_its_tarball_are_streamed_at_once() {
     let dir = std::env::temp_dir().join(format!("faber-mirror-npm-room-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let budget = Budget::new(4 << 20, 2 << 20, Duration::from_millis(50));
+    // A wait for room would outlast the test.
+    let budget = Budget::new(4 << 20, 2 << 20, Duration::from_secs(3600));
     let r = rig_with(dir, Default::default(), 1 << 20, TTL, budget);
     r.reg.publish("demo", "1.0.0", b"one");
     r.reg.publish("other", "1.0.0", b"two");
     let (status, _, _) = r.get("/demo", Some(ABBREVIATED)).await;
     assert_eq!(status, StatusCode::OK);
     let network = Some(DEMO_ADDR.parse().unwrap());
-    let taken = r.npm.budget.take(network, 2 << 20).await.unwrap();
-    // Not cached yet: as the registry sent it.
-    let (status, _, body) = r.get("/other", Some(ABBREVIATED)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(String::from_utf8(body).unwrap().contains(crate::NPMJS));
-    let (status, headers, _) = r.get("/demo", Some(ABBREVIATED)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(headers.contains_key(header::RETRY_AFTER));
-    drop(taken);
-    let (status, _, _) = r.get("/demo", Some(ABBREVIATED)).await;
-    assert_eq!(status, StatusCode::OK);
+    let _taken = r.npm.budget.take(network, 2 << 20).await.unwrap();
+    let soon = Duration::from_secs(10);
+    // Cached or not, as the registry sends it.
+    for path in ["/demo", "/other"] {
+        let (status, _, body) = tokio::time::timeout(soon, r.get(path, Some(ABBREVIATED)))
+            .await
+            .expect("no wait");
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(String::from_utf8(body).unwrap().contains(crate::NPMJS));
+    }
+    // A cached packument and no recorded hash: streamed, not kept.
+    let path = tarball_path("demo", "1.0.0");
+    let (status, _, body) = tokio::time::timeout(soon, r.get(&path, None))
+        .await
+        .expect("no wait");
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"one"[..]));
+    assert_eq!(r.store.stats().objects, 0);
 }
 
 #[tokio::test]
@@ -937,15 +944,19 @@ async fn an_answer_that_can_never_fit_is_not_rewritten() {
     let budget = Budget::new(4 << 20, with_copy(len) + 1024, Duration::from_secs(3600));
     let r = rig_with(dir, reg, 1 << 20, TTL, budget);
     let host = "a".repeat(255);
-    // Fetched: as it came. From the cache: refused.
-    for expected in [StatusCode::OK, StatusCode::BAD_GATEWAY] {
+    // Fetched, then cached: both times as the registry sends it.
+    for _ in 0..2 {
         let res = r
             .app
             .clone()
             .oneshot(packument_request("demo", &host))
             .await
             .unwrap();
-        assert_eq!(res.status(), expected);
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(crate::NPMJS));
     }
 }
 

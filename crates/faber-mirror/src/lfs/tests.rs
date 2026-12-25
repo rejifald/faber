@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -641,9 +642,9 @@ async fn an_abandoned_fill_leaves_no_temp_file_and_no_reservation() {
         .body(Body::empty())
         .unwrap();
     let task = tokio::spawn(r.app.clone().oneshot(req));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while r.tmp_is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -654,4 +655,66 @@ async fn an_abandoned_fill_leaves_no_temp_file_and_no_reservation() {
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(r.tmp_is_empty());
     assert_eq!(r.store.stats().in_flight, 0);
+}
+
+/// A request body that never arrives.
+fn never() -> Body {
+    Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+}
+
+async fn post_batch(r: &Rig, token: &str, body: Body) -> StatusCode {
+    let req = Request::post(format!("/lfs/{token}/owner/demo/info/lfs/objects/batch"))
+        .body(body)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), r.app.clone().oneshot(req))
+        .await
+        .expect("answered")
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn a_batch_body_is_read_only_for_a_request_to_be_served() {
+    let r = rig("unread", 1 << 20);
+    assert_eq!(
+        post_batch(&r, "nobody", never()).await,
+        StatusCode::FORBIDDEN
+    );
+    r.control.apply(SyncRequest::default());
+    assert_eq!(
+        post_batch(&r, "tok-a", never()).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_batch_body_is_capped_and_a_full_batch_is_not() {
+    let r = rig("batchcap", 1 << 20);
+    let large = Body::from(vec![b' '; BATCH_BODY_MAX + 1]);
+    assert_eq!(
+        post_batch(&r, "tok-a", large).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let objects: Vec<_> = (0..BATCH_MAX)
+        .map(|i| serde_json::json!({"oid": oid_of(&i.to_le_bytes()), "size": u64::MAX}))
+        .collect();
+    let body = serde_json::json!({
+        "operation": "download",
+        "transfers": ["lfs-standalone-file", "basic", "ssh"],
+        "ref": {"name": "refs/heads/main"},
+        "hash_algo": "sha256",
+        "objects": objects,
+    });
+    let body = serde_json::to_string_pretty(&body).unwrap();
+    assert!(body.len() < BATCH_BODY_MAX);
+    assert_eq!(
+        post_batch(&r, "tok-a", Body::from(body)).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_batch_body_that_stalls_is_given_up() {
+    let got = read_small(never(), BATCH_BODY_MAX, Duration::from_millis(50)).await;
+    assert_eq!(got, Err(StatusCode::REQUEST_TIMEOUT));
 }
