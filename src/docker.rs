@@ -2356,6 +2356,7 @@ async fn watch_to_completion(
     let sampler = tokio::spawn(sample_usage(
         names.runner.clone(),
         dind.then(|| names.dind.clone()),
+        image.clone(),
         done_rx,
     ));
 
@@ -2576,6 +2577,8 @@ struct Usage {
     /// in the last poll interval is not seen.
     runner_events: Option<MemEvents>,
     dind_events: Option<MemEvents>,
+    /// How often [`outside_mem_events`] was asked, at most [`MAX_OUTSIDE_CHECKS`].
+    outside_checks: u8,
     /// CPU accumulators fed one [`CpuStat`] reading per poll (ADR-0019). Unlike
     /// the `_peak_mib` fields above, a rate cannot be latched from a single
     /// reading — it needs the reading before it too — so each container gets its
@@ -2669,8 +2672,20 @@ async fn read_cpu_stat(name: &str) -> Option<(u64, CpuStat)> {
 /// one whose dind it failed to measure.
 ///
 /// Returns as soon as `done` turns true — see [`sample_until`].
-async fn sample_usage(runner: String, dind: Option<String>, done: watch::Receiver<bool>) -> Usage {
-    sample_until(&DockerProbe { runner, dind }, done, STATS_POLL).await
+///
+/// `image` is the runner's own image, which [`outside_mem_events`] runs.
+async fn sample_usage(
+    runner: String,
+    dind: Option<String>,
+    image: Option<String>,
+    done: watch::Receiver<bool>,
+) -> Usage {
+    let probe = DockerProbe {
+        runner,
+        dind,
+        image,
+    };
+    sample_until(&probe, done, STATS_POLL).await
 }
 
 /// One round of the readings [`sample_usage`] takes, folded into `usage` as each
@@ -2684,6 +2699,43 @@ trait UsageProbe {
 struct DockerProbe {
     runner: String,
     dind: Option<String>,
+    image: Option<String>,
+}
+
+impl DockerProbe {
+    /// Latch what `name` said about its own memory events, once a claim of a host
+    /// OOM has been read again from outside the job.
+    async fn latch_checked(
+        &self,
+        name: &str,
+        reading: MemEvents,
+        slot: &mut Option<MemEvents>,
+        checks: &mut u8,
+    ) {
+        if !needs_outside_check(*slot, reading) {
+            return latch_events(slot, reading);
+        }
+        if *checks == MAX_OUTSIDE_CHECKS {
+            return;
+        }
+        *checks += 1;
+        match outside_mem_events(name, self.image.as_deref()).await {
+            Some(e) => {
+                if !e.is_host_oom() {
+                    warn!(
+                        "{name}: its own memory.events shows a host OOM (oom_kill={} oom={}), \
+                         but read from outside it is oom_kill={} oom={}: the outside reading counts",
+                        reading.oom_kill, reading.oom, e.oom_kill, e.oom
+                    );
+                }
+                latch_events(slot, e);
+            }
+            None => warn!(
+                "{name}: its memory.events shows a host OOM, which could not be read from \
+                 outside the container: not counted"
+            ),
+        }
+    }
 }
 
 impl UsageProbe for DockerProbe {
@@ -2698,7 +2750,9 @@ impl UsageProbe for DockerProbe {
             }
         }
         if let Some(e) = mem_events(runner).await {
-            latch_events(&mut usage.runner_events, e);
+            let checks = &mut usage.outside_checks;
+            self.latch_checked(runner, e, &mut usage.runner_events, checks)
+                .await;
         }
         if let Some(m) = cgroup_peak(runner).await {
             latch(&mut usage.runner_cgroup_peak_mib, m);
@@ -2723,7 +2777,9 @@ impl UsageProbe for DockerProbe {
                 latch(&mut usage.dind_oom, tally);
             }
             if let Some(e) = events {
-                latch_events(&mut usage.dind_events, e);
+                let checks = &mut usage.outside_checks;
+                self.latch_checked(dind, e, &mut usage.dind_events, checks)
+                    .await;
             }
             if let Some(m) = cgroup_peak(dind).await {
                 latch(&mut usage.dind_cgroup_peak_mib, m);
@@ -2943,6 +2999,62 @@ async fn mem_events(name: &str) -> Option<MemEvents> {
         .ok()
         .filter(|o| o.status.success())?;
     parse_mem_events(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The most helper containers one run may start to check a claimed host OOM.
+const MAX_OUTSIDE_CHECKS: u8 = 5;
+
+/// Whether `reading` claims a host OOM the run has not shown yet. One job's host
+/// OOM can change how the whole host reserves memory (ADR-0033 §4), and `reading`
+/// comes from a program inside that job's container. So it needs a second reading.
+fn needs_outside_check(seen: Option<MemEvents>, reading: MemEvents) -> bool {
+    reading.is_host_oom() && seen.is_none_or(|s| s.latched(reading) != s)
+}
+
+/// Prints container `$1`'s `memory.events` from the VM's own cgroup tree, for
+/// Docker's systemd and cgroupfs drivers.
+const OUTSIDE_EVENTS_SCRIPT: &str = r#"for d in /sys/fs/cgroup/*/docker-"$1".scope /sys/fs/cgroup/docker/"$1"; do [ -r "$d/memory.events" ] && exec cat "$d/memory.events"; done; exit 1"#;
+
+/// `docker run` for the helper: the image the runner started from, already in the
+/// engine and not the job's to change, with no network and the VM's cgroup view.
+fn outside_events_args<'a>(image: &'a str, id: &'a str) -> [&'a str; 16] {
+    [
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--cgroupns",
+        "host",
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        OUTSIDE_EVENTS_SCRIPT,
+        "sh",
+        id,
+    ]
+}
+
+/// [`mem_events`] of container `name`, read by a container of faber's own. `None`
+/// when it cannot be read, or the container is gone.
+async fn outside_mem_events(name: &str, image: Option<&str>) -> Option<MemEvents> {
+    let image = image?;
+    let read = |out: std::process::Output| {
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(text)
+    };
+    let inspect = ["container", "inspect", "--format", "{{.Id}}", name];
+    let id = docker_output(&inspect, CLI_TIMEOUT).await.ok();
+    let id = id.and_then(read)?;
+    let id = id.trim();
+    if !untrusted::object_id(id) {
+        return None;
+    }
+    let out = docker_output(&outside_events_args(image, id), CLI_TIMEOUT).await;
+    parse_mem_events(&out.ok().and_then(read)?)
 }
 
 /// The container's own cgroup v2 high-water mark of `memory.current`.
@@ -9587,6 +9699,37 @@ mod tests {
                 oom_kill: 1
             })
         );
+    }
+
+    /// What a job's container says of itself is checked once, when it first claims
+    /// a host OOM. Everything else is latched as read.
+    #[test]
+    fn only_a_new_claim_of_a_host_oom_is_read_again_from_outside() {
+        let read = |t| parse_mem_events(t).unwrap();
+        assert!(needs_outside_check(None, read(HOST_KILL)));
+        assert!(needs_outside_check(Some(read(QUIET)), read(HOST_KILL)));
+        assert!(!needs_outside_check(Some(read(HOST_KILL)), read(HOST_KILL)));
+        // A breach already seen decides the run, whatever is claimed later.
+        assert!(!needs_outside_check(
+            Some(read(CAP_BREACH)),
+            read(HOST_KILL)
+        ));
+        for plain in [QUIET, CAP_BREACH, NESTED_OWN_LIMIT] {
+            assert!(!needs_outside_check(None, read(plain)), "{plain}");
+        }
+    }
+
+    #[test]
+    fn the_outside_reading_runs_in_a_container_of_its_own() {
+        let id = "a".repeat(64);
+        let a = outside_events_args("ghcr.io/owner/my-runner:1", &id);
+        let has = |pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+        assert_eq!(&a[..3], ["run", "--rm", "--pull=never"]);
+        assert!(has(["--network", "none"]) && has(["--cgroupns", "host"]));
+        assert!(has(["--entrypoint", "sh"]));
+        assert!(has(["-c", OUTSIDE_EVENTS_SCRIPT]));
+        // The id is the script's argument, never part of the script.
+        assert_eq!(&a[14..], ["sh", id.as_str()]);
     }
 
     #[test]
