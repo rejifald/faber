@@ -62,11 +62,13 @@ case "$1 $2" in
 esac
 STUB
 # Runs the command as you. $SWAP is a file of the download to change first, as any
-# process of yours could while sudo waits for the password.
+# process of yours could while sudo waits for the password; $OPEN is one to let
+# everyone write, by an access list that leaves its mode and its bytes as they are.
 stub sudo <<'STUB'
 #!/bin/bash
 echo "sudo $1" >> "$T/log"
 [[ -z "$SWAP" ]] || echo "# changed" >> "$(echo "$T"/tmp/faber-install.*)/$SWAP"
+[[ -z "$OPEN" ]] || chmod +a "everyone allow write" "$(echo "$T"/tmp/faber-install.*)/$OPEN"
 exec "$@"
 STUB
 
@@ -91,6 +93,7 @@ case "\$*" in
   setup)
     dir="\$(dirname "\$0")"
     echo "setup in \$dir \$(ls -ld "\$dir" | cut -c1-10) from \$(pwd): \$(LC_ALL=C ls "\$dir" | tr '\n' ' ')" >> "\$T/log"
+    ! ls -le "\$dir" 2>/dev/null | grep -q " allow " || echo "an access list in \$dir" >> "\$T/log"
     exit "\$SETUP" ;;
 esac
 BINARY
@@ -119,7 +122,7 @@ fresh() {
   export V_FABER="faber 1.2.3+g0123456" V_LAUNCHER="faber-vm 1.2.3+g0123456"
   export V_AGENT="faber-agent 1.2.3+g0123456 protocol=4"
   export POLICY=release POLICY_ID=$id POLICY_SIGNER=$signer
-  export VM_RUNTIME=0 SETUP=0 SWAP=""
+  export VM_RUNTIME=0 SETUP=0 SWAP="" OPEN=""
   terminal=/dev/null
 }
 
@@ -264,6 +267,14 @@ for f in "$faber" "$launcher" "$agent" "$app"; do
   logged "sudo /bin/bash"
   unlogged "^ran $faber setup\$"
 done
+
+# macOS's access lists: Linux has no `chmod +a`.
+if [[ "$(/usr/bin/uname 2>/dev/null)" == Darwin ]]; then
+  for f in "$faber" "$launcher"; do
+    fresh; OPEN="$f"; installs "$f with an access list"
+    unlogged "^an access list"
+  done
+fi
 
 # --- what the binaries say ----------------------------------------------------
 fresh; V_FABER="faber 1.2.4+g0123456"; refuses "another version" "version: $faber reports 1.2.4, not 1.2.3"

@@ -275,7 +275,13 @@ as_root() { # <download directory> <base of root's directory> <sums> <binary> [<
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  ( cd "$from" && /usr/bin/install -m 755 "$@" "$ROOT_DIR/" )
+  # Only the bytes: `install` and `cp` can bring a file's access list along, and
+  # one that lets you write would outlive the check.
+  local f
+  for f in "$@"; do
+    /bin/cat "$from/$f" > "$ROOT_DIR/$f"
+    /bin/chmod 755 "$ROOT_DIR/$f"
+  done
   if ! printf '%s\n' "$sums" | ( cd "$ROOT_DIR" && /usr/bin/shasum -a 256 -c - ); then
     echo "xx  checksums: a file changed after it was verified. Nothing was installed: run the installer again." >&2
     exit 1
