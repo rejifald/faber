@@ -6,7 +6,9 @@
 //! - **Answers buffered in memory** (packuments, and their rewritten copies)
 //!   draw on one [`Budget`] of bytes, with a smaller share per job network. The
 //!   bytes are given back when the answer's last reference is dropped
-//!   ([`owned`]): when it is written out, not when the handler returns.
+//!   ([`owned`]): when it is written out, not when the handler returns. An
+//!   answer from the registry that gets no room is streamed instead of
+//!   buffered, so the budget does not fail an install that fetches.
 //! - **Connections** are capped per job network, and one that takes none of its
 //!   answer for [`WRITE_STALL`] is closed ([`Guarded`]), so an unread answer
 //!   cannot keep its bytes.
@@ -37,7 +39,8 @@ pub const ANSWER_BYTES: usize = 80 << 20;
 pub const NETWORK_BYTES: usize = 40 << 20;
 
 /// The connections one job network may have open: above what npm, pnpm, yarn,
-/// bun and git-lfs open by default.
+/// bun and git-lfs open by default. It also bounds what streamed answers hold
+/// outside the budget, up to about 1 MiB of buffers each.
 pub const NETWORK_CONNECTIONS: usize = 128;
 
 /// How long a write may make no progress before its connection is closed.
@@ -92,21 +95,44 @@ impl Budget {
         (self.total - self.all.available_permits()) * UNIT
     }
 
+    fn share_of(&self, network: Option<IpAddr>) -> Arc<Semaphore> {
+        let mut networks = self.networks.lock().unwrap();
+        networks.retain(|_, s| Arc::strong_count(s) > 1);
+        networks
+            .entry(network)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.share)))
+            .clone()
+    }
+
+    /// Hold `bytes` for `network` only if they are free now. For an answer that
+    /// can be streamed instead, which never waits and is never refused.
+    pub fn try_take(&self, network: Option<IpAddr>, bytes: usize) -> Option<Held> {
+        if !self.fits(bytes) {
+            return None;
+        }
+        let n = u32::try_from(units(bytes)).ok()?;
+        let share = self.share_of(network);
+        let all = self.all.clone();
+        let own = share.clone().try_acquire_many_owned(n).ok()?;
+        let global = all.clone().try_acquire_many_owned(n).ok()?;
+        Some(Held {
+            share,
+            all,
+            own,
+            global,
+        })
+    }
+
     /// Hold `bytes` for `network`, waiting for them. `None` at once when they
-    /// can never fit, and after the wait when they did not come free.
+    /// can never fit, and after the wait when they did not come free. Waiters
+    /// are served in order, so a large one is not passed over by small ones
+    /// that came after it; they wait behind it.
     pub async fn take(&self, network: Option<IpAddr>, bytes: usize) -> Option<Held> {
         if !self.fits(bytes) {
             return None;
         }
         let n = u32::try_from(units(bytes)).ok()?;
-        let share = {
-            let mut networks = self.networks.lock().unwrap();
-            networks.retain(|_, s| Arc::strong_count(s) > 1);
-            networks
-                .entry(network)
-                .or_insert_with(|| Arc::new(Semaphore::new(self.share)))
-                .clone()
-        };
+        let share = self.share_of(network);
         let all = self.all.clone();
         tokio::time::timeout(self.wait, async move {
             let own = share.clone().acquire_many_owned(n).await.ok()?;
@@ -380,6 +406,17 @@ mod tests {
         drop((first, other));
         assert_eq!(b.in_use(), 0);
         assert!(b.take(net(1), 60 * KIB).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn try_take_holds_only_what_is_free_now() {
+        let b = budget();
+        let first = b.try_take(net(1), 50 * KIB).unwrap();
+        assert!(b.try_take(net(1), 11 * KIB).is_none(), "past its share");
+        assert!(b.try_take(net(2), 51 * KIB).is_none(), "not free");
+        assert_eq!(b.in_use(), 50 * KIB, "a refusal holds nothing");
+        drop(first);
+        assert!(b.try_take(net(2), 51 * KIB).is_some());
     }
 
     #[tokio::test]

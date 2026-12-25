@@ -35,6 +35,8 @@ pub(crate) struct FakeRegistry {
     /// Every request.
     pub asked: Mutex<Vec<Asked>>,
     pub down: AtomicBool,
+    /// Packuments sent with no `Content-Length`.
+    pub undeclared: AtomicBool,
     /// A tarball download that sends its first chunk and then nothing.
     pub stall: AtomicBool,
     pub local_fault: AtomicBool,
@@ -168,7 +170,11 @@ impl Upstream for Arc<FakeRegistry> {
                         } else {
                             "application/json"
                         };
-                        Ok(reply(StatusCode::OK, ct, p.to_string().into_bytes()))
+                        let mut r = reply(StatusCode::OK, ct, p.to_string().into_bytes());
+                        if self.undeclared.load(Ordering::Relaxed) {
+                            r.headers.remove(header::CONTENT_LENGTH);
+                        }
+                        Ok(r)
                     }
                     None => Ok(reply(
                         StatusCode::NOT_FOUND,
@@ -845,15 +851,22 @@ async fn a_packument_holds_its_room_until_the_answer_is_gone() {
 }
 
 #[tokio::test]
-async fn a_network_with_no_room_left_is_asked_to_retry() {
+async fn with_no_room_a_fetched_packument_is_streamed_and_a_cached_one_retried() {
     let dir = std::env::temp_dir().join(format!("faber-mirror-npm-room-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let budget = Budget::new(4 << 20, 2 << 20, Duration::from_millis(50));
     let r = rig_with(dir, Default::default(), 1 << 20, TTL, budget);
     r.reg.publish("demo", "1.0.0", b"one");
+    r.reg.publish("other", "1.0.0", b"two");
+    let (status, _, _) = r.get("/demo", Some(ABBREVIATED)).await;
+    assert_eq!(status, StatusCode::OK);
     let network = Some(DEMO_ADDR.parse().unwrap());
     let taken = r.npm.budget.take(network, 2 << 20).await.unwrap();
+    // Not cached yet: as the registry sent it.
+    let (status, _, body) = r.get("/other", Some(ABBREVIATED)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains(crate::NPMJS));
     let (status, headers, _) = r.get("/demo", Some(ABBREVIATED)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(headers.contains_key(header::RETRY_AFTER));
@@ -863,7 +876,51 @@ async fn a_network_with_no_room_left_is_asked_to_retry() {
 }
 
 #[tokio::test]
-async fn an_answer_that_can_never_fit_is_refused() {
+async fn packuments_of_undeclared_length_past_the_share_are_all_answered() {
+    let dir = std::env::temp_dir().join(format!("faber-mirror-npm-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Room for one of them and its copy: the next runs out while it is read,
+    // the one after before it starts.
+    let budget = Budget::new(4 << 20, 2 << 20, Duration::from_secs(3600));
+    let r = rig_with(dir, Default::default(), 1 << 20, TTL, budget);
+    r.reg.undeclared.store(true, Ordering::Relaxed);
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        for v in 0..3500 {
+            r.reg.publish(name, &format!("1.0.{v}"), b"one");
+        }
+    }
+    // None is read until all are answered, as when they arrive together.
+    let mut answers = Vec::new();
+    for name in names {
+        let res = r
+            .app
+            .clone()
+            .oneshot(packument_request(name, "faber-mirror:7470"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+        answers.push(res);
+    }
+    let mut rewritten = 0;
+    for res in answers {
+        let body = axum::body::to_bytes(res.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["versions"].as_object().unwrap().len(), 3500, "whole");
+        let first = doc["versions"]["1.0.0"]["dist"]["tarball"]
+            .as_str()
+            .unwrap();
+        rewritten += usize::from(!first.starts_with(crate::NPMJS));
+    }
+    assert_eq!(rewritten, 1, "the rest came as the registry sent them");
+    assert_eq!(r.npm.budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn an_answer_that_can_never_fit_is_not_rewritten() {
     let reg = Arc::new(FakeRegistry::default());
     for v in 0..40 {
         reg.publish("demo", &format!("1.0.{v}"), b"one");
@@ -880,13 +937,16 @@ async fn an_answer_that_can_never_fit_is_refused() {
     let budget = Budget::new(4 << 20, with_copy(len) + 1024, Duration::from_secs(3600));
     let r = rig_with(dir, reg, 1 << 20, TTL, budget);
     let host = "a".repeat(255);
-    let res = r
-        .app
-        .clone()
-        .oneshot(packument_request("demo", &host))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    // Fetched: as it came. From the cache: refused.
+    for expected in [StatusCode::OK, StatusCode::BAD_GATEWAY] {
+        let res = r
+            .app
+            .clone()
+            .oneshot(packument_request("demo", &host))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected);
+    }
 }
 
 #[tokio::test]

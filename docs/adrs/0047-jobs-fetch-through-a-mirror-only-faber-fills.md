@@ -361,8 +361,10 @@ what a job controls:
 
 - **Memory.** Packuments and their rewritten copies draw on one byte budget,
   80 MiB, at most 40 MiB of it for one job network. The bytes are held until the
-  answer is written out. A request that gets no room in 30 s is `503`; a packument
-  that can never fit is `502`.
+  answer is written out. The budget does not fail a fetch: a packument from the
+  registry that gets no room is streamed as it came, neither kept nor rewritten.
+  Only a cached one waits for room to be rewritten, `503` after 30 s, or `502`
+  if it can never fit.
 - **Connections.** 128 per job network; the next one is closed. A connection
   whose write makes no progress for 60 s is closed.
 - **Disk.** A fill's temp file is removed however the fill ends, also when the

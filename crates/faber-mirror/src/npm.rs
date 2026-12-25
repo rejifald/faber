@@ -38,8 +38,11 @@
 //!
 //! **Memory.** A packument is buffered and rewritten, so both copies are taken
 //! from a byte budget ([`crate::limits`]) before they are made, and given back
-//! when the answer has been written out. With no room for them in time the job
-//! gets `503`, which its client retries.
+//! when the answer has been written out. A packument from the registry that
+//! gets no room is streamed as it came, neither kept nor rewritten, without
+//! waiting. Only a cached one that must be rewritten waits for room, and gets
+//! `503`, which its client retries, when none comes: sent unrewritten instead,
+//! an unread answer would keep an evicted cache entry alive outside the budget.
 //!
 //! **Who is asking** is the address the request arrived on ([`crate::Peer`]),
 //! which the daemon's sync names per container. It attributes the counters and
@@ -865,8 +868,6 @@ enum Fetched {
         held: Held,
     },
     Streaming(Reply),
-    /// No room in the budget for it.
-    Busy,
 }
 
 /// Fetch `name`'s packument in `form`, anonymously, reading it whole when it
@@ -898,23 +899,20 @@ async fn fetch_packument<U: Upstream>(
         return Ok(Fetched::Streaming(reply));
     }
     let first = declared.map_or(PACKUMENT_FIRST, with_copy);
-    let Some(mut held) = npm.budget.take(network, first).await else {
-        return Ok(Fetched::Busy);
+    let Some(mut held) = npm.budget.try_take(network, first) else {
+        return Ok(Fetched::Streaming(reply));
     };
     let mut buf = Vec::with_capacity(declared.unwrap_or(0));
     while let Some(chunk) = reply.body.next().await {
         let chunk = chunk.map_err(bad_gateway)?;
         buf.extend_from_slice(&chunk);
-        if buf.len() > PACKUMENT_MAX {
-            // Larger than it said, or it said nothing: stream what is read and
-            // the rest, as it came.
+        if buf.len() > PACKUMENT_MAX || !held.cover(with_copy(buf.len())) {
+            // Too large to buffer, or no room to: stream what is read, still
+            // held, and the rest, as it came.
             let read = futures_util::stream::iter([Ok(owned(buf, held))]);
             reply.body = Box::pin(read.chain(reply.body));
             reply.headers.remove(header::CONTENT_LENGTH);
             return Ok(Fetched::Streaming(reply));
-        }
-        if !held.cover(with_copy(buf.len())) {
-            return Ok(Fetched::Busy);
         }
     }
     let content_type = reply
@@ -1037,10 +1035,12 @@ async fn get_packument<U: Upstream>(
                     .into_response(),
             ))
         }
-        Fetched::Busy => stale(npm)
-            .filter(|_| caching)
-            .ok_or_else(|| Box::new(busy(NO_ROOM))),
         Fetched::Streaming(reply) => {
+            if reply.status.is_server_error() {
+                if let Some(got) = stale(npm).filter(|_| caching) {
+                    return Ok(got);
+                }
+            }
             npm.control.count_npm(asker.repo(), |c| {
                 c.misses += 1;
                 c.passed_through += 1;
@@ -1067,18 +1067,33 @@ async fn packument<U: Upstream>(
     };
     let base = format!("{}/npm", href_base(headers));
     let cost = got.body.len() + rewritten_max(&got.body, &base);
-    if !npm.budget.fits(cost) {
-        return npm_error(
-            StatusCode::BAD_GATEWAY,
-            "this packument is larger than the mirror can rewrite",
-        );
-    }
-    let held = match got.held {
-        Some(mut h) => h.cover(cost).then_some(h),
-        None => npm.budget.take(asker.network, cost).await,
-    };
-    let Some(mut held) = held else {
-        return busy(NO_ROOM);
+    let mut held = match got.held {
+        // Fetched: the room taken covers the copy, unless the request's `Host`
+        // inflates it. Then it goes as it came, from a copy of its own.
+        Some(mut h) => {
+            if !h.cover(cost) {
+                npm.control.count_npm(asker.repo(), |c| c.misses += 1);
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, got.content_type)],
+                    owned(got.body.to_vec(), h),
+                )
+                    .into_response();
+            }
+            h
+        }
+        None => {
+            if !npm.budget.fits(cost) {
+                return npm_error(
+                    StatusCode::BAD_GATEWAY,
+                    "this packument is larger than the mirror can rewrite",
+                );
+            }
+            match npm.budget.take(asker.network, cost).await {
+                Some(h) => h,
+                None => return busy(NO_ROOM),
+            }
+        }
     };
     let body = rewrite_tarballs(&got.body, &base);
     drop(got.body);
