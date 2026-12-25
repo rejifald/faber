@@ -183,6 +183,42 @@ sibling job of the same repo that never asked for one, as long as the runner's l
 cover it. Treat every job of a repo with a dind job as one that can reach the daemon. See
 [ADR-0013's amendment](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-10-17-a-job-asks-for-the-daemon-with-dind).
 
+### Name the repositories that may have one
+
+A profile serves every repo you watch whose jobs carry its labels. So by default, once a
+profile grants dind, a job of any of them can get a daemon. `[host] dind_repos` says
+which repos may:
+
+```toml
+[host]
+dind_repos = ["owner/demo"]   # owner/repo, any letter case, no wildcards
+```
+
+- **It only narrows.** A listed repo still needs a profile that grants dind, and the
+  `dind` label when `dind_requires_label` is on.
+- **A job of any other repo gets no daemon.** With the label rule on, one that asks for
+  `dind` gets no runner and is listed under `dind_refused` in `/api/state`. Any other runs
+  without a daemon, and its first `docker` call fails with
+  `unix:///faber-no-dind/repo-is-not-in-dind_repos` in the error.
+- **Left out, every repo may,** as before the key existed. While a profile grants dind,
+  every boot and the dashboard say so.
+- **An empty list is refused** by `faber check-config` and the Settings page. To let no
+  repo have a daemon, set `dind = false` on the profiles.
+- **Adding a repo to the list, or removing the key, widens trust,** so it takes `sudo`.
+  Writing the list for the first time, or taking a repo out, doesn't.
+
+The list says who gets a daemon, not what they can do with it. All Docker jobs share one
+Linux VM, so a job of a listed repo can still reach every other repo's jobs there. List
+only repos you trust with all of them.
+
+The list applies on restart, to runners started after it; a job already running keeps its
+daemon. It doesn't clean up either: what an earlier dind job may have left on the engine
+stays there, even after you take dind away from everyone. Only a fresh engine is rid of
+it, which on a Mac is a fresh Linux VM disk. The old disk may hold the only copy of your
+runner image, so have the image again before you delete it. Rebuild it if you can: a copy
+taken off that engine is only as trustworthy as the engine was. See
+[ADR-0013's amendment](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-12-25-the-operator-names-the-repositories-that-may-have-a-daemon).
+
 ### The mirrors stay off beside dind
 
 The git mirror (`git_mirror`) and the LFS mirror (`[mirror.lfs]`) both put faber's
@@ -492,13 +528,13 @@ group setup puts you in (from your next login), but you change it through faber:
   when faber would refuse it. Without `--config` it checks this Mac's own file.
 
 The Settings page and `faber config` judge a change before they write it. A routine
-change, or one that narrows something, works as you. One that widens trust takes
-`sudo`: granting dind, widening `[gate]` or the actor lists, changing a Docker
-profile's image or backend or adding one, adding a service or changing its image,
-switching a mirror on (`git_mirror`, a profile's `mirror`, `[mirror]` and its tables),
-changing `[autolimit] probe_image`, letting faber pull unqualified image names, turning
-updates on, pinning them or shortening their wait, and taking an entry out of
-`drop_grants`, among others. The dashboard can't make such a
+change, or one that narrows something, works as you. One that widens trust takes `sudo`:
+granting dind, adding a repo to `[host] dind_repos`, widening `[gate]` or the actor
+lists, changing a Docker profile's image or backend or adding one, adding a service or
+changing its image, switching a mirror on (`git_mirror`, a profile's `mirror`,
+`[mirror]` and its tables), changing `[autolimit] probe_image`, letting faber pull
+unqualified image names, turning updates on, pinning them or shortening their wait, and
+taking an entry out of `drop_grants`, among others. The dashboard can't make such a
 change: it refuses with the exact `sudo faber config …` command to run instead. Every
 widening, made or refused, leaves a `control` line in the audit log.
 
@@ -579,7 +615,7 @@ enforces it stops the job, and writes that.
 Some keys tighten what faber does, and a release must not tighten a Mac that didn't ask.
 Those have a third state, *unstated*: left out, faber behaves as it did before the key
 existed, warns at every boot, and shows the key as unstated. A profile's `dind`,
-`[host] dind_requires_label`, `keep_memory_gib`, `keep_cpus` and
+`[host] dind_requires_label`, `dind_repos`, `keep_memory_gib`, `keep_cpus` and
 `disk_admission_floor_gib`, and `[autolimit] cpu` work this way. Say what you mean.
 
 ### Leave the Mac its share

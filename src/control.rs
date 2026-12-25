@@ -362,6 +362,13 @@ pub fn sudo_command(w: &Widening, old: &FileConfig, new: &FileConfig) -> String 
             Some(v) => set(&w.key, &v.to_string()),
             None => unset(&w.key),
         },
+        "host.dind_repos" => match &h.dind_repos {
+            Some(repos) => {
+                let repos: Vec<&str> = repos.iter().map(|r| r.trim()).collect();
+                set(&w.key, &repos.join(","))
+            }
+            None => unset(&w.key),
+        },
         "host.pull_unqualified_images" => match h.pull_unqualified_images {
             Some(v) => set(&w.key, &v.to_string()),
             None => unset(&w.key),
@@ -409,7 +416,8 @@ fn named_dind_image(p: &crate::config::FileProfile) -> Option<&str> {
 /// The trust-widening changes from `old` to `new` (ADR-0028 § Phase 2, as
 /// amended by ADR-0031): dind granted, a profile's dropped grant withdrawn,
 /// the dind label rule turned off
-/// (`[host] dind_requires_label` true -> false or unstated), `[gate]` and the actor lists widened,
+/// (`[host] dind_requires_label` true -> false or unstated), a repository added
+/// to `[host] dind_repos` or that key removed, `[gate]` and the actor lists widened,
 /// the update channel moved, pinned, hurried
 /// or switched on, and registry credentials switched on or repointed while on
 /// (addendum A), a Docker profile's runner image or backend changed and the
@@ -432,10 +440,12 @@ fn named_dind_image(p: &crate::config::FileProfile) -> Option<&str> {
 /// loses versions, an `env` or `job_env` entry removed, `cache_volume` or a
 /// mirror turned off, a `[services.*]` table removed or one losing extensions
 /// or versions, `pull_unqualified_images` set to `false`, a job-start deadline
-/// lengthened.
+/// lengthened, `[host] dind_repos` stated where it was absent or one that only
+/// loses repositories.
 ///
 /// Comparisons are exact: a respelled entry reads as one gone and one gained,
-/// which can only over-report.
+/// which can only over-report. `[host] dind_repos` is the exception: it is
+/// compared as the daemon matches it, trimmed and without regard to case.
 pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
     let mut out = Vec::new();
 
@@ -626,6 +636,35 @@ pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
             "host.dind_requires_label",
             "the dind label rule is turned off: every job on a granting profile gets a Docker daemon, whether or not it asks (dind_requires_label true -> false|unstated)",
         ));
+    }
+
+    // 1c. A repository let have a Docker daemon: added to `[host] dind_repos`, or
+    // the list removed, which lets every one. Stating a list only narrows.
+    if let Some(before) = &old.host.dind_repos {
+        match &new.host.dind_repos {
+            None => out.push(widening(
+                "host.dind_repos",
+                "host.dind_repos is removed: a job of any repository can get a Docker daemon on \
+                 a profile that grants one",
+            )),
+            Some(after) => {
+                let added: Vec<&str> = after
+                    .iter()
+                    .map(|r| r.trim())
+                    .filter(|r| !before.iter().any(|b| crate::config::same_repo(b, r)))
+                    .collect();
+                if !added.is_empty() {
+                    out.push(widening(
+                        "host.dind_repos",
+                        format!(
+                            "host.dind_repos gains {}: jobs there can get a Docker daemon on a \
+                             profile that grants one",
+                            added.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
     }
 
     // 1c. A dropped grant withdrawn: the next root render of the wall
@@ -2636,6 +2675,80 @@ mod tests {
     }
 
     #[test]
+    fn dind_repos_widens_by_a_repository_gained_or_the_key_removed() {
+        let with = |v: Option<&[&str]>| {
+            let mut c = base();
+            c.host.dind_repos = v.map(|l| l.iter().map(|s| s.to_string()).collect());
+            c
+        };
+        // (before, after, the command that makes it; none is routine)
+        type Case<'a> = (
+            Option<&'a [&'a str]>,
+            Option<&'a [&'a str]>,
+            Option<&'a str>,
+        );
+        let cases: &[Case] = &[
+            // Stated where it was absent, and entries removed: narrower.
+            (None, Some(&["owner/a"]), None),
+            (None, None, None),
+            (Some(&["owner/a", "owner/b"]), Some(&["owner/a"]), None),
+            (Some(&["owner/a"]), Some(&[]), None),
+            // The same repositories, respelled, reordered or repeated.
+            (
+                Some(&["owner/a", "owner/b"]),
+                Some(&[" Owner/B", "OWNER/a ", "owner/a"]),
+                None,
+            ),
+            (
+                Some(&["owner/a"]),
+                Some(&["owner/a", " owner/b"]),
+                Some("sudo faber config set host.dind_repos owner/a,owner/b"),
+            ),
+            // Swapped: one gone, one gained.
+            (
+                Some(&["owner/a"]),
+                Some(&["owner/b"]),
+                Some("sudo faber config set host.dind_repos owner/b"),
+            ),
+            (
+                Some(&[]),
+                Some(&["owner/b"]),
+                Some("sudo faber config set host.dind_repos owner/b"),
+            ),
+            (
+                Some(&["owner/a"]),
+                None,
+                Some("sudo faber config unset host.dind_repos"),
+            ),
+            (
+                Some(&[]),
+                None,
+                Some("sudo faber config unset host.dind_repos"),
+            ),
+        ];
+        for (before, after, want) in cases {
+            let (old, new) = (with(*before), with(*after));
+            let found = trust_widening(&old, &new);
+            let n = needs(&found, &old, &new);
+            let got: Vec<&str> = n.iter().map(|n| n.command.as_str()).collect();
+            assert_eq!(got, Vec::from_iter(*want), "{before:?} -> {after:?}");
+            for w in &found {
+                assert_eq!(w.key, "host.dind_repos");
+            }
+        }
+        // The sentence names what was added, and only that.
+        let w = trust_widening(
+            &with(Some(&["owner/a"])),
+            &with(Some(&["owner/a", "owner/b", "owner/c"])),
+        );
+        assert!(
+            w[0].sentence.contains("gains owner/b, owner/c:"),
+            "{}",
+            w[0].sentence
+        );
+    }
+
+    #[test]
     fn a_new_docker_profile_widens_by_its_grant_or_else_its_image() {
         let mut new = base();
         new.profiles.push(docker("heavy", None));
@@ -4010,10 +4123,11 @@ mod tests {
         assert_eq!(repo_hold_cleared(&hold).key, "repo_hold.owner/demo");
     }
 
-    /// Every key `trust_widening` can report, but routing, repo holds and
-    /// `[needs]` (which has no settings field), is a settings field with a `sudo`
-    /// command shown when it is read-only, or a held one: a new widening key
-    /// without either fails here.
+    /// Every key `trust_widening` can report, but routing, repo holds,
+    /// `[needs]` (which has no settings field), and `pull_unqualified_images` and
+    /// `dind_repos` (which stay editable, since stating them narrows), is a
+    /// settings field with a `sudo` command shown when it is read-only, or a held
+    /// one: a new widening key without either fails here.
     #[test]
     fn every_widening_key_is_a_field_with_a_sudo_command() {
         let mut old = base();
