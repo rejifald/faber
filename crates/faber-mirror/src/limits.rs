@@ -626,9 +626,8 @@ mod tests {
             sizes.push(piece.unwrap().len());
         }
         assert_eq!(sizes, [PIECE, PIECE, 1]);
-        tokio::time::timeout(Duration::from_secs(5), slots.take(net(1)))
-            .await
-            .expect("given back");
+        let again = tokio::time::timeout(Duration::from_secs(5), slots.take(net(1))).await;
+        assert!(again.is_ok(), "given back");
     }
 
     #[tokio::test]
