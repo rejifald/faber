@@ -744,8 +744,8 @@ struct Metrics {
     /// than `refused_queued` in two ways, because a runner is handed any job its
     /// labels cover: it also holds jobs faber routes to no profile
     /// ([`refused_if_handed`]), and no cap leaves any out. Rewritten with
-    /// `refused_queued`, and never shown: a job faber does not route is not one
-    /// it lists.
+    /// `refused_queued`, and never listed: a job faber does not route is not one
+    /// it lists. The reason a claim waits names the one it waits for.
     pausing: HashMap<String, Vec<RefusedJobView>>,
     /// Jobs that asked for `dind` on a profile that denies it, by job id
     /// (ADR-0026 §Consequences). Kept apart from `refused_queued` on purpose:
@@ -6336,8 +6336,8 @@ async fn process_run_jobs(
 /// `faber.*` labels a job can add to its own runner (ADR-0010, ADR-0026,
 /// ADR-0046). Wide on purpose: it only picks the jobs worth judging, and
 /// [`refused_could_take`] then compares each with the labels of the one runner
-/// about to be minted. A job with no label at all is left out: it asks for a runner
-/// group, and faber's runners are in none.
+/// about to be minted. A job with no label at all is left out: it names only a runner
+/// group, and those are taken not to reach a repository's own runner.
 fn could_be_handed(profile: &Profile, job_labels: &[String]) -> bool {
     let host = instance::host_label("");
     let added = |l: &str| {
@@ -22550,7 +22550,8 @@ pub(crate) mod tests {
                 assert_eq!(why.gate, "refused-job");
                 assert_eq!(
                     why.detail,
-                    "a refused fork job in this repo could take this runner"
+                    "a refused fork job in this repo could take this runner: \
+                     \"deploy\" in \"CD\", run 9"
                 );
             }
             // A policy refusal never pauses.
@@ -22614,7 +22615,7 @@ pub(crate) mod tests {
             // Fewer labels than the profile, or other spelling.
             (vm(), &["docker"], &[], true),
             (vm(), &["SELF-HOSTED", "Docker"], &[], true),
-            // None: a runner group's job, which no repository runner is handed.
+            // None: a job that names only a runner group.
             (vm(), &[], &[], false),
             (docker(), &["docker"], &[], true),
             // A label faber adds to some runners: only those cover the job.
