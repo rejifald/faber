@@ -239,7 +239,7 @@ which lists what ran and what failed in the last 24 hours.
 | The job runs on GitHub's runner instead | `runs-on` sent it there | check the event and the author against the snippet in step 5 |
 | The job fails after about ten minutes with "lost communication with the server" | faber refused the job when it started, or the Mac slept | `faber status` names a refusal and its reason; see [operating.md](operating.md#the-trusted-code-boundary) |
 | `faber status` says `standby`, or its `token` line shows no token or an expired one | step 3 is not done, or the token expired | run step 3 again |
-| `sudo ... setup` refuses because a directory is writable by someone else | setup never runs a binary that another account could have replaced | move the folder somewhere only you and root can write, such as the one in step 1 |
+| `sudo ... setup` refuses because a directory is writable by someone else | setup never runs a binary that another account could have replaced; `_faber_mac`, the macOS VM account, is in group `staff` | move the folder somewhere only you and root can write, such as the one in step 1, or run `chmod g-w` on it |
 | macOS says a faber file "can't be opened" | it was downloaded with a browser | download again with `gh`, as in step 1 |
 
 [operating.md](operating.md#when-something-goes-wrong) goes further: the logs, the audit
