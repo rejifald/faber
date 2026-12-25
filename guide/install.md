@@ -126,6 +126,39 @@ It answers, says the daemon is in `standby`, and its `token` line says there is 
 token yet. That is expected: step 3 gives it one. [deploy/README.md](../deploy/README.md) lists everything setup changed and every
 flag it takes.
 
+### Or let the script do both steps
+
+[`install.sh`](../install.sh) is the automated form of steps 1 and 2. Run it from
+Terminal.app, as yourself:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | bash
+```
+
+It makes every check above and stops at the first that fails. It also:
+
+- takes the highest version that has been out for at least 24 hours, the wait a Mac
+  that follows releases keeps too, so a release published today is not picked yet
+- checks the numeric ID of the repository that built the release, and that it was built
+  from the commit its tag points to
+- checks that the binaries report that version and commit, and that they accept updates
+  only from this repository's releases
+- copies the files into a directory only root can write, checks the copies there, and
+  runs setup from them, so what root runs is what was verified
+
+It downloads with `gh`, installs no other tool, and builds nothing. If it cannot verify
+a release, it installs nothing and says what to do. Setup then asks as in step 2. Without
+a terminal to ask on, the script stops after the checks and prints the command to finish
+with. `--daemon-only` leaves out the menu-bar app:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | bash -s -- --daemon-only
+```
+
+The script itself is the one part nothing verifies: piped from `main`, it is only as
+trustworthy as `main` is at that moment. Read it first, or type the commands of steps 1
+and 2 yourself.
+
 ## 3. Connect faber to GitHub
 
 faber needs a GitHub token that reaches only the repositories you pick, with only the
@@ -254,7 +287,10 @@ trail, and the VM.
 
 ## Building from source
 
-Building from source is for working on faber. It needs Xcode's command-line tools, Rust
+Building from source is for working on faber. `install.sh` installs releases only: it
+stops when it is given `--ref`, `--dir`, `FABER_REF`, `FABER_SRC` or `FABER_REPO`, which
+it took when it built faber itself. The scripts that build are in a checkout, under
+[`deploy/`](../deploy/README.md). A build from source needs Xcode's command-line tools, Rust
 and Node, and a fresh Mac also needs the VM launcher and guest agent built from the same
 commit, which the source installer does not build yet
 ([rejifald/faber#65](https://github.com/rejifald/faber/issues/65)). Follow
@@ -272,6 +308,7 @@ brief. (If you are changing faber's own code instead, read
 |---|---|---|
 | Run the checks in [Before you start](#before-you-start) and report the results | you | read-only |
 | Step 1: download, verify, `chmod`, `--check-vm-runtime` | you, after asking to download | no privileges; downloading needs the person's yes |
+| `install.sh` | **the person** | it ends in `sudo … setup`. Do step 1 by hand instead, or give them the command |
 | Any command with `sudo`: `setup`, `auth set`, `setup --runner-image-tar`, `uninstall` | **the person** | faber's setup runs only from a terminal the person trusts with admin rights ([ADR-0025](../docs/adrs/0025-faber-runs-as-its-own-accounts.md)). Print the exact command for them; never run it yourself |
 | Creating the GitHub token on github.com | **the person** | it grants access to their repositories. Run `faber auth link` and give them the link |
 | Typing the token | **the person** | it goes into the hidden prompt of `sudo faber auth set`. Never ask for it, read it, or put it in a file, a command line or the chat |
