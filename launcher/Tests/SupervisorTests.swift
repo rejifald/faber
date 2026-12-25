@@ -127,13 +127,13 @@ private func request(_ path: URL, _ body: String) -> String? {
 /// Poll `list` until `ok` holds, for up to `seconds`: the supervisor learns of exits on its
 /// one-second tick.
 private func waitForList(_ path: URL, seconds: Double = 6, _ ok: ([VmRecord]) -> Bool) -> [VmRecord]? {
-    let deadline = Date().addingTimeInterval(seconds)
+    let deadline = MonotonicTime.now() + seconds
     var last: [VmRecord]?
     repeat {
         last = list(path)
         if let last, ok(last) { return last }
         usleep(200_000)
-    } while Date() < deadline
+    } while MonotonicTime.now() < deadline
     return last
 }
 
@@ -1145,8 +1145,8 @@ private func testAdoptionLoadsEveryMarkerFirst(_ t: Harness) {
                     == #"{"id":2,"reply":{"error":{"code":"slot_busy"}}}"#)
         if let l = l9 { close(l.fd) }
         l9 = nil
-        let deadline = Date().addingTimeInterval(6)
-        while pathExists(dirs.clones.appendingPathComponent("vm-2-gone")), Date() < deadline { usleep(200_000) }
+        let deadline = MonotonicTime.now() + 6
+        while pathExists(dirs.clones.appendingPathComponent("vm-2-gone")), MonotonicTime.now() < deadline { usleep(200_000) }
         t.check("once the unreadable marker is gone, the sweep takes the clones no live marker names",
                 !pathExists(dirs.clones.appendingPathComponent("vm-2-gone")) && !pathExists(dirs.clones.appendingPathComponent("vm-orphan")))
         t.check("... and keeps the one a live marker names", pathExists(dirs.clones.appendingPathComponent("vm-shared")))
