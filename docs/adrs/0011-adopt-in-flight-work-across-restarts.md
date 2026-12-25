@@ -144,8 +144,8 @@ claim that minted it:
 `org.faber.reserved-mib` is **load-bearing and not redundant**. It cannot be
 recovered by inspecting the container, because the reservation and the applied
 ceiling are deliberately different numbers: a claim is charged `own_runner +
-own_dind` (`src/limiter.rs`) while the container is *started* with the cohort
-peer-max limits (`src/limiter.rs`). Reading `--memory` back off the container
+own_dind` (`src/learner.rs`) while the container is *started* with the cohort
+peer-max limits (`src/learner.rs`). Reading `--memory` back off the container
 would over-charge the rebuilt ledger and collapse concurrency.
 
 `org.faber.serves` is the other one that had to be there. Without it an adopted

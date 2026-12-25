@@ -12,7 +12,8 @@ owner: rejifald
 
 accepted (2026-09-17). The configuration surface is `CpuMode`, `CpuConfig` and
 `HardCeiling` (`src/config.rs`); the measurement is `CpuUsage` and `RunReport`'s
-CPU fields (`src/docker.rs`); admission and learning live in `src/limiter.rs`.
+CPU fields (`src/docker.rs`); admission lives in `src/limiter.rs` and
+learning in `src/learner.rs`.
 
 Supersedes the "CPU is compressible" premise in
 [guide/autolimiter.md](../../guide/autolimiter.md), amended alongside this ADR.

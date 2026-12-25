@@ -77,13 +77,13 @@ prints each launch's reservation and limit, to the outcome lines by job id.
 ### The debit is the worst peak, and the worst peak follows the budget
 
 - A class's cap is the highest of its last 20 peaks × `margin` 1.4, both defaults
-  (`cap_from`, `src/limiter.rs`). Under `reserve = "max"` the ledger debits that cap,
+  (`cap_from`, `src/learner.rs`). Under `reserve = "max"` the ledger debits that cap,
   plus what the runner's own services hold.
 - A learned cap is held at the profiling ceiling, `profiling_cap_mib` per container. A
   class that has outgrown it, by an OOM or by a peak above it, may grow up to
   `escalation_frac` of the budget, runner and dind together
   ([ADR-0053](0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md); `apply_want`,
-  `src/limiter.rs`).
+  `src/learner.rs`).
 
 So a class that wants more than that bound is held at it, and its cap rises when the
 budget does. During the week the host's Linux VM was made larger, and its budget went
@@ -228,7 +228,7 @@ reservation = min(cap, p90(window) × 1.1)      per container
 ```
 
 `p90` is the nearest-rank 90th percentile of the class's rolling window, computed as
-`p75` is (`src/limiter.rs`).
+`p75` is (`src/learner.rs`).
 
 - **The rest of the reservation is ADR-0033 §1's.** It equals the cap while the window
   is not full, while it holds a censored sample, and while the class is pinned. Gate 1,
@@ -239,7 +239,7 @@ reservation = min(cap, p90(window) × 1.1)      per container
   fallback to max with its doubling cool-off, and a host OOM kept out of the learner.
   Each is tested against `"p75"` by name today (`ReserveMode::P75`, in
   `src/reserve.rs`, `src/limiter.rs` and `src/reconcile.rs`), and the shadow figures
-  are p75's alone (`p75_reservation`, `src/limiter.rs`), so the member is added at
+  are p75's alone (`p75_reservation`, `src/learner.rs`), so the member is added at
   each.
 - **`"p75"` is unchanged.** A host that runs it keeps its formula. The two members
   multiply differently: `"p75"` by `margin`, which an operator can change, and

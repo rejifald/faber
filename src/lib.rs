@@ -39,6 +39,7 @@ pub mod image;
 pub mod instance;
 pub mod job_start;
 pub mod jobs_view;
+pub mod learner;
 pub mod limiter;
 pub mod lock;
 pub mod logline;
