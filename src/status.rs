@@ -197,7 +197,12 @@ fn vm_lines(vm: &serde_json::Value) -> Vec<String> {
         .and_then(|v| v.as_str())
         .filter(|s| *s != "not_required")
     {
-        let mut line = format!("session  {}", field(session));
+        let state = match session {
+            "agent_down" => "agent down",
+            "no_account" => "no account",
+            other => other,
+        };
+        let mut line = format!("session  {}", field(state));
         if let Some(why) = vm.get("session_detail").and_then(|v| v.as_str()) {
             line.push_str(&format!(" · {}", field(why)));
         }
@@ -534,11 +539,7 @@ fn render(
             "  {:>10}  {:<11}  {}",
             ago(now, f.ts_ms),
             f.result.as_deref().unwrap_or("?"),
-            field(
-                &f.label
-                    .clone()
-                    .unwrap_or_else(|| format!("{} job {}", f.repo, f.job_id))
-            ),
+            field(&failed_what(f)),
         ));
         out.push(format!("{INDENT}{}", detail(f)));
         if let Some(cause) = &f.cause {
@@ -546,6 +547,23 @@ fn render(
         }
     }
     out.join("\n")
+}
+
+/// What a failed run is listed as: its job's label, or the job by id. A runner
+/// faber stopped at job start without finding its job (#103) is listed as the
+/// runner, job unknown: `job_id` is then the job it was minted for, which ran on
+/// another runner and did not fail here.
+fn failed_what(f: &Entry) -> String {
+    let Some(ran) = f.ran().job_id() else {
+        return format!(
+            "{} · runner {} · job unknown",
+            f.repo,
+            f.runner.as_deref().unwrap_or("?")
+        );
+    };
+    f.label
+        .clone()
+        .unwrap_or_else(|| format!("{} job {ran}", f.repo))
 }
 
 /// The one-line context under a failed run: what faber minted for it, which
@@ -641,6 +659,7 @@ mod tests {
             repo: "o/r".to_string(),
             job_id: 1,
             run_id: None,
+            run_attempt: None,
             event: None,
             dind: None,
             actor: None,
@@ -666,6 +685,7 @@ mod tests {
             until_ms: None,
             armed_ms: None,
             services: None,
+            job_unknown: None,
         }
     }
 
@@ -711,6 +731,57 @@ mod tests {
             .map(|f| f.result.clone().unwrap())
             .collect();
         assert_eq!(results, vec!["failure", "infra_error"], "newest first");
+    }
+
+    /// #103: a runner faber stopped at job start without finding its job is
+    /// listed as the runner, job unknown. Its `job_id` is the job it was minted
+    /// for, which ran on another runner, so naming that job would show a job as
+    /// failed that never failed here.
+    #[test]
+    fn a_failure_with_its_job_unknown_is_listed_as_the_runner() {
+        let unknown = Entry {
+            job_id: 7,
+            runner: Some("faber-7-1000".to_string()),
+            job_unknown: Some(true),
+            ..outcome("failure", 20)
+        };
+        let named = Entry {
+            job_id: 8,
+            runner: Some("faber-8-2000".to_string()),
+            label: Some("o/r · ci · build".to_string()),
+            ..outcome("failure", 10)
+        };
+        let s = summarize(vec![named, unknown], None, 0);
+        assert_eq!(s.failures.len(), 2, "still a failure, still counted");
+        let text = render(&s, None, "audit.jsonl", &opts(false), 30);
+        assert!(
+            text.contains("failure      o/r · runner faber-7-1000 · job unknown\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("o/r job 7"),
+            "never as its minted-for job: {text}"
+        );
+        assert!(
+            text.contains("o/r · ci · build"),
+            "a found job keeps its label: {text}"
+        );
+    }
+
+    /// A failure with no label whose runner ran a sibling is listed as the job
+    /// that ran, never as the job its runner was minted for.
+    #[test]
+    fn an_unlabelled_failure_names_the_job_that_ran() {
+        let crossed = Entry {
+            job_id: 7,
+            executed_job_id: Some(9),
+            runner: Some("faber-7-1000".to_string()),
+            ..outcome("failure", 20)
+        };
+        let s = summarize(vec![crossed], None, 0);
+        let text = render(&s, None, "audit.jsonl", &opts(false), 30);
+        assert!(text.contains("o/r job 9"), "{text}");
+        assert!(!text.contains("o/r job 7"), "{text}");
     }
 
     #[test]
@@ -994,6 +1065,18 @@ mod tests {
                 "\nsession  down · log _faber_mac in: the supervisor's socket is not there\n"
             ),
             "{down}"
+        );
+        // #95: a logged-in session whose agent is down, in words of its own.
+        let agent = at(serde_json::json!({
+            "wall": "open", "session": "agent_down",
+            "session_detail": "_faber_mac is logged in, but its VM supervisor does not answer",
+        }));
+        assert!(
+            agent.contains(
+                "\nsession  agent down · _faber_mac is logged in, but its VM supervisor does \
+                 not answer\n"
+            ),
+            "{agent}"
         );
         // ADR-0049 §7: a golden image's standing, and what to do about it.
         let golden = at(serde_json::json!({

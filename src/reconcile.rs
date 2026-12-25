@@ -21,6 +21,10 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::attribution::{
+    self, harvest_executed, job_label, names_in, taken_by, EndedRunner, ExecutedJob, Harvest,
+    RanJob, RunEnd, EXECUTED_TTL,
+};
 use crate::audit::{now_ms, Audit, OutcomeReplay, Record};
 use crate::authorship::{self, Deferred};
 use crate::backend::{match_profile, Backend, Profile};
@@ -35,12 +39,13 @@ use crate::footprint::{Footprint, JobTimes, Timeline};
 use crate::gate::{
     self, BypassClass, Code, JobContext, OnBypass, RefuseReason, SkipReason, Verdict,
 };
-use crate::github::{Github, GithubError, Job, Runner, Step, WorkflowRun};
+use crate::github::{Github, GithubError, Job, Runner, Step, WorkflowRun, ACTIVE_STATUSES};
 use crate::host;
 use crate::image::{VariantCache, VariantDisk};
 use crate::instance::{self, PeerView, Peers};
 use crate::limiter::{
-    class_key, fmt_cores, Limiter, LimiterView, Pause, Rank, Reservation, VmRun, WaitView,
+    class_key, fmt_cores, replayed_sample, Limiter, LimiterView, Pause, Rank, Reservation, VmRun,
+    WaitView,
 };
 use crate::needs;
 use crate::parking::{Parked, Parking, NOT_PARKED};
@@ -50,10 +55,15 @@ use crate::retry::{
 };
 use crate::runner_retirement::{self, Candidate, Change, Retirements};
 
-/// Run-level statuses that may hide a job still waiting for a runner. A run goes
-/// `in_progress` the moment *any* job starts, so a self-hosted job queued under a
-/// running multi-job run is only found by scanning both.
-const ACTIVE_STATUSES: [&str; 2] = ["queued", "in_progress"];
+/// How long a job routed to a profile may sit `queued` with no decision recorded
+/// for it before the scan names it as a fault (`stale_queued`). Long enough that a
+/// healthy job (claimed, throttled, covered by a registered runner, refused) has
+/// always left a mark by then; short enough to be seen long before GitHub cancels
+/// the run after 24 h waiting for a runner.
+const STALE_QUEUED_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How many stale jobs the `stale_queued` fault names; the rest are counted.
+const STALE_QUEUED_NAMED: usize = 3;
 
 /// How many recent decisions the dashboard keeps in memory.
 const RECENT_CAP: usize = 50;
@@ -176,42 +186,10 @@ const IDLE_RECLAIM_GRACE: Duration = Duration::from_secs(120);
 /// until launchd's `ExitTimeOut` turned a graceful stop into a SIGKILL.
 const DRAIN_RECHECK: Duration = Duration::from_secs(15);
 
-// --- learning attribution ----------------------------------------------------
-//
-// A JIT runner is *not* job-pinned: faber mints it for a specific job, but GitHub
-// dispatches whichever queued job it likes to the freshly-registered runner. The
-// names come apart routinely — observed live, consecutive runs executed a job
-// other than the one their runner was named for. The autolimiter used to feed
-// each run's measured memory into the class of the job the runner was *minted*
-// for, so a lint class absorbed an E2E job's footprint and learned caps drifted far
-// above anything those jobs really use (a small job learned a runner peak of many
-// GiB). Inflated caps then trip the escalation guard and exhaust the
-// budget, which is what parks every other claim. Attribution therefore keys on
-// GitHub's own `job.runner_name`, harvested each discovery cycle.
-
-/// The job GitHub actually dispatched to one of faber's runners — enough to build
-/// the autolimiter's class key and human label for it.
-#[derive(Debug, Clone)]
-struct ExecutedJob {
-    job_id: u64,
-    workflow_id: u64,
-    workflow_name: Option<String>,
-    job_name: String,
-    /// When this mapping was harvested, so the map can be bounded by age.
-    seen_ms: u64,
-}
-
-/// How long a runner→job mapping is kept. Only needs to outlive one job (a runner
-/// takes exactly one), with slack for a long job plus its teardown.
-const EXECUTED_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-
-/// How many recently changed runs a direct runner→job lookup reads the jobs of,
-/// so a busy repo bounds what one miss costs in API calls.
-const EXECUTED_LOOKUP_RUNS: usize = 10;
-
-/// Clock slack on a direct lookup's "changed since admission" bound: GitHub's
-/// `updated_at` and this host's clock need not agree to the second.
-const EXECUTED_LOOKUP_SLACK: Duration = Duration::from_secs(60);
+/// How far back the job-start search's wide listing reads runs by creation
+/// time (ADR-0059 §2). A job can wait hours for a runner; a run older than
+/// this that is in neither active listing is not found.
+const WIDE_SEARCH_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a class stays in a repo's sizing cohort after it was last seen queued.
 ///
@@ -373,12 +351,15 @@ pub struct Config {
     /// The services a job may declare (ADR-0046 §2). Empty unless the operator
     /// wrote a `[services.*]` table, in which case provisioning is unchanged.
     pub services: crate::services::ServicesPolicy,
-    /// The pull-through mirror (`[mirror]`, docs/mirrors.md). `None` is the
+    /// The pull-through mirror (`[mirror]`, guide/mirrors.md). `None` is the
     /// feature off: no Docker call is made for it at all.
     pub mirror: Option<crate::mirror::MirrorPolicy>,
     /// The per-host VM layout (`[linux_vm]`, `[macos_vm]`, ADR-0051). The
     /// default is the layout before the keys existed.
     pub vm_layout: crate::config::VmLayout,
+    /// How long faber searches for the job a runner took, and how long the
+    /// runner's hook waits for the verdict (ADR-0059 §2). From `[gate]`.
+    pub job_start: crate::config::JobStartDeadlines,
 }
 
 impl Config {
@@ -556,9 +537,11 @@ pub struct OutcomeEvent {
     pub cause: Option<String>,
     /// The executed job's identity, in [`InflightView`]'s shapes, so the popover
     /// keys a finished job into the group it ran in. Copied from the claim when
-    /// the executed job is the minted one; otherwise read off the executed job by
-    /// the verdict fetch, with no PR, because the minted job's PR describes a
-    /// different job. Always in the JSON, `null` when unknown.
+    /// the executed job is the minted one; otherwise from the runner→job harvest,
+    /// which read it off the executed job's own run (the identity its in-flight
+    /// row showed), or, failing that, read off the executed job by the verdict
+    /// fetch, with no PR. Never the minted job's, which describes a different
+    /// job. Always in the JSON, `null` when unknown.
     pub pr: Option<u64>,
     pub branch: Option<String>,
     pub workflow: Option<String>,
@@ -813,6 +796,130 @@ struct Metrics {
     /// Kept out of auto-retry; seeded from the audit log, bounded by
     /// [`BYPASS_WINDOW`].
     killed: HashMap<u64, u64>,
+    /// Jobs refused when they started (ADR-0059 §6) → when. Not bypasses, and
+    /// never auto-retried; seeded from the audit log, bounded by
+    /// [`BYPASS_WINDOW`].
+    refused_at_start: HashMap<u64, u64>,
+    /// Recent refusals at job start, newest last. Bounded by
+    /// [`BYPASS_RECENT_CAP`].
+    recent_refused_at_start: VecDeque<JobStartView>,
+    /// The refusals at job start of the last week (ADR-0059 §4), found job or
+    /// not, by the repository and runner each is on. The record-once dedup,
+    /// and the source of the per-repository count the dashboard and the boot
+    /// note show. Seeded from the audit log at boot.
+    refusals_at_start: OncePerRunner,
+    /// The hook faults of the last week (ADR-0059 §2), by the repository and
+    /// runner each is on. The record-once dedup, and the source of the 7-day
+    /// count. Seeded from the audit log at boot.
+    hook_faults: OncePerRunner,
+    /// Recent hook faults, newest last. Bounded by [`BYPASS_RECENT_CAP`].
+    recent_hook_faults: VecDeque<JobStartView>,
+    /// Runners whose job faber stopped after its start, other than as a hook
+    /// fault (ADR-0059 §2), by repository and runner → when, and whether
+    /// faber's own record says it had allowed that job at its start. It keeps
+    /// auto-retry off the job, and bypass detection off a job faber allowed.
+    /// Seeded from the audit log at boot, and bounded by [`BYPASS_WINDOW`].
+    stopped_after_start: HashMap<(String, String), (u64, bool)>,
+    /// The allows faber delivered at a job-started hook within the last week
+    /// (`allowed` and `allowed_under_record` lines), by repository and runner →
+    /// when, and the allow. What bypass detection reads to tell a job faber
+    /// let past its hook from one it never judged, once the watch that
+    /// delivered the allow has ended. Seeded from the audit log at boot.
+    allowed_lines: HashMap<(String, String), (u64, crate::job_start::Passed)>,
+}
+
+/// What is on record of one runner, for one kind of fact about its job.
+#[derive(Debug)]
+struct RunnerRecord {
+    /// When it was first recorded: what a 7-day count goes by.
+    first_ms: u64,
+    /// Every audit `action` written for it so far.
+    actions: Vec<String>,
+}
+
+/// What [`OncePerRunner::note`] made of one report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Noted {
+    /// The runner's first: a fact to count and to write down.
+    First,
+    /// A fact already counted, and something faber had not yet said about
+    /// it: a line to write, and nothing to count.
+    NewAction,
+    /// Already written down as this: nothing to add.
+    Known,
+}
+
+/// A record-once memory for one kind of fact about a runner's job (ADR-0059
+/// §2): a hook fault, or a refusal at start.
+///
+/// A JIT runner takes one job, so the fact is one for its repository and
+/// runner however often it is reported: by every cycle of bypass detection
+/// that still sees the job, and by the watch the next process begins on the
+/// runner after a restart. The `action` of a report is what faber did or
+/// found this time, and each is written once: a hook fault only recorded on a
+/// host that records, then stopped by a later process that enforces, leaves
+/// both lines and counts once.
+///
+/// It is the week and nothing older: entries first recorded more than
+/// [`BYPASS_WINDOW`] ago are dropped whenever one is noted.
+#[derive(Debug, Default)]
+struct OncePerRunner(HashMap<(String, String), RunnerRecord>);
+
+impl OncePerRunner {
+    fn note(&mut self, repo: &str, runner: &str, action: &str, now: u64) -> Noted {
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        self.0
+            .retain(|_, r| now.saturating_sub(r.first_ms) <= window);
+        match self.0.entry((repo.to_string(), runner.to_string())) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(RunnerRecord {
+                    first_ms: now,
+                    actions: vec![action.to_string()],
+                });
+                Noted::First
+            }
+            std::collections::hash_map::Entry::Occupied(mut seen) => {
+                let actions = &mut seen.get_mut().actions;
+                if actions.iter().any(|a| a == action) {
+                    Noted::Known
+                } else {
+                    actions.push(action.to_string());
+                    Noted::NewAction
+                }
+            }
+        }
+    }
+
+    /// Read audit `lines` of this kind back, oldest first, as a boot does.
+    fn restore<'a>(&mut self, lines: impl Iterator<Item = &'a crate::audit::Entry>) {
+        for e in lines {
+            // Every line faber writes names the runner. One that does not can
+            // be matched to none, so it stays a fact of its own.
+            let runner = e
+                .runner
+                .clone()
+                .unwrap_or_else(|| format!("unnamed, at {}", e.ts_ms));
+            let action = e.action.as_deref().unwrap_or_default();
+            self.note(&e.repo, &runner, action, e.ts_ms);
+        }
+    }
+
+    /// The runners first recorded within [`BYPASS_WINDOW`] of `now`.
+    fn since(&self, now: u64) -> impl Iterator<Item = &(String, String)> {
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        self.0
+            .iter()
+            .filter(move |(_, r)| now.saturating_sub(r.first_ms) <= window)
+            .map(|(key, _)| key)
+    }
+
+    /// Whether `runner` on `repo` has a record, and one with `action` when
+    /// one is named.
+    fn has(&self, repo: &str, runner: &str, action: Option<&str>) -> bool {
+        self.0
+            .get(&(repo.to_string(), runner.to_string()))
+            .is_some_and(|r| action.is_none_or(|a| r.actions.iter().any(|x| x == a)))
+    }
 }
 
 /// The provision-throttle verdict for one job this cycle (bug-002).
@@ -1053,6 +1160,13 @@ impl Metrics {
         });
     }
 
+    /// Whether the scan has already made a decision about `job_id`: a recorded
+    /// verdict, or the provision throttle's state, which every job that reaches the
+    /// claim step (including one a registered runner covers) leaves behind.
+    fn has_decision(&self, job_id: u64) -> bool {
+        self.jobs.contains_key(&job_id)
+    }
+
     /// Fault transition gate. Returns `true` only when `failed` differs from the
     /// state already recorded for `key` (`scope/repo`), updating it as a side
     /// effect — so a fault records once when it starts and its recovery records
@@ -1198,6 +1312,109 @@ impl Metrics {
         true
     }
 
+    /// Remember that `job_id` was refused when it started, at `now`
+    /// (ADR-0059 §6).
+    fn note_refused_at_start(&mut self, job_id: u64, now: u64) {
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        self.refused_at_start
+            .retain(|_, ts| now.saturating_sub(*ts) <= window);
+        self.refused_at_start.insert(job_id, now);
+    }
+
+    /// Refusals at job start within [`BYPASS_WINDOW`] of `now`, per
+    /// repository: one for each runner.
+    fn refusals_at_start_since(&self, now: u64) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for (repo, _) in self.refusals_at_start.since(now) {
+            *out.entry(repo.clone()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    /// Record-once gate for a hook fault ([`OncePerRunner`]). `action` is what
+    /// faber did about it this time.
+    fn note_hook_fault(&mut self, repo: &str, runner: &str, action: &str, now: u64) -> Noted {
+        self.hook_faults.note(repo, runner, action, now)
+    }
+
+    /// Hook faults first recorded within [`BYPASS_WINDOW`] of `now`: one for
+    /// each runner.
+    fn hook_faults_since(&self, now: u64) -> usize {
+        self.hook_faults.since(now).count()
+    }
+
+    /// Remember that faber stopped the job on `runner` after its start, and
+    /// whether its own record says it had allowed that job at its start.
+    fn note_stopped_after_start(
+        &mut self,
+        repo: &str,
+        runner: &str,
+        allowed_at_start: bool,
+        now: u64,
+    ) {
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        self.stopped_after_start
+            .retain(|_, (ts, _)| now.saturating_sub(*ts) <= window);
+        self.stopped_after_start.insert(
+            (repo.to_string(), runner.to_string()),
+            (now, allowed_at_start),
+        );
+    }
+
+    /// Remember an allow faber delivered to the hook on `runner`.
+    fn note_allowed_line(
+        &mut self,
+        repo: &str,
+        runner: &str,
+        passed: crate::job_start::Passed,
+        now: u64,
+    ) {
+        if !matches!(passed, crate::job_start::Passed::Allowed { .. }) {
+            return;
+        }
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        self.allowed_lines
+            .retain(|_, (ts, _)| now.saturating_sub(*ts) <= window);
+        self.allowed_lines
+            .insert((repo.to_string(), runner.to_string()), (now, passed));
+    }
+
+    /// Read the week's job-start records back from audit `entries`, as a boot
+    /// does (ADR-0059). Refusals at start stay out of bypass detection and
+    /// auto-retry across a restart. Refusals and hook faults stay counted,
+    /// once for each runner, and the process that adopts a runner does not
+    /// record again what the log already holds. A job faber stopped after its
+    /// start stays out of auto-retry, and out of bypass detection where faber
+    /// had allowed it.
+    fn restore_job_start(&mut self, entries: &[crate::audit::Entry]) {
+        for e in replayed_scope(entries, "refused_at_start") {
+            if e.job_id != 0 {
+                self.refused_at_start.insert(e.job_id, e.ts_ms);
+            }
+        }
+        self.refusals_at_start
+            .restore(replayed_scope(entries, "refused_at_start"));
+        self.hook_faults
+            .restore(replayed_scope(entries, "hook_fault"));
+        for e in entries.iter().filter(|e| e.kind == crate::audit::JOB_START) {
+            let (Some(action), Some(runner)) = (e.action.as_deref(), e.runner.clone()) else {
+                continue;
+            };
+            if let Some(passed) =
+                crate::job_start::Passed::read(action, e.run_id.zip(e.run_attempt))
+            {
+                if matches!(passed, crate::job_start::Passed::Allowed { .. }) {
+                    self.allowed_lines
+                        .insert((e.repo.clone(), runner), (e.ts_ms, passed));
+                }
+            }
+        }
+        for (repo, runner, ts_ms, allowed_at_start) in replayed_stops_after_start(entries) {
+            self.stopped_after_start
+                .insert((repo, runner), (ts_ms, allowed_at_start));
+        }
+    }
+
     /// Remember that `job_id`'s runner was force-killed at `now`.
     fn note_killed(&mut self, job_id: u64, now: u64) {
         let window = BYPASS_WINDOW.as_millis() as u64;
@@ -1228,35 +1445,76 @@ pub struct MissingImageView {
     pub cause: String,
 }
 
-/// A Docker profile whose image faber would pull from a Docker Hub user namespace
-/// only because `[host] pull_unqualified_images` is unstated (#156). A warning
-/// only: nothing about admission or health changes while it stands.
+/// A Docker image that would be pulled from a Docker Hub user namespace: a
+/// profile's own image only because `[host] pull_unqualified_images` is unstated
+/// (#156), or a dind sidecar or probe image that Docker pulls itself unless the
+/// key says `true`. A warning only: nothing about admission or health changes
+/// while it stands.
 #[derive(Debug, Clone, Serialize)]
 pub struct UnqualifiedImageView {
+    /// The profile, or empty for the autolimit probe image.
     pub profile: String,
+    /// Which setting holds it: `image`, `dind_image` or `probe_image`.
+    pub field: &'static str,
     pub image: String,
     /// What the risk is and how to settle it, as boot logs it.
     pub message: String,
 }
 
-/// The profiles [`UnqualifiedImageView`] lists. Boot warns about each, on the
+/// The images [`UnqualifiedImageView`] lists. Boot warns about each, on the
 /// terms of [`cpu_unstated_warning`]: the old behaviour stands, and says so.
-fn unqualified_images(profiles: &[Profile], host: &HostPolicy) -> Vec<UnqualifiedImageView> {
-    profiles
+fn unqualified_images(
+    profiles: &[Profile],
+    host: &HostPolicy,
+    probe_image: &str,
+) -> Vec<UnqualifiedImageView> {
+    use crate::profile_image::{docker_pull_risk, docker_pull_warning};
+    let setting = host.pull_unqualified_images;
+    let mut out = Vec::new();
+    for p in profiles {
+        let Backend::Docker(d) = &p.backend else {
+            continue;
+        };
+        if crate::profile_image::unstated_risk(&d.image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "image",
+                image: d.image.clone(),
+                message: crate::profile_image::unstated_warning(&p.name, &d.image),
+            });
+        }
+        // A denied profile never runs its dind image.
+        if d.dind.granted() && docker_pull_risk(&d.dind_image, setting) {
+            out.push(UnqualifiedImageView {
+                profile: p.name.clone(),
+                field: "dind_image",
+                image: d.dind_image.clone(),
+                message: docker_pull_warning(
+                    &format!("profile {}", p.name),
+                    "dind_image",
+                    &d.dind_image,
+                    setting,
+                ),
+            });
+        }
+    }
+    let any_docker = profiles
         .iter()
-        .filter_map(|p| match &p.backend {
-            Backend::Docker(d)
-                if crate::profile_image::unstated_risk(&d.image, host.pull_unqualified_images) =>
-            {
-                Some(UnqualifiedImageView {
-                    profile: p.name.clone(),
-                    image: d.image.clone(),
-                    message: crate::profile_image::unstated_warning(&p.name, &d.image),
-                })
-            }
-            _ => None,
-        })
-        .collect()
+        .any(|p| matches!(p.backend, Backend::Docker(_)));
+    if any_docker && docker_pull_risk(probe_image, setting) {
+        out.push(UnqualifiedImageView {
+            profile: String::new(),
+            field: "probe_image",
+            image: probe_image.to_string(),
+            message: docker_pull_warning(
+                "the autolimit probes and cache scans",
+                "[autolimit] probe_image",
+                probe_image,
+                setting,
+            ),
+        });
+    }
+    out
 }
 
 /// A profile whose runner GitHub has announced it will retire (#64). A warning
@@ -1324,9 +1582,21 @@ pub struct StepView {
 /// it's been running, whether its runner has spun up yet (`admitted`), and the
 /// live step it's on. `profile` (the executor) is kept for tooling but demoted
 /// in the UI.
+///
+/// The identity and the step are the job that **occupies the slot**: the one
+/// GitHub handed this claim's runner. A JIT runner is not pinned to the job it
+/// was minted for, so that is often a sibling, while the minted job runs on
+/// another runner or another host. Until the runner holds a job, the row names
+/// the job it was minted for.
 #[derive(Debug, Serialize)]
 pub struct InflightView {
+    /// The job in the slot: the runner's job once it holds one, else the job
+    /// the claim was minted for.
     pub job_id: u64,
+    /// The job the claim was minted for, when the runner was handed another
+    /// one; `null` otherwise. Always in the JSON. Stable over the row's life, so
+    /// `minted_for ?? job_id` keys a row even as its job changes.
+    pub minted_for: Option<u64>,
     pub profile: String,
     pub repo: String,
     /// PR number when the run belongs to a same-repo PR; else `None` (fork PRs
@@ -1371,10 +1641,11 @@ pub enum JobPhase {
     /// Admitted, but its runner has not been seen working yet: still booting,
     /// registering, or online and idle, waiting for GitHub to hand it a job.
     Starting,
-    /// Its runner has been seen executing a job: the claim's own job, started on
-    /// one of this host's runners, or a sibling GitHub handed the runner instead
-    /// (JIT runners are not job-pinned). Latched, so it stays here between steps
-    /// and between jobs.
+    /// Its runner has been seen executing a job: the claim's own job, or a
+    /// sibling GitHub handed the runner instead (JIT runners are not job-pinned).
+    /// The claim's own job running on another runner, here or on a peer, is not
+    /// this claim's runner working. Latched, so it stays here between steps and
+    /// between jobs.
     Running,
     /// Admitted and started (or not), but its containers are paused (ADR-0032).
     Frozen,
@@ -1387,6 +1658,34 @@ impl JobPhase {
             (true, true, _) => JobPhase::Frozen,
             (true, false, true) => JobPhase::Running,
             (true, false, false) => JobPhase::Starting,
+        }
+    }
+}
+
+/// The sibling job a claim's runner was handed instead of the one it was minted
+/// for, as an in-flight row names it. Read off the runner→job harvest
+/// ([`ExecutedJob`]), which records it from the run it was found in, so naming it
+/// costs no request. Display data only: the claim is still reconciled against its
+/// own job ([`reconcile_claims`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Occupant {
+    job_id: u64,
+    pr: Option<u64>,
+    branch: Option<String>,
+    workflow: Option<String>,
+    job_name: String,
+    event: String,
+}
+
+impl Occupant {
+    fn of(e: &ExecutedJob) -> Self {
+        Occupant {
+            job_id: e.job_id,
+            pr: e.pr,
+            branch: e.branch.clone(),
+            workflow: e.workflow_name.clone(),
+            job_name: e.job_name.clone(),
+            event: e.event.clone(),
         }
     }
 }
@@ -1409,11 +1708,18 @@ struct Claim {
     event: String,
     /// When faber claimed the job (ms), for the dashboard's elapsed readout.
     started_ms: u64,
-    /// The live step the job is on, refreshed by [`reconcile_claims`] for admitted
-    /// claims from the per-job GitHub poll. A small cell shared with `view`, kept
-    /// out of the big `inflight` lock so the reconciler can update it after its
-    /// (awaited) job fetch without re-locking the map.
+    /// The live step of the job this claim's runner holds, refreshed by
+    /// [`reconcile_claims`] for admitted claims from the per-job GitHub poll: the
+    /// claim's own job when the runner holds it, the [`Occupant`]'s when it was
+    /// handed a sibling, and none while it holds no job. A small cell shared with
+    /// `view`, kept out of the big `inflight` lock so the reconciler can update it
+    /// after its (awaited) job fetch without re-locking the map.
     step: Arc<std::sync::Mutex<Option<StepView>>>,
+    /// The sibling job GitHub handed this claim's runner, once [`reconcile_claims`]
+    /// has seen it; `None` while the runner holds its own job or none. Latched: a
+    /// JIT runner takes one job, so a later miss in the harvest (its TTL) clears
+    /// nothing. A small shared cell like `step`.
+    occupant: Arc<std::sync::Mutex<Option<Occupant>>>,
     /// Latched true by [`reconcile_claims`] the first time this claim's runner is
     /// seen working: GitHub reports the claim's own job past `queued` on one of
     /// this host's runners, or the runner itself reads [`RunnerLife::Busy`] —
@@ -1571,6 +1877,25 @@ pub struct BypassView {
     pub verdict: String,
 }
 
+/// A job the gate stopped when it started, or a hook fault (ADR-0059): the
+/// job, the runner it was handed, and the job that runner was minted for.
+#[derive(Debug, Clone, Serialize)]
+pub struct JobStartView {
+    pub ts_ms: u64,
+    pub repo: String,
+    /// The run and job, when faber found them (0 when it did not).
+    pub run_id: u64,
+    pub job_id: u64,
+    pub job_name: String,
+    pub workflow: String,
+    pub runner: String,
+    pub minted_for: u64,
+    /// The reason word the hook printed, or what the fault was.
+    pub reason: String,
+    /// The gate's verdict label, when faber judged the job.
+    pub verdict: String,
+}
+
 /// A runner this host minted, remembered so bypass detection can tell its own
 /// runners from a peer's (ADR-0030). A peer's `faber-*` runner is the peer's to
 /// judge: by name it is indistinguishable, so only this record says "ours".
@@ -1631,6 +1956,16 @@ pub struct StateView {
     /// Trust-class bypasses in the last 7 days. With `gate.on_bypass` at `record`
     /// a non-zero count is the dashboard's "enforcement off" line.
     pub trust_bypasses_7d: usize,
+    /// Recent jobs refused when they started, newest first (ADR-0059 §6): not
+    /// bypasses, and recorded per repository.
+    pub refused_at_start: Vec<JobStartView>,
+    /// Recent hook faults, newest first (ADR-0059 §2): a job in progress with
+    /// no waiting hook.
+    pub hook_faults: Vec<JobStartView>,
+    /// Hook faults in the last 7 days.
+    pub hook_faults_7d: usize,
+    /// Jobs refused at start in the last 7 days, per repository (ADR-0059 §4).
+    pub refused_at_start_7d: BTreeMap<String, usize>,
     /// Repos whose minting is held (ADR-0030), each with its reason, who set it
     /// and since when. Cleared only by the operator.
     pub repo_holds: Vec<RepoHold>,
@@ -1691,7 +2026,7 @@ pub struct StateView {
     /// Each git mirror's size, last refresh and last refresh error (ADR-0035 §5).
     /// Empty with mirrors off. Additive: older clients ignore it.
     pub git_mirrors: Vec<crate::git_mirror::MirrorView>,
-    /// The pull-through mirror's state and its attention rows (docs/mirrors.md).
+    /// The pull-through mirror's state and its attention rows (guide/mirrors.md).
     /// `null` with `[mirror]` absent. Additive: older clients ignore it.
     pub mirror: Option<crate::mirror::MirrorView>,
     /// The GitHub credential (ADR-0027): whether it is usable, whose it is, when
@@ -1714,6 +2049,12 @@ pub struct StateView {
     /// a-warning-that-does-not-stop-jobs-can-be-dismissed, ADR-0064 §3). Filled
     /// in by the web layer like `trust_changes`. Additive: older clients ignore it.
     pub attention: crate::attention::AttentionView,
+    /// Speed-up hints: a faster way to run jobs that this host has and leaves
+    /// off, with what the step it shortens costs here (ADR
+    /// faber-says-when-a-faster-way-to-run-jobs-is-off). Empty with nothing to
+    /// gain. Filled in by the web layer like `notices`. Additive: older clients
+    /// ignore it.
+    pub hints: Vec<crate::hints::Hint>,
 }
 
 /// One standing condition of this boot, for a dashboard banner (ADR-0025).
@@ -1778,11 +2119,11 @@ pub struct Orchestrator {
     /// [`Orchestrator::record_outcome`] and [`Orchestrator::record_freeze`], and
     /// rebuilt from the log at startup. Read by [`reconcile_retries`].
     ends: Mutex<EndLedger>,
-    /// Runner name → the job GitHub actually dispatched to it, harvested from the
+    /// Runner → the job GitHub actually dispatched to it, harvested from the
     /// discovery scan (a job carries its `runner_name` from the moment it starts).
     /// The autolimiter's per-class learning keys on this, not on the job the runner
     /// was minted for — see [`ExecutedJob`].
-    executed: Mutex<HashMap<String, ExecutedJob>>,
+    executed: Mutex<Harvest>,
     /// repo → profile index → class → when that class was last seen queued.
     ///
     /// The classes a runner minted for that profile could be handed. Accumulated
@@ -1826,6 +2167,18 @@ pub struct Orchestrator {
     /// Repos whose cache volume an enforced trust bypass condemned, still to be
     /// deleted once nothing mounts it (ADR-0030).
     cache_purges: std::sync::Mutex<BTreeSet<String>>,
+    /// Enforced trust bypasses whose runner faber failed to kill, by runner name,
+    /// tried again every cycle until the runner is gone (ADR-0059 §4). A runner
+    /// whose kill failed is still executing a job the gate refuses.
+    kill_retries: std::sync::Mutex<BTreeMap<String, (BypassView, bool)>>,
+    /// The runners whose job faber judges when it starts (ADR-0059 §2), by
+    /// the name each registered with GitHub. Written at mint and adoption; a
+    /// watch leaves once its container is gone or its job was allowed.
+    job_starts: std::sync::Mutex<HashMap<String, crate::job_start::Watch>>,
+    /// Runners faber stopped at job start, or over a hook fault → when. What
+    /// ran on them taught the learner nothing (ADR-0059 §6). Bounded by
+    /// [`EXECUTED_TTL`].
+    stopped_runners: std::sync::Mutex<HashMap<String, u64>>,
     /// Which Docker profiles' own images are confirmed missing from this host
     /// (#63). Refreshed once a cycle by [`reconcile_profile_images`]; read by every
     /// claim about to mint, so the check costs one inspect per profile per cycle
@@ -1883,6 +2236,19 @@ const REJECTED_RETRY_MS: u64 = 10 * 60 * 1000;
 /// the hourly probe into a burst.
 const PROBE_REPOS: usize = 50;
 
+/// Write the limiter's queued `machine` events (a pressure change, a swap hold
+/// starting or ending) to the audit log, once per machine tick.
+async fn machine_audit_loop(limiter: Arc<crate::limiter::Limiter>, audit: Audit) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        for event in limiter.take_machine_events() {
+            if let Err(e) = audit.append(&Record::machine(&event)).await {
+                warn!("audit append failed: {e}");
+            }
+        }
+    }
+}
+
 impl Orchestrator {
     /// Build the orchestrator for the account `owner` and open the audit log.
     ///
@@ -1910,10 +2276,21 @@ impl Orchestrator {
         // Read before the VM is probed, so the first budget is already planned
         // within the machine's share (ADR-0021 §2b).
         limiter.set_machine_share(cfg.host.machine_share());
+        limiter.set_light_extras(cfg.host.light_extras_under_hold());
         limiter.set_runs_macos_vms(
             cfg.profiles
                 .iter()
                 .any(|p| matches!(p.backend, Backend::MacosVm(_))),
+        );
+        limiter.set_largest_macos_profile_mib(
+            cfg.profiles
+                .iter()
+                .filter_map(|p| match &p.backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    Backend::Docker(_) => None,
+                })
+                .max()
+                .unwrap_or(0),
         );
         limiter.set_vm_layout(cfg.vm_layout);
         limiter.prime_machine().await;
@@ -1954,7 +2331,7 @@ impl Orchestrator {
             if let Some(msg) = dind_label_rule_warning(&cfg.profiles, &cfg.host) {
                 warn!("{msg}");
             }
-            for u in unqualified_images(&cfg.profiles, &cfg.host) {
+            for u in unqualified_images(&cfg.profiles, &cfg.host, &cfg.autolimit.probe_image) {
                 warn!("{}", u.message);
             }
             // ADR-0021 §3: the co-tenants' peak from before the restart, so a
@@ -1977,6 +2354,7 @@ impl Orchestrator {
             warn!("{msg}");
         }
         tokio::spawn(limiter.clone().machine_loop());
+        tokio::spawn(machine_audit_loop(limiter.clone(), audit.clone()));
 
         // ADR-0035: the git mirrors, when a docker profile asks for them. The
         // refresh runs on the first such profile's runner image, which has git
@@ -2044,6 +2422,15 @@ impl Orchestrator {
         for (job_id, ts) in replayed_kills(&week) {
             metrics.killed.insert(job_id, ts);
         }
+        // ADR-0059: what the job-start check recorded this week, so that it
+        // is counted and loud after a restart and not recorded again.
+        metrics.restore_job_start(&week);
+        if let Some(msg) = refused_at_start_note(&metrics.refusals_at_start_since(now_ms())) {
+            warn!("{msg}");
+        }
+        if let Some(msg) = hook_fault_warning(metrics.hook_faults_since(now_ms())) {
+            warn!("{msg}");
+        }
         metrics.restore_open_faults(&week);
         let on_bypass = cfg
             .profiles
@@ -2101,6 +2488,9 @@ impl Orchestrator {
             minted: std::sync::Mutex::new(HashMap::new()),
             repo_holds: std::sync::Mutex::new(repo_holds),
             cache_purges: std::sync::Mutex::new(cache_purges),
+            kill_retries: std::sync::Mutex::new(BTreeMap::new()),
+            job_starts: std::sync::Mutex::new(HashMap::new()),
+            stopped_runners: std::sync::Mutex::new(HashMap::new()),
             profile_images: std::sync::Mutex::new(ProfileImages::default()),
             retirements: std::sync::Mutex::new(Retirements::default()),
             verdicts_running: Arc::new(AtomicBool::new(false)),
@@ -2115,67 +2505,120 @@ impl Orchestrator {
 
     // --- learning attribution ----------------------------------------------
 
-    /// Record which job GitHub dispatched to each of faber's runners, from the jobs
-    /// this cycle's discovery scan already fetched.
-    async fn harvest_executed(&self, runs: &[(WorkflowRun, Vec<Job>)], now: u64) {
-        harvest_executed(&mut *self.executed.lock().await, runs, now);
+    /// Record which job GitHub dispatched to each of faber's runners on `repo`, from
+    /// the jobs this cycle's discovery scan already fetched.
+    async fn harvest_executed(&self, repo: &str, runs: &[(WorkflowRun, Vec<Job>)], now: u64) {
+        harvest_executed(&mut *self.executed.lock().await, repo, runs, now);
     }
 
-    /// The class a finished runner's measurements belong to: the job GitHub actually
-    /// dispatched to it. `None` when that is unknown — the run is then kept out of
-    /// the learner entirely rather than attributed to a guess.
+    /// Settle and record a run that has ended: ask which job ran on its runner
+    /// ([`attribution::ran_job`]), teach the learner what the run may teach, and
+    /// write the outcome. Every path ends here, so a fresh run and an adopted one,
+    /// in a container or a macOS VM, name their job the same way.
     ///
-    /// The map is fed by the discovery scan, which a short job can beat: a runner
-    /// that took a job and exited between two scans is not in it yet, and a run
-    /// that went from queued to completed in that gap never reaches the scan at
-    /// all (it lists active runs only). So a miss asks GitHub itself, once, over
-    /// the runs that changed since `since_ms` (the runner's admission).
-    async fn executed_class(&self, repo: &str, runner: &str, since_ms: u64) -> Option<Attribution> {
-        if let Some(found) = executed_class(&*self.executed.lock().await, repo, runner) {
-            return Some(found);
-        }
-        let runs = match self.runs_changed_since(repo, since_ms).await {
-            Ok(runs) => runs,
-            Err(e) => {
-                warn!("runner {runner}: cannot ask GitHub which job it ran: {e}");
-                return None;
+    /// `run` comes as its claim knows it: naming the minted job, under the claim's
+    /// label and with no class. `since_ms` is when the runner could first have
+    /// taken a job.
+    async fn conclude(
+        self: &Arc<Self>,
+        run: Finished<'_>,
+        learns: Learns,
+        since_ms: u64,
+        report: &RunReport,
+    ) {
+        let stopped = self.was_stopped_at_start(run.runner);
+        let runner = EndedRunner {
+            repo: run.repo,
+            name: run.runner,
+            minted_for: run.ran.minted_for(),
+            since_ms,
+        };
+        let end = RunEnd::of(report, stopped);
+        let ran = attribution::ran_job(&self.gh, &self.executed, runner, end).await;
+        let class = learns_from(report, stopped)
+            .then(|| self.learn(run.runner, &ran, learns, report))
+            .flatten();
+        let label = ran.label(run.label);
+        self.record_outcome(
+            Finished {
+                // The claim's run names the job the runner was minted for only.
+                run_id: run.run_id.filter(|_| ran.other().is_none()),
+                class: class.as_deref(),
+                label: label.as_deref(),
+                ran,
+                ..run
+            },
+            report,
+        )
+        .await;
+    }
+
+    /// Teach the learner what a run that finished its job may teach it, and return
+    /// the class it was taught into. That class is the job's that ran, not the one
+    /// the runner was minted for. Unknown ⇒ don't guess: an unattributable sample
+    /// would poison a class.
+    fn learn(
+        &self,
+        runner: &str,
+        ran: &RanJob,
+        learns: Learns,
+        report: &RunReport,
+    ) -> Option<String> {
+        let class = ran.class()?;
+        let oom = report.oom_runner || report.oom_dind;
+        let kill_only;
+        let sample = match learns {
+            Learns::Nothing => return None,
+            Learns::WholeRun { dind, capped_mib } => {
+                // Cohort sizing covers every class seen queued in this repo within
+                // COHORT_TTL, so a shortfall here means the class had never been
+                // seen at all — a brand-new job name, or one dormant longer than
+                // the TTL. Name it: it is exactly what an otherwise-inexplicable
+                // OOM looks like from the job log's side.
+                let wanted = self.limiter.reservation_for(&class.key, dind).mib;
+                if ran.other().is_some() && wanted > capped_mib {
+                    warn!(
+                        "runner {runner} ran a job whose class wants {wanted} MiB in containers \
+                         capped at {capped_mib} MiB — that class was not in this repo's sizing \
+                         cohort when the runner launched (oom_runner={} oom_dind={})",
+                        report.oom_runner, report.oom_dind
+                    );
+                }
+                report
+            }
+            Learns::KillOnly if !oom => return None,
+            Learns::KillOnly => {
+                warn!(
+                    "adopted runner {runner} was OOM-killed — bumping class {} on the kill alone \
+                     (its peak predates the adoption and is not learnable)",
+                    class.key
+                );
+                // Peaks stripped, OOM kept: `sample_for` then yields a censored
+                // sample, which is exactly "may widen, never narrow" without the
+                // learner needing to know about adoption. CPU goes too: whatever
+                // this process sampled covers only the part of the run after
+                // adoption, and a partial window can narrow a share.
+                kill_only = RunReport {
+                    runner_peak_mib: None,
+                    dind_peak_mib: None,
+                    runner_cpu: None,
+                    dind_cpu: None,
+                    ..report.clone()
+                };
+                &kill_only
             }
         };
-        let mut map = self.executed.lock().await;
-        harvest_executed(&mut map, &runs, now_ms());
-        executed_class(&map, repo, runner)
-    }
-
-    /// The runs (with their jobs) GitHub last changed at or after `since_ms`, newest
-    /// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct
-    /// [`Self::executed_class`] lookup. A job starting or finishing updates its run,
-    /// so a run untouched since the runner was admitted cannot hold its job.
-    async fn runs_changed_since(
-        &self,
-        repo: &str,
-        since_ms: u64,
-    ) -> Result<Vec<(WorkflowRun, Vec<Job>)>, GithubError> {
-        let floor = since_ms.saturating_sub(EXECUTED_LOOKUP_SLACK.as_millis() as u64);
-        let mut runs: Vec<WorkflowRun> = Vec::new();
-        for status in ACTIVE_STATUSES.iter().chain(&["completed"]) {
-            runs.extend(self.gh.runs_with_status(repo, status).await?);
-        }
-        let mut ids = HashSet::new();
-        runs.retain(|r| {
-            ids.insert(r.id)
-                && r.updated_at
-                    .as_deref()
-                    .and_then(crate::retry::parse_rfc3339_to_ms)
-                    .is_some_and(|at| at >= floor)
-        });
-        runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        runs.truncate(EXECUTED_LOOKUP_RUNS);
-        let mut out = Vec::with_capacity(runs.len());
-        for run in runs {
-            let jobs = self.gh.run_jobs(repo, run.id).await?;
-            out.push((run, jobs));
-        }
-        Ok(out)
+        // ADR-0033 §5, under "p75" only: a host OOM is not a class sample. Under
+        // "max" this is the report itself.
+        let Some(learned) = self.limiter.learnable(sample) else {
+            info!(
+                "runner {runner}: killed by the VM-wide OOM killer, not by its own cap — \
+                 keeping this run out of the learner (ADR-0033 §5)"
+            );
+            return None;
+        };
+        self.limiter.record_run(&class.key, &class.label, &learned);
+        Some(class.key.clone())
     }
 
     /// This host's Docker-custody policy (ADR-0007), for the janitor.
@@ -2299,17 +2742,32 @@ impl Orchestrator {
     /// still parked and published through `waiting`. `None` means the claim was
     /// reclaimed while it waited, and nothing was counted.
     ///
-    /// `image` is the job's golden image, which must be verified (ADR-0049 §7).
+    /// `vm` is the job's profile: its golden image must be verified (ADR-0049 §7),
+    /// and its `memory_mib` sets the VM's charge against the share (#21).
     async fn vm_slot(
         &self,
-        image: Option<&str>,
+        vm: Option<&crate::backend::MacosVmConfig>,
         cancel: &mut watch::Receiver<bool>,
         waiting: &std::sync::Mutex<Parking>,
     ) -> Option<VmRun> {
+        let image = vm.map(|v| v.image.as_str());
+        let profile_mib = vm.map(|v| u64::from(v.memory_mib.get()));
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => None,
-            run = self.limiter.vm_admit(image, |w| publish_wait(waiting, w.view())) => Some(run),
+            run = self.limiter.vm_admit(image, profile_mib, |w| {
+                publish_wait(waiting, stalled_view(&self.limiter, waiting, w))
+            }) => Some(self.limiter_run_for_repo(waiting, run)),
+        }
+    }
+
+    /// `run`, counted under the claim's repository once its provision told the
+    /// cell which (#80).
+    fn limiter_run_for_repo(&self, waiting: &std::sync::Mutex<Parking>, run: VmRun) -> VmRun {
+        let repo = waiting.lock().unwrap().claim().map(|(r, _)| r.to_string());
+        match repo {
+            Some(repo) => run.for_repo(&repo),
+            None => run,
         }
     }
 
@@ -2418,7 +2876,11 @@ impl Orchestrator {
             .min()
             .unwrap_or(0)
             .saturating_sub(MINT_RECORD_SLACK_MS);
-        let records = mint_records(&self.audit.read_since(since));
+        let entries = self.audit.read_since(since);
+        let records = mint_records(&entries);
+        // ADR-0059 §2: which of them faber's own records say are already past
+        // their job-started hook. Written after the mint, so in the same window.
+        let passed = passed_hooks(&entries);
         let mut adopted = 0usize;
         for a in scan.adoptable {
             let Some(profile_idx) = self.cfg.profiles.iter().position(|p| p.name == a.profile)
@@ -2453,16 +2915,21 @@ impl Orchestrator {
                     a.runner()
                 );
             }
-            // Everything the display needs is already in the class key
-            // (`repo::workflow_id::job_name`) and in what the limiter has already
-            // learned about that class — so adoption asks GitHub nothing at all,
-            // which is what lets it run before the network is known to work.
-            let job_name = a.class.rsplit("::").next().unwrap_or_default().to_string();
-            let known_label = self.limiter.label_for(&a.class);
-            let workflow = known_label
-                .as_deref()
-                .and_then(|l| l.split(" · ").nth(1))
-                .map(|w| w.to_string());
+            // Everything the display needs is already on this host, so adoption asks
+            // GitHub nothing at all, which is what lets it run before the network is
+            // known to work: the job's name in the class key
+            // (`repo::workflow_id::job_name`), and the workflow's in the label the
+            // `mint` line carries. A line from before it carried one leaves what the
+            // limiter has already learned about that class.
+            let job_name = a.class.splitn(3, "::").last().unwrap_or_default();
+            let workflow = records
+                .get(&(a.repo.clone(), a.registration()))
+                .cloned()
+                .flatten()
+                .or_else(|| self.limiter.label_for(&a.class))
+                .and_then(|label| names_in(&label, Some(job_name)))
+                .map(|(workflow, _)| workflow);
+            let job_name = job_name.to_string();
             {
                 let mut map = self.inflight.lock().await;
                 if map.contains_key(&a.job_id) {
@@ -2499,6 +2966,7 @@ impl Orchestrator {
                         // elapsed readout does not restart with the daemon.
                         started_ms: a.started_ms,
                         step: Arc::new(std::sync::Mutex::new(None)),
+                        occupant: Arc::default(),
                         started: Arc::new(AtomicBool::new(false)),
                         cancel,
                         // Adopted claims are admitted by construction: a container
@@ -2550,6 +3018,32 @@ impl Orchestrator {
             // this host — a kill of its containers, a hold on minting, a cache
             // deletion — and none of them writes to GitHub.
             self.note_minted(&a.registration(), a.job_id, profile_idx);
+            // ADR-0059 §2: a runner adopted after a restart gets its verdict. One
+            // started before the hook existed has none, and is left to detection.
+            // One whose job got past its hook before the restart has no hook
+            // waiting either, and only faber's own record of that tells it from
+            // a job whose hook never ran: the watch is given the record, and
+            // judges the job again.
+            if let Some(outcome) = a.hook {
+                let passed = passed.get(&(a.repo.clone(), a.registration())).copied();
+                if let Some(p) = passed {
+                    info!(
+                        "adopt: {}'s job was past its job-started hook before this start ({}) — \
+                         judging it again",
+                        a.runner(),
+                        p.word()
+                    );
+                }
+                self.watch_job_start(crate::job_start::Watch::adopted(
+                    &a.repo,
+                    &a.registration(),
+                    a.job_id,
+                    a.run_id,
+                    profile_idx,
+                    outcome,
+                    passed,
+                ));
+            }
             spawn(self.clone(), a, minted, profile_idx, guard);
             adopted += 1;
         }
@@ -2577,6 +3071,7 @@ impl Orchestrator {
                     disk_mib: 0,
                     // No class, so no p75 figure: the shadow total counts it whole.
                     shadow_mib: o.mem_mib,
+                    shadow_p90_mib: o.mem_mib,
                 },
             );
         }
@@ -2599,6 +3094,7 @@ impl Orchestrator {
             // What the label says was debited; no p75 figure for a container
             // adopted across a restart.
             shadow_mib: a.reserved_mib,
+            shadow_p90_mib: a.reserved_mib,
         }
     }
 
@@ -2651,6 +3147,35 @@ impl Orchestrator {
     /// it is known to ask GitHub: it is charged, watched and stopped when its job
     /// ends, but gets no claim — ADR-0011's container it cannot rebuild.
     async fn adopt_vm(self: &Arc<Self>, r: crate::vm::adopt::Rebuilt) -> bool {
+        let (claim, slot, started_unix) = (r.claim.clone(), r.slot, r.started_unix);
+        let watch = move |orch: Arc<Self>, minted, charge, timeouts, cancel| async move {
+            let env = crate::vm::job::watched_env(&orch.gh, minted);
+            crate::vm::job::watch_adopted(&env, charge, claim, slot, timeouts, started_unix, cancel)
+                .await
+        };
+        self.adopt_vm_with(r, watch).await.0
+    }
+
+    /// [`Self::adopt_vm`] past the supervisor: `watch` runs the VM to its end. A
+    /// seam, so a test sees the claim an adopted VM is given and the outcome its
+    /// run leaves without a VM to watch. Returns the watching task too.
+    async fn adopt_vm_with<W, F>(
+        self: &Arc<Self>,
+        r: crate::vm::adopt::Rebuilt,
+        watch: W,
+    ) -> (bool, JoinHandle<()>)
+    where
+        W: FnOnce(
+                Arc<Self>,
+                Option<crate::docker::MintedRunner>,
+                VmRun,
+                crate::backend::VmTimeouts,
+                watch::Receiver<bool>,
+            ) -> F
+            + Send
+            + 'static,
+        F: std::future::Future<Output = anyhow::Result<RunReport>> + Send,
+    {
         let runner = format!("faber-{}", r.claim.as_str());
         let since = faber_mint_ts(&runner)
             .unwrap_or(0)
@@ -2684,8 +3209,19 @@ impl Orchestrator {
             .unwrap_or_default();
         // Charged past every gate: the VM holds its memory and a macOS slot
         // whatever the ledger says, so a new VM job's admission waits behind it.
-        let charge = self.limiter.vm_adopt();
+        let charge =
+            self.limiter.vm_adopt_sized(profile_idx.and_then(
+                |i| match &self.cfg.profiles[i].backend {
+                    Backend::MacosVm(vm) => Some(u64::from(vm.memory_mib.get())),
+                    _ => None,
+                },
+            ));
         let started_ms = r.started_unix.saturating_mul(1000);
+        // The VM carries no name of its job, so without the line's label there is
+        // none to give the claim or the outcome.
+        let label = mint.and_then(|e| e.label.clone());
+        let names = label.as_deref().and_then(|l| names_in(l, None));
+        let (workflow, job_name) = names.map_or((None, String::new()), |(w, j)| (Some(w), j));
 
         let rebuilt = match (mint, profile_idx) {
             (Some(e), Some(idx)) => {
@@ -2701,11 +3237,12 @@ impl Orchestrator {
                             // adoption depend on GitHub, as for a container.
                             pr: None,
                             branch: None,
-                            workflow: None,
-                            job_name: String::new(),
+                            workflow,
+                            job_name,
                             event: String::new(),
                             started_ms,
                             step: Arc::new(std::sync::Mutex::new(None)),
+                            occupant: Arc::default(),
                             started: Arc::new(AtomicBool::new(false)),
                             cancel,
                             // A job runs in it: judged on the job and the runner
@@ -2748,8 +3285,7 @@ impl Orchestrator {
         // What a reclaim withdraws before it may stop the VM (ADR-0017): the runner
         // the `mint` line found above names, its repo and its exact name (#105).
         let minted = crate::docker::MintedRunner::recorded(&repo, &runner);
-        tokio::spawn(async move {
-            let env = crate::vm::job::watched_env(&orch.gh, minted);
+        let task = tokio::spawn(async move {
             let (_keep, never) = watch::channel(false);
             let cancel = if rebuilt {
                 let map = orch.inflight.lock().await;
@@ -2758,17 +3294,7 @@ impl Orchestrator {
                 None
             }
             .unwrap_or(never);
-            let report = match crate::vm::job::watch_adopted(
-                &env,
-                charge,
-                r.claim.clone(),
-                r.slot,
-                timeouts,
-                r.started_unix,
-                cancel,
-            )
-            .await
-            {
+            let report = match watch(orch.clone(), minted, charge, timeouts, cancel).await {
                 Ok(report) => report,
                 Err(e) => {
                     error!("adopted VM {runner} failed: {e:#}");
@@ -2783,14 +3309,13 @@ impl Orchestrator {
                 return;
             }
             let idx = profile_idx.expect("rebuilt only with a profile");
-            orch.record_outcome(
+            orch.conclude(
                 Finished {
                     repo: &repo,
-                    job_id: r.job_id,
-                    executed_job_id: None,
-                    // No class: nothing about a VM job feeds the learner.
+                    ran: RanJob::assumed(r.job_id),
+                    run_id: None,
                     class: None,
-                    label: None,
+                    label: label.as_deref(),
                     profile: &orch.cfg.profiles[idx].name,
                     runner: &runner,
                     // The mint record carries no attempt; the first is the honest
@@ -2799,13 +3324,16 @@ impl Orchestrator {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: now_ms().saturating_sub(started_ms),
+                    own: None,
                 },
+                Learns::Nothing,
+                started_ms,
                 &report,
             )
             .await;
             orch.release_claim(r.job_id).await;
         });
-        rebuilt
+        (rebuilt, task)
     }
 
     /// Whether this process could exit now and be re-adopted by the next one
@@ -3352,7 +3880,8 @@ impl Orchestrator {
             .collect();
         let runner_retirements = self.runner_retirements(now_ms());
         // A credential that claims nothing makes the host unhealthy, so the
-        // menu-bar app, which reads only `healthy` and `last_error`, shows it.
+        // menu-bar app shows it through `healthy` and `last_error`. An expiring
+        // token claims still, so the app reads `credential` for that (ADR-0027).
         let last_error = self
             .health
             .lock()
@@ -3381,15 +3910,39 @@ impl Orchestrator {
                 // lives to the end of it, so a second `lock()` of the same mutex
                 // there would wait on itself for ever.
                 let frozen = claim.frozen.lock().unwrap().clone();
+                // The row names the job in the slot: the sibling the runner was
+                // handed, when it was, rather than the job it was minted for.
+                let occupant = claim.occupant.lock().unwrap().clone();
+                let (shown, minted_for, pr, branch, workflow, job_name, event) = match occupant {
+                    Some(o) => (
+                        o.job_id,
+                        Some(*job_id),
+                        o.pr,
+                        o.branch,
+                        o.workflow,
+                        o.job_name,
+                        o.event,
+                    ),
+                    None => (
+                        *job_id,
+                        None,
+                        claim.pr,
+                        claim.branch.clone(),
+                        claim.workflow.clone(),
+                        claim.job_name.clone(),
+                        claim.event.clone(),
+                    ),
+                };
                 InflightView {
-                    job_id: *job_id,
+                    job_id: shown,
+                    minted_for,
                     profile: claim.profile.clone(),
                     repo: claim.repo.clone(),
-                    pr: claim.pr,
-                    branch: claim.branch.clone(),
-                    workflow: claim.workflow.clone(),
-                    job_name: claim.job_name.clone(),
-                    event: claim.event.clone(),
+                    pr,
+                    branch,
+                    workflow,
+                    job_name,
+                    event,
                     elapsed_s: now.saturating_sub(claim.started_ms) / 1000,
                     admitted: claim.admitted.load(Ordering::SeqCst),
                     step: claim.step.lock().unwrap().clone(),
@@ -3405,7 +3958,9 @@ impl Orchestrator {
                 }
             })
             .collect();
-        inflight.sort_unstable_by_key(|v| v.job_id);
+        // By the claim, which is stable, not by the job in the slot, which changes
+        // when the runner is handed a sibling.
+        inflight.sort_unstable_by_key(|v| v.minted_for.unwrap_or(v.job_id));
         StateView {
             owner: self.owner.clone(),
             topic: self.cfg.topic.clone(),
@@ -3451,6 +4006,15 @@ impl Orchestrator {
             dind_label_rule: self.cfg.host.dind_label_rule().as_str(),
             bypasses: metrics.recent_bypasses.iter().rev().cloned().collect(),
             trust_bypasses_7d: metrics.trust_bypasses_since(now),
+            refused_at_start: metrics
+                .recent_refused_at_start
+                .iter()
+                .rev()
+                .cloned()
+                .collect(),
+            hook_faults: metrics.recent_hook_faults.iter().rev().cloned().collect(),
+            hook_faults_7d: metrics.hook_faults_since(now),
+            refused_at_start_7d: metrics.refusals_at_start_since(now),
             repo_holds: self.repo_holds(),
             recent: metrics.recent.iter().rev().cloned().collect(),
             outcomes: metrics.recent_outcomes.iter().rev().cloned().collect(),
@@ -3461,7 +4025,11 @@ impl Orchestrator {
             last_error,
             missing_images,
             runner_retirements,
-            unqualified_images: unqualified_images(&self.cfg.profiles, &self.cfg.host),
+            unqualified_images: unqualified_images(
+                &self.cfg.profiles,
+                &self.cfg.host,
+                &self.cfg.autolimit.probe_image,
+            ),
             instance: self.instance.clone(),
             peers: self.peers.lock().unwrap().view(),
             budget,
@@ -3475,6 +4043,7 @@ impl Orchestrator {
             cli_copy: None,
             trust_changes: Vec::new(),
             attention: Default::default(),
+            hints: Vec::new(),
         }
     }
 
@@ -3506,14 +4075,20 @@ impl Orchestrator {
                 else {
                     return None;
                 };
-                let outsider = claim.event.starts_with("pull_request") && claim.pr.is_none();
+                // The job the VM's runner holds: a sibling it was handed, when it
+                // was, not the one it was minted for (see [`InflightView`]).
+                let occupant = claim.occupant.lock().unwrap().clone();
+                let (event, pr, job_name) = match &occupant {
+                    Some(o) => (o.event.as_str(), o.pr, o.job_name.as_str()),
+                    None => (claim.event.as_str(), claim.pr, claim.job_name.as_str()),
+                };
+                let outsider = event.starts_with("pull_request") && pr.is_none();
                 Some(crate::limiter::VmJobFacts {
                     claim: crate::docker::claim_id(&runner).to_string(),
                     cpus: vm.cpus.get(),
                     memory_mib: vm.memory_mib.get(),
                     repo: claim.repo.clone(),
-                    job_name: (!outsider && !claim.job_name.is_empty())
-                        .then(|| claim.job_name.clone()),
+                    job_name: (!outsider && !job_name.is_empty()).then(|| job_name.to_string()),
                 })
             })
             .collect();
@@ -3580,14 +4155,17 @@ impl Orchestrator {
             .inflight
             .lock()
             .await
-            .get(&run.job_id)
+            .get(&run.ran.minted_for())
             .map(|c| c.footprint.lock().unwrap().clone())
             .unwrap_or_default();
-        let ran = run.executed_job_id.unwrap_or(run.job_id);
-        let polled = timeline.job.clone().filter(|j| j.job_id == ran);
-        let job = match polled {
-            Some(j) if j.is_complete() => Some(j),
-            known => {
+        let ran = run.ran.job_id();
+        let polled = timeline.job.clone().filter(|j| Some(j.job_id) == ran);
+        let job = match (ran, polled) {
+            // The claim polled the job it was minted for, which ran on another
+            // runner (#103): none of its times or steps are this run's.
+            (None, _) => None,
+            (_, Some(j)) if j.is_complete() => Some(j),
+            (Some(ran), known) => {
                 let fetch = report.container_started_ms.is_some() && !self.gh.rate_budget_low();
                 let fetched = if fetch {
                     match self.gh.job(run.repo, ran).await {
@@ -3604,6 +4182,14 @@ impl Orchestrator {
             }
         };
         let job = job.unwrap_or_default();
+        // What admission would debit for the class the sample went to, now that
+        // the run's own sample is learned (ADR-0066 §1). Only a line with a class
+        // has these figures; a run stopped at job start (job unknown or not) never
+        // has one, because `learns_from` keeps it out of the learner.
+        let taken = run
+            .class
+            .zip(run.own)
+            .map(|(class, own)| own.taken(&self.limiter, class));
         let mut footprint = Footprint {
             queued_ms: job.queued_ms,
             seen_ms: timeline.seen_ms,
@@ -3615,6 +4201,12 @@ impl Orchestrator {
             skewed: None,
             steps: job.steps,
             cpu_reserved_mcpu: timeline.reserved_mcpu,
+            mem_reserved_mib: timeline.reserved_mib,
+            mem_limit_runner_mib: (report.applied_runner_mib > 0)
+                .then_some(report.applied_runner_mib),
+            mem_limit_dind_mib: (report.applied_dind_mib > 0).then_some(report.applied_dind_mib),
+            mem_taken_mib: taken.map(|t| t.mib),
+            cpu_taken_mcpu: taken.map(|t| t.mcpu),
             cpu_throttled_runner_usec: report.runner_throttled_usec,
             cpu_throttled_dind_usec: report.dind_throttled_usec,
             io_runner: report.runner_io,
@@ -3648,9 +4240,8 @@ impl Orchestrator {
             runner: run.runner,
             oom: report.oom_runner || report.oom_dind,
             end: Some(end.word()),
-            attributed: run.class.is_some(),
-            job_id: run.job_id,
-            executed_job_id: run.executed_job_id,
+            learned: run.class.is_some(),
+            ran: &run.ran,
             at_ms: finished_ms,
         }) {
             self.ends.lock().await.record(ending);
@@ -3660,39 +4251,63 @@ impl Orchestrator {
         // different executed job gets its identity from the verdict fetch, never
         // the minted job's PR. The claim is still in the map: it is released after
         // this returns.
-        let minted = run.executed_job_id.is_none_or(|e| e == run.job_id);
+        // A runner whose job is unknown (#103) borrows nothing: the minted job ran
+        // elsewhere.
+        let minted = run.ran.is_minted();
         let claimed = if minted {
-            self.inflight.lock().await.get(&run.job_id).map(|c| {
-                (
-                    c.pr,
-                    c.branch.clone(),
-                    c.workflow.clone(),
-                    c.job_name.clone(),
-                    c.event.clone(),
-                )
-            })
+            self.inflight
+                .lock()
+                .await
+                .get(&run.ran.minted_for())
+                .map(|c| {
+                    (
+                        c.pr,
+                        c.branch.clone(),
+                        c.workflow.clone(),
+                        c.job_name.clone(),
+                        c.event.clone(),
+                    )
+                })
         } else {
             None
         };
-        let (pr, branch, workflow, job_name, event_name) = match claimed {
-            Some((pr, branch, workflow, job_name, event)) => {
+        // A sibling the runner was handed has its own identity in the runner→job
+        // harvest, read off its own run, PR included: the one the in-flight row
+        // showed for it, so the finished job lands in the group it ran in. Only
+        // when the harvest names the same job; otherwise the verdict fetch fills
+        // what it can, with no PR.
+        let ran_sibling = match run.ran.other() {
+            Some(ran) => taken_by(&*self.executed.lock().await, run.repo, run.runner)
+                .filter(|e| e.job_id == ran)
+                .map(Occupant::of),
+            None => None,
+        };
+        let identity_from_job = !minted && ran_sibling.is_none();
+        let (pr, branch, workflow, job_name, event_name) = match (claimed, ran_sibling) {
+            (Some((pr, branch, workflow, job_name, event)), _) => {
                 (pr, branch, workflow, Some(job_name), Some(event))
             }
-            None => (None, None, None, None, None),
+            (None, Some(o)) => (o.pr, o.branch, o.workflow, Some(o.job_name), Some(o.event)),
+            (None, None) => (None, None, None, None, None),
         };
-        // A reclaimed runner ran no job, so no conclusion is this run's to show.
-        let pending = (!report.reclaimed).then(|| PendingVerdict {
-            repo: run.repo.to_string(),
-            job_id: run.executed_job_id.unwrap_or(run.job_id),
-            runner: run.runner.to_string(),
-            ts_ms: finished_ms,
-            tries: 0,
-            identity_from_job: !minted,
-        });
+        // A reclaimed runner ran no job, so no conclusion is this run's to show;
+        // nor is one for a runner whose job is unknown (#103), as the minted job's
+        // conclusion is another runner's.
+        let ran_job = run.ran.job_id();
+        let pending = ran_job
+            .filter(|_| !report.reclaimed)
+            .map(|job_id| PendingVerdict {
+                repo: run.repo.to_string(),
+                job_id,
+                runner: run.runner.to_string(),
+                ts_ms: finished_ms,
+                tries: 0,
+                identity_from_job,
+            });
         let event = OutcomeEvent {
             ts_ms: finished_ms,
             repo: run.repo.to_string(),
-            job_id: run.executed_job_id.unwrap_or(run.job_id),
+            job_id: ran_job.unwrap_or(0),
             profile: run.profile.to_string(),
             runner: run.runner.to_string(),
             label: run.label.map(str::to_string),
@@ -3733,11 +4348,14 @@ impl Orchestrator {
         let rec = Record {
             result: Some(result.to_string()),
             duration_ms: Some(run.duration_ms),
-            executed_job_id: run.executed_job_id,
+            executed_job_id: run.ran.other(),
+            run_id: run.run_id,
             class: run.class.map(str::to_string),
             label: run.label.map(str::to_string),
             mem_peak_runner_mib: report.runner_peak_mib,
             mem_peak_dind_mib: report.dind_peak_mib,
+            mem_cgroup_peak_runner_mib: report.runner_cgroup_peak_mib,
+            mem_cgroup_peak_dind_mib: report.dind_cgroup_peak_mib,
             // `oom` stays the collapsed either-container boolean that replay and
             // every historical line depend on; the two below say *which*, which is
             // what makes a peak/OOM pair readable after the fact.
@@ -3786,10 +4404,11 @@ impl Orchestrator {
             end: Some(end.word().to_string()),
             // ADR-0046 §9: absent when the runner had none.
             services: (!report.services.is_empty()).then(|| report.services.clone()),
+            job_unknown: run.ran.is_unknown().then_some(true),
             footprint,
             ..Record {
                 ts_ms: finished_ms,
-                ..Record::new("outcome", run.repo, run.job_id)
+                ..Record::new("outcome", run.repo, run.ran.minted_for())
             }
         };
         if let Err(e) = self.audit.append(&rec).await {
@@ -3812,7 +4431,9 @@ impl Orchestrator {
             host_oom = true;
             let rec = Record::host_oom(
                 run.repo,
-                run.job_id,
+                // The job that was running, as the label names it; `0` when faber
+                // cannot say.
+                ran_job.unwrap_or(0),
                 run.runner,
                 run.label.map(str::to_string),
                 report.oom_runner,
@@ -3856,13 +4477,14 @@ impl Orchestrator {
         }
         // A job this host's runner finished is the one kind worth sampling for
         // GitHub's runner-deprecation annotation (#64). A run that never got going
-        // ran no job, so it would only spend the profile's sample.
-        if !report.infra_error {
+        // ran no job, and a runner whose job is unknown names none to read, so
+        // either would only spend the profile's sample.
+        if let Some(job_id) = ran_job.filter(|_| !report.infra_error) {
             self.retirements.lock().unwrap().finished(
                 run.profile,
                 Candidate {
                     repo: run.repo.to_string(),
-                    job_id: run.executed_job_id.unwrap_or(run.job_id),
+                    job_id,
                     runner: run.runner.to_string(),
                 },
             );
@@ -4559,6 +5181,11 @@ pub async fn run_loop(orch: Arc<Orchestrator>, once: bool) -> anyhow::Result<()>
         "faber watching"
     );
     orch.record_boundary().await;
+    // ADR-0059 §2: judge each runner's job when it starts, on its own cadence,
+    // so a job start waits seconds for its verdict rather than a poll interval.
+    if !once {
+        tokio::spawn(job_start_loop(orch.clone()));
+    }
     loop {
         let result = reconcile_once(&orch).await;
         orch.record_cycle_health(&result).await;
@@ -4583,6 +5210,27 @@ pub async fn run_loop(orch: Arc<Orchestrator>, once: bool) -> anyhow::Result<()>
     }
 }
 
+/// How often the job-start check looks at each runner it watches (ADR-0059 §2).
+const JOB_START_TICK: Duration = Duration::from_secs(2);
+
+/// The job-start check's loop (ADR-0059 §2): a pass over the watched runners
+/// every [`JOB_START_TICK`], for the life of the daemon. A no-op while no runner
+/// is watched; no runner is on a host with no Docker profile.
+async fn job_start_loop(orch: Arc<Orchestrator>) {
+    loop {
+        orch.job_start_pass().await;
+        {
+            let now = now_ms();
+            let ttl = EXECUTED_TTL.as_millis() as u64;
+            orch.stopped_runners
+                .lock()
+                .unwrap()
+                .retain(|_, ts| now.saturating_sub(*ts) <= ttl);
+        }
+        tokio::time::sleep(JOB_START_TICK).await;
+    }
+}
+
 /// One discovery → poll → gate → provision pass. Returns the provision tasks it
 /// spawned (awaited by `--once`, left detached by the loop).
 async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>, GithubError> {
@@ -4595,7 +5243,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     if let Some(why) = orch.gh.claim_block() {
         debug!("claiming nothing: GitHub credential: {why}");
         if !orch.gh.is_rejected() {
-            reconcile_claims(orch, &HashSet::new()).await;
+            reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         }
         return Ok(Vec::new());
     }
@@ -4615,7 +5263,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // from a phantom-filled in-flight map. An empty `live` set is exactly right —
     // nothing was scanned, so every parked claim gets an authoritative job fetch.
     if orch.is_paused() || orch.is_draining() {
-        reconcile_claims(orch, &HashSet::new()).await;
+        reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         return Ok(spawned);
     }
     let repos = orch
@@ -4630,6 +5278,9 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // job of an active run, including its finished ones, so their dedup entries
     // survive the prune.
     let mut live = HashSet::new();
+    // Of `live`, the jobs GitHub has handed to a runner: no parked claim on one
+    // mints (#103).
+    let mut started = HashSet::new();
     for repo in &repos {
         // One repo's transient API error must not abort the whole cycle — but
         // "must not abort" is not "must not be recorded". A repo whose scan fails
@@ -4637,7 +5288,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         // sustained 403s) is silently never serviced, and the only prior evidence
         // was a `tracing` line among thousands. Recorded per repo, on transitions
         // only, so the persistent case stands out from the transient one.
-        let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live)
+        let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live, &mut started)
             .await
             .err()
             .map(|e| {
@@ -4656,8 +5307,12 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // again, so its snapshot would sit there forever.
     orch.cohorts.lock().await.retain(|r, _| repos.contains(r));
     // Reconcile the claim set against GitHub: release parked claims whose job has
-    // finished, and reclaim admitted runners that have gone idle (see issue #1).
-    reconcile_claims(orch, &live).await;
+    // finished or started on another runner (#103), and reclaim admitted runners
+    // that have gone idle (see issue #1).
+    reconcile_claims(orch, &live, &started).await;
+    // Kill again the bypassed runners whose kill failed (ADR-0059 §4). A no-op
+    // unless one did.
+    orch.retry_bypass_kills().await;
     // Delete the cache volumes enforced trust bypasses condemned, once nothing
     // mounts them (ADR-0030). A no-op unless one did.
     purge_bypassed_caches(orch).await;
@@ -4678,6 +5333,106 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     Ok(spawned)
 }
 
+/// Fold the runs of the created-since listing into `runs`: unfinished ones only
+/// (a `completed` run holds no job waiting for a runner, so it costs no jobs
+/// fetch), and none already there, by run id.
+fn merge_backstop_runs(runs: &mut Vec<WorkflowRun>, listed: Vec<WorkflowRun>) {
+    let mut have: HashSet<u64> = runs.iter().map(|r| r.id).collect();
+    runs.extend(
+        listed
+            .into_iter()
+            .filter(|r| r.status.as_deref() != Some("completed") && have.insert(r.id)),
+    );
+}
+
+/// A job `queued` past [`STALE_QUEUED_AFTER`] that faber routes and has no
+/// decision for.
+#[derive(Debug, PartialEq, Eq)]
+struct StaleQueued {
+    run_id: u64,
+    job_id: u64,
+    job_name: String,
+    queued_mins: u64,
+}
+
+/// The jobs in `run_jobs` that faber routes to a profile, that GitHub reports
+/// `queued` for longer than [`STALE_QUEUED_AFTER`], and for which `decided` says
+/// no decision exists (no claim, no recorded verdict, no throttle state). A job
+/// the gate says is not targeted at faber is a decision in itself, not a miss.
+fn stale_undecided(
+    rc: &ReconcileCtx<'_>,
+    run_jobs: &[(WorkflowRun, Vec<Job>)],
+    now: u64,
+    decided: impl Fn(u64) -> bool,
+) -> Vec<StaleQueued> {
+    let limit = STALE_QUEUED_AFTER.as_millis() as u64;
+    let mut out = Vec::new();
+    for (run, jobs) in run_jobs {
+        for job in jobs {
+            if job.status != "queued" || decided(job.id) {
+                continue;
+            }
+            let Some((_, profile)) = match_profile(rc.profiles, &job.labels) else {
+                continue;
+            };
+            let since = job
+                .created_at
+                .as_deref()
+                .or(run.created_at.as_deref())
+                .and_then(crate::retry::parse_rfc3339_to_ms);
+            let Some(age) = since.map(|t| now.saturating_sub(t)) else {
+                continue;
+            };
+            if age < limit {
+                continue;
+            }
+            let ctx = job_context(run, job, Code::Own);
+            if matches!(
+                gate::evaluate(&ctx, &profile.policy),
+                Verdict::Skip(SkipReason::NotTargeted)
+            ) {
+                continue;
+            }
+            out.push(StaleQueued {
+                run_id: run.id,
+                job_id: job.id,
+                job_name: job.name.clone(),
+                queued_mins: age / 60_000,
+            });
+        }
+    }
+    out
+}
+
+/// The fault text for `stale`: `None` when there is nothing to say.
+fn stale_queued_summary(stale: &[StaleQueued]) -> Option<String> {
+    if stale.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = stale
+        .iter()
+        .take(STALE_QUEUED_NAMED)
+        .map(|s| {
+            format!(
+                "run {} job {} ({}), queued {} min",
+                s.run_id, s.job_id, s.job_name, s.queued_mins
+            )
+        })
+        .collect();
+    let more = stale.len().saturating_sub(STALE_QUEUED_NAMED);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} job(s) queued over {} min with no decision recorded: {}{tail}",
+        stale.len(),
+        STALE_QUEUED_AFTER.as_secs() / 60,
+        named.join("; ")
+    ))
+}
+
 /// Scan one repo and spawn provision tasks for its gated, queued jobs. All the
 /// network I/O lives here; the route → gate → record decision is delegated to
 /// the pure, spawn-free [`process_run_jobs`] seam so it can be unit-tested.
@@ -4687,6 +5442,7 @@ async fn reconcile_repo(
     spawned: &mut Vec<JoinHandle<()>>,
     seen: &mut HashSet<u64>,
     live: &mut HashSet<u64>,
+    started: &mut HashSet<u64>,
 ) -> Result<(), GithubError> {
     let mut runs: Vec<WorkflowRun> = Vec::new();
     for status in ACTIVE_STATUSES {
@@ -4695,6 +5451,25 @@ async fn reconcile_repo(
     // A run can surface under both statuses across the two calls; de-dup by id.
     let mut seen_runs = HashSet::new();
     runs.retain(|r| seen_runs.insert(r.id));
+    // Backstop: GitHub can list a run whose jobs are `queued` under a run-level
+    // status that is neither of the two above (`pending`, `waiting`, `requested`),
+    // and the two listings never show it: the job then waits for its 24 h
+    // cancellation with no decision and no fault. Also list the runs created in the
+    // last day, whatever their status, and judge the unfinished ones through the
+    // same path. The listing is cut to the hour, so ETag caching answers the
+    // repeats with a `304` that is not billed. A failure here is its own fault and
+    // never costs the primary listings' scan.
+    let since = now_ms().saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
+    let (listed, backstop_err) = match orch.gh.runs_created_since(repo, since).await {
+        Ok(listed) => (listed, None),
+        Err(e) => {
+            warn!("{repo}: backstop run listing failed ({e}); scanning the status listings only");
+            (Vec::new(), Some(e.to_string()))
+        }
+    };
+    orch.observe_fault(repo, "backstop_scan", backstop_err)
+        .await;
+    merge_backstop_runs(&mut runs, listed);
     // A new push or pull_request run is the event that refreshes the repo's git
     // mirror (ADR-0035 §1): faber has no webhook. A no-op with mirrors off.
     crate::git_mirror::global().observe_runs(repo, runs.iter().map(|r| (r.id, r.event.as_str())));
@@ -4710,9 +5485,11 @@ async fn reconcile_repo(
     // Which job GitHub actually gave each of our runners, and which jobs are still
     // live. Both read the scan we just did, before it's consumed by the decision
     // seam. `live` is the claim-liveness signal: only a job GitHub still reports as
-    // queued/in-progress keeps its claim un-checked (see `reconcile_claims`).
-    orch.harvest_executed(&run_jobs, now_ms()).await;
+    // queued/in-progress keeps its claim un-checked, and of those, a parked claim
+    // on one in `started` is reclaimed (see `reconcile_claims`).
+    orch.harvest_executed(repo, &run_jobs, now_ms()).await;
     live.extend(live_job_ids(&run_jobs));
+    started.extend(started_job_ids(&run_jobs));
     // Whose code each run the gate judges this cycle carries (ADR-0059 §3).
     let codes = orch.read_codes(repo, &run_jobs).await;
     // The same scan, re-judged: did any runner this host minted take a job the
@@ -4808,6 +5585,18 @@ async fn reconcile_repo(
     for intent in intents {
         spawned.push(spawn_provision(orch.clone(), repo.to_string(), intent));
     }
+
+    // A job that stayed queued past the threshold with no decision at all means
+    // some part of the pipeline is blind to it: say so, by name.
+    let stale = {
+        let m = orch.metrics.lock().await;
+        let inflight = orch.inflight.lock().await;
+        stale_undecided(&rc, &run_jobs, now_ms(), |id| {
+            inflight.contains_key(&id) || m.has_decision(id)
+        })
+    };
+    orch.observe_fault(repo, "stale_queued", stale_queued_summary(&stale))
+        .await;
 
     // Self-heal the runner list: deregister JIT runners stuck `offline` past the
     // stale TTL (their container died or never started). Done after spawning this
@@ -4963,6 +5752,10 @@ struct ProvisionIntent {
     /// Without this the runner would carry only its profile's labels and a job
     /// asking for a need could never land on it.
     job_labels: Vec<String>,
+    /// Whether the run's repository is private, as the run payload said: what
+    /// the runner's hook does at its deadline with no verdict is decided from
+    /// it, at mint (ADR-0059 §1).
+    private: bool,
 }
 
 // --- demand-based provisioning (ADR-0004) ------------------------------------
@@ -5441,6 +6234,7 @@ async fn process_run_jobs(
                         event: run.event.clone(),
                         started_ms: now,
                         step: Arc::new(std::sync::Mutex::new(None)),
+                        occupant: Arc::default(),
                         started: Arc::new(AtomicBool::new(false)),
                         cancel,
                         admitted: Arc::new(AtomicBool::new(false)),
@@ -5479,6 +6273,7 @@ async fn process_run_jobs(
                 pr: run.pull_number(),
                 run_created_at: run.created_at.clone(),
                 attempt,
+                private: run.repository.private,
             });
         }
     }
@@ -5695,7 +6490,8 @@ fn peer_tags(live: &[PoolImage]) -> Vec<String> {
 const MINT_RECORD_SLACK_MS: u64 = 60 * 60 * 1000;
 
 /// The `(repo, runner name)` of every `mint` line in `entries`: the runners this
-/// host's own faber recorded minting (#105).
+/// host's own faber recorded minting (#105). With each, the label of the job it was
+/// minted for, or `None` on a line from before the line carried one.
 ///
 /// The record is only as trustworthy as the audit log. The gap this once had
 /// belonged to the Docker Desktop backend, which shared `/Users` into its VM by
@@ -5704,11 +6500,39 @@ const MINT_RECORD_SLACK_MS: u64 = 60 * 60 * 1000;
 /// ADR-0026's VMs close it on a set-up host: none shares a host folder
 /// (`checkWall`, in `launcher/Sources/Wall.swift`, refuses any directory-sharing
 /// device), so no guest can write to the log through one.
-fn mint_records(entries: &[crate::audit::Entry]) -> HashSet<(String, String)> {
+fn mint_records(entries: &[crate::audit::Entry]) -> MintRecords {
     entries
         .iter()
         .filter(|e| e.kind == crate::audit::MINT)
-        .filter_map(|e| Some((e.repo.clone(), e.runner.clone()?)))
+        .filter_map(|e| Some(((e.repo.clone(), e.runner.clone()?), e.label.clone())))
+        .collect()
+}
+
+/// See [`mint_records`].
+type MintRecords = HashMap<(String, String), Option<String>>;
+
+/// How the job on each runner got past its job-started hook, by `(repo, runner
+/// name)`, from the `job_start` lines in `entries` (ADR-0059 §2): what a watch
+/// begun on an adopted runner is told ([`crate::job_start::Watch::adopted`]).
+///
+/// The line is faber's own, written by the process that saw the hook waiting,
+/// and it is matched as a `mint` line is: on the repo and the name together, so
+/// a container claiming another repo, or named after a runner nobody recorded,
+/// matches nothing and is watched as one whose hook was never seen. It is as
+/// trustworthy as the audit log it is read from: see [`mint_records`]. A line
+/// that does not read as a record is left out, and a runner takes one job, so
+/// its last line is the one that stands.
+fn passed_hooks(
+    entries: &[crate::audit::Entry],
+) -> HashMap<(String, String), crate::job_start::Passed> {
+    entries
+        .iter()
+        .filter(|e| e.kind == crate::audit::JOB_START)
+        .filter_map(|e| {
+            let passed =
+                crate::job_start::Passed::read(e.action.as_deref()?, e.run_id.zip(e.run_attempt))?;
+            Some(((e.repo.clone(), e.runner.clone()?), passed))
+        })
         .collect()
 }
 
@@ -5726,11 +6550,11 @@ fn mint_records(entries: &[crate::audit::Entry]) -> HashSet<(String, String)> {
 /// as trustworthy as the audit log it is read from, which no guest can reach on a
 /// set-up host (ADR-0026): see [`mint_records`].
 fn vouched_mint(
-    records: &HashSet<(String, String)>,
+    records: &MintRecords,
     a: &crate::docker::Adopted,
 ) -> Option<crate::docker::MintedRunner> {
     let name = a.registration();
-    if !records.contains(&(a.repo.clone(), name.clone())) {
+    if !records.contains_key(&(a.repo.clone(), name.clone())) {
         return None;
     }
     crate::docker::MintedRunner::recorded(&a.repo, &name)
@@ -5762,104 +6586,104 @@ fn spawn_adopted(
     profile_idx: usize,
     guard: crate::limiter::AdmissionGuard,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let _guard = guard;
-        let start = now_ms();
-        let Some(cancel) = ({
-            let map = orch.inflight.lock().await;
-            map.get(&a.job_id).map(|c| c.cancel.subscribe())
-        }) else {
-            return;
-        };
-        // What is *left* of the lifetime cap, measured from the container's own
-        // start. A restart must not hand every in-flight job another three hours;
-        // an already-expired container gets a nominal second so it is killed on
-        // the next poll rather than being read as uncapped (`ZERO` means "no cap").
-        let configured = match &orch.cfg.profiles[profile_idx].backend {
-            Backend::Docker(d) => d.runner_timeout,
-            Backend::MacosVm(_) => Duration::ZERO,
-        };
-        let lifetime = if configured.is_zero() {
-            Duration::ZERO
-        } else {
-            configured
-                .saturating_sub(Duration::from_millis(now_ms().saturating_sub(a.started_ms)))
-                .max(Duration::from_secs(1))
-        };
+    let watch = |orch: Arc<Orchestrator>, a: Arc<crate::docker::Adopted>, lifetime, cancel| async move {
+        crate::docker::adopt_one(&orch.gh, &a, minted, lifetime, cancel).await
+    };
+    tokio::spawn(run_adopted(orch, a, profile_idx, guard, watch))
+}
 
-        let report = match crate::docker::adopt_one(&orch.gh, &a, minted, lifetime, cancel).await {
-            Ok(report) => report,
-            Err(e) => {
-                error!("adopted runner {} failed: {e:#}", a.runner());
-                RunReport {
-                    infra_error: true,
-                    lost: crate::docker::runner_was_lost(&e),
-                    cause: Some(format!("{e:#}")),
-                    ..Default::default()
-                }
-            }
-        };
+/// [`spawn_adopted`] past Docker: `watch` runs the container to its end, under
+/// what is left of its lifetime cap. A seam, so a test sees the outcome an adopted
+/// run leaves without a container to watch.
+async fn run_adopted<W, F>(
+    orch: Arc<Orchestrator>,
+    a: crate::docker::Adopted,
+    profile_idx: usize,
+    guard: crate::limiter::AdmissionGuard,
+    watch: W,
+) where
+    W: FnOnce(Arc<Orchestrator>, Arc<crate::docker::Adopted>, Duration, watch::Receiver<bool>) -> F,
+    F: std::future::Future<Output = anyhow::Result<RunReport>>,
+{
+    let a = Arc::new(a);
+    let start = now_ms();
+    let Some((cancel, workflow, job_name)) = ({
+        let map = orch.inflight.lock().await;
+        map.get(&a.job_id)
+            .map(|c| (c.cancel.subscribe(), c.workflow.clone(), c.job_name.clone()))
+    }) else {
+        return;
+    };
+    // What is *left* of the lifetime cap, measured from the container's own
+    // start. A restart must not hand every in-flight job another three hours;
+    // an already-expired container gets a nominal second so it is killed on
+    // the next poll rather than being read as uncapped (`ZERO` means "no cap").
+    let configured = match &orch.cfg.profiles[profile_idx].backend {
+        Backend::Docker(d) => d.runner_timeout,
+        Backend::MacosVm(_) => Duration::ZERO,
+    };
+    let lifetime = if configured.is_zero() {
+        Duration::ZERO
+    } else {
+        configured
+            .saturating_sub(Duration::from_millis(now_ms().saturating_sub(a.started_ms)))
+            .max(Duration::from_secs(1))
+    };
 
-        let label = orch
-            .limiter
-            .label_for(&a.class)
-            .unwrap_or_else(|| job_label(&a.repo, None, a.class.rsplit("::").next().unwrap_or("")));
-        let mut class = None;
-        if !report.timed_out && !report.reclaimed && !report.infra_error {
-            // Peaks stripped, OOM kept: `sample_for` then yields a censored sample
-            // for an OOM and nothing at all otherwise, which is exactly "may widen,
-            // never narrow" without the learner needing to know about adoption.
-            // CPU goes too: whatever this process sampled covers only the part of
-            // the run after adoption, and a partial window can narrow a share.
-            let oom_only = RunReport {
-                runner_peak_mib: None,
-                dind_peak_mib: None,
-                runner_cpu: None,
-                dind_cpu: None,
-                ..report.clone()
-            };
-            if report.oom_runner || report.oom_dind {
-                warn!(
-                    "adopted runner {} was OOM-killed — bumping class {} on the kill alone \
-                     (its peak predates the adoption and is not learnable)",
-                    a.runner(),
-                    a.class
-                );
-                // ADR-0033 §5, under "p75" only: a host OOM bumps nothing.
-                if let Some(learned) = orch.limiter.learnable(&oom_only) {
-                    orch.limiter.record_run(&a.class, &label, &learned);
-                    class = Some(a.class.clone());
-                }
+    let report = match watch(orch.clone(), a.clone(), lifetime, cancel).await {
+        Ok(report) => report,
+        Err(e) => {
+            error!("adopted runner {} failed: {e:#}", a.runner());
+            RunReport {
+                infra_error: true,
+                lost: crate::docker::runner_was_lost(&e),
+                cause: Some(format!("{e:#}")),
+                ..Default::default()
             }
         }
+    };
+    // The container is gone, so its reservation goes back now, as a fresh run's
+    // does, rather than being held while GitHub is asked which job ran.
+    drop(guard);
 
-        orch.record_outcome(
-            Finished {
-                repo: &a.repo,
-                job_id: a.job_id,
-                executed_job_id: None,
-                class: class.as_deref(),
-                label: Some(&label),
-                profile: &orch.cfg.profiles[profile_idx].name,
-                // The name GitHub knows the runner by, as for a run this process
-                // started — not the container's name. The OOM ledger, the audit
-                // record and the runner-retirement sample (#64) all match it
-                // against the `runner_name` GitHub reports on the job.
-                runner: &a.registration(),
-                attempt: a.attempt,
-                // Nothing waited: the container was already running when this
-                // process met it. Zero is the honest number, not a missing one.
-                wait_ms: 0,
-                parked: &NOT_PARKED,
-                // Measured from the container's start, not from adoption, so the
-                // record says how long the job actually took.
-                duration_ms: now_ms().saturating_sub(a.started_ms.min(start)),
-            },
-            &report,
-        )
-        .await;
-        orch.release_claim(a.job_id).await;
-    })
+    // The claim's names, joined as the claim's own label was. With no workflow
+    // known at adoption, the class may have been learned since.
+    let label = match workflow {
+        Some(workflow) => job_label(&a.repo, Some(&workflow), &job_name),
+        None => orch
+            .limiter
+            .label_for(&a.class)
+            .unwrap_or_else(|| job_label(&a.repo, None, &job_name)),
+    };
+    orch.conclude(
+        Finished {
+            repo: &a.repo,
+            ran: RanJob::assumed(a.job_id),
+            run_id: None,
+            class: None,
+            label: Some(&label),
+            profile: &orch.cfg.profiles[profile_idx].name,
+            // The name GitHub knows the runner by, as for a run this process
+            // started — not the container's name. The OOM ledger, the audit
+            // record and the runner-retirement sample (#64) all match it
+            // against the `runner_name` GitHub reports on the job.
+            runner: &a.registration(),
+            attempt: a.attempt,
+            // Nothing waited: the container was already running when this
+            // process met it. Zero is the honest number, not a missing one.
+            wait_ms: 0,
+            parked: &NOT_PARKED,
+            // Measured from the container's start, not from adoption, so the
+            // record says how long the job actually took.
+            duration_ms: now_ms().saturating_sub(a.started_ms.min(start)),
+            own: None,
+        },
+        Learns::KillOnly,
+        a.started_ms,
+        &report,
+    )
+    .await;
+    orch.release_claim(a.job_id).await;
 }
 
 /// Spawn a single provision task. Docker jobs pass the memory-budget admission
@@ -5884,6 +6708,7 @@ fn spawn_provision(
             pr,
             run_created_at,
             attempt,
+            private,
         } = intent;
         // Take our cancel receiver, admitted flag and shared cells from the claim
         // the reconcile cycle inserted. Absent ⇒ the claim was reconciled away
@@ -5948,16 +6773,12 @@ fn spawn_provision(
         // …and at which gates, for the outcome to name the one that bound it.
         let parked;
 
-        let report;
-        // The class this run's sample was *learned into*. Present only when the run
-        // actually fed the learner: the audit record's `class` is the replay
-        // substrate, so leaving it out is what stops a restart from re-learning a
-        // sample the live learner deliberately refused.
-        let mut class = None;
-        let mut label;
-        // The job GitHub actually dispatched to this runner, when it wasn't ours.
-        let mut executed = None;
-        if matches!(backend, Backend::Docker(_)) {
+        // The minted job's label. The outcome carries it unless GitHub names
+        // another job on the runner.
+        let human = job_label(&repo, workflow_name.as_deref(), &job_name);
+        let mut own = None;
+        // How the run ended, and what the learner may take from it.
+        let (report, learns) = if matches!(backend, Backend::Docker(_)) {
             let profile_name = orch.cfg.profiles[profile_idx].name.clone();
             // ADR-0026 §Consequences: a daemon only for a job that asks for
             // `[faber, dind]`, on a profile that grants one (`crate::dind`).
@@ -6190,12 +7011,12 @@ fn spawn_provision(
                 Backend::MacosVm(_) => false,
             };
             let key = class_key(&repo, workflow_id, &job_name);
-            let human = job_label(&repo, workflow_name.as_deref(), &job_name);
             // The ledger debits our own class, even though the containers are sized
             // for the whole queued cohort below (issue #13): the ceiling is a
             // per-container worst case, while the reservation is aggregate and
             // dispatch is a permutation over the cohort — see `Limiter::sizing_for`.
             let reservation = with_services(orch.limiter.reservation_for(&key, dind), &backend);
+            own = OwnLaunch::of(&backend);
             // Admission can block a long time under budget pressure. If the claim is
             // reclaimed while we wait here — still parked, no container — bail before
             // spending a reservation or spawning a doomed runner. Dropping the
@@ -6238,6 +7059,7 @@ fn spawn_provision(
             // ADR-0056 §2: the image is settled, so `prepare` ends and `parked`
             // begins.
             footprint.lock().unwrap().prepared_ms = Some(now_ms());
+            waiting.lock().unwrap().set_claim(&repo, reservation.mib);
             let guard = loop {
                 if !orch
                     .await_repo_clear(&repo, &labels, &mut cancel, &waiting)
@@ -6256,10 +7078,12 @@ fn spawn_provision(
                     biased;
                     _ = wait_cancelled(&mut cancel) => None,
                     g = orch.limiter.admit_ranked(reservation, rank, |w| {
-                        publish_wait(&waiting, wasted_wait(demoted.as_ref(), pr, w.view()))
+                        let view = stalled_view(&orch.limiter, &waiting, w);
+                        publish_wait(&waiting, wasted_wait(demoted.as_ref(), pr, view))
                     }) => Some(g),
                 };
                 let Some(g) = g else { break None };
+                let g = g.for_repo(&repo);
                 if orch.repo_block(&repo, &labels).await.is_some()
                     || orch.image_block(&profile_name, &start_image).is_some()
                 {
@@ -6335,7 +7159,7 @@ fn spawn_provision(
             {
                 let mut f = footprint.lock().unwrap();
                 f.admitted_ms = Some(start + wait_ms);
-                f.reserved_mcpu = Some(reservation.mcpu);
+                f.note_reservation(&reservation);
             }
             // Won admission at the very instant drain began: bail before spawning a
             // container. Still parked here — no runner to orphan — so release
@@ -6359,7 +7183,17 @@ fn spawn_provision(
             // [`crate::docker::run_one`]) — a reclaim issued during it is honoured
             // within one step rather than after the whole ramp.
             (name, parked) = admit_claim(job_id, &orch.instance, &admitted, &runner_name, &waiting);
-            orch.record_mint(&repo, job_id, &name, profile_idx).await;
+            orch.record_mint(&repo, job_id, &name, profile_idx, &human)
+                .await;
+            // ADR-0059: this runner's job is judged when it starts.
+            orch.watch_job_start(crate::job_start::Watch::new(
+                &repo,
+                &name,
+                job_id,
+                run_id,
+                profile_idx,
+                crate::job_start::DeadlineOutcome::at_mint(private, orch.on_bypass()),
+            ));
             // Re-read the cohort now that we're launching: a claim can park for a
             // long time under budget pressure, and the queued set moves on while it
             // waits. The reservation is already debited and stays as admitted; only
@@ -6405,6 +7239,12 @@ fn spawn_provision(
                 // ADR-0046 §10: which services this runner has, so an adopted
                 // claim can detach them and its outcome can name them.
                 services: services_of(&backend).mark(),
+                // ADR-0059 §1: the hook's outcome with no verdict by its
+                // deadline, decided now, from the repo's visibility and the mode.
+                hook: crate::job_start::HookPlan {
+                    outcome: crate::job_start::DeadlineOutcome::at_mint(private, orch.on_bypass()),
+                    deadline: orch.cfg.job_start.hook,
+                },
             };
             let mut ran = run_backend(
                 &backend,
@@ -6425,61 +7265,12 @@ fn spawn_provision(
             if ran.services.is_empty() {
                 ran.services = services_of(&backend).names();
             }
-            report = ran;
-            // A lifetime-cap kill, an idle reclaim, or an infra failure ran no
-            // representative job, so keep all three out of the learner — but still
-            // record the outcome below for visibility.
-            label = Some(human);
-            if !report.timed_out && !report.reclaimed && !report.infra_error {
-                // Attribute to the job GitHub actually dispatched to this runner, not
-                // the one it was minted for — they differ routinely (see `ExecutedJob`).
-                // Unknown ⇒ don't guess: an unattributable sample would poison a class.
-                match orch.executed_class(&repo, &name, start + wait_ms).await {
-                    Some((ran_key, ran_human, ran_job)) => {
-                        if ran_job != job_id {
-                            info!(
-                                "runner {name} ran job {ran_job} ({ran_human}), not the job it was \
-                                 minted for ({job_id}) — learning attributed to the job that ran"
-                            );
-                            executed = Some(ran_job);
-                            label = Some(ran_human.clone());
-                            // Cohort sizing covers every class seen queued in this
-                            // repo within COHORT_TTL, so a shortfall here means the
-                            // class had never been seen at all — a brand-new job
-                            // name, or one dormant longer than the TTL. Name it: it
-                            // is exactly what an otherwise-inexplicable OOM looks
-                            // like from the job log's side.
-                            let wanted = orch.limiter.reservation_for(&ran_key, dind).mib;
-                            if wanted > capped {
-                                warn!(
-                                    "runner {name} ran a job whose class wants {wanted} MiB in \
-                                     containers capped at {capped} MiB — that class was not in \
-                                     this repo's sizing cohort when the runner launched \
-                                     (oom_runner={} oom_dind={})",
-                                    report.oom_runner, report.oom_dind
-                                );
-                            }
-                        }
-                        // ADR-0033 §5, under "p75" only: a host OOM is not a
-                        // class sample. Under "max" this is the report itself.
-                        match orch.limiter.learnable(&report) {
-                            Some(learned) => {
-                                orch.limiter.record_run(&ran_key, &ran_human, &learned);
-                                class = Some(ran_key);
-                            }
-                            None => info!(
-                                "runner {name}: killed by the VM-wide OOM killer, not by its \
-                                 own cap — keeping this run out of the learner (ADR-0033 §5)"
-                            ),
-                        }
-                    }
-                    None => info!(
-                        "runner {name}: no GitHub job records it as its runner — \
-                         keeping this run out of the learner"
-                    ),
-                }
-            }
+            let learns = Learns::WholeRun {
+                dind,
+                capped_mib: capped,
+            };
             // `guard` drops here, releasing the reservation back to the ledger.
+            (ran, learns)
         } else {
             // A macOS VM job takes VM admission (ADR-0026, #263): the hold, the
             // wall, the class cap, the share and the disk floor. A repo hold and a
@@ -6516,11 +7307,12 @@ fn spawn_provision(
                 {
                     break None;
                 }
-                let image = match &orch.cfg.profiles[profile_idx].backend {
-                    Backend::MacosVm(vm) => Some(vm.image.as_str()),
+                let vm = match &orch.cfg.profiles[profile_idx].backend {
+                    Backend::MacosVm(vm) => Some(vm),
                     Backend::Docker(_) => None,
                 };
-                let slot = orch.vm_slot(image, &mut cancel, &waiting).await;
+                waiting.lock().unwrap().set_claim(&repo, u64::MAX);
+                let slot = orch.vm_slot(vm, &mut cancel, &waiting).await;
                 match slot {
                     Some(p) if orch.repo_block(&repo, &labels).await.is_some() => drop(p),
                     Some(p) if orch.gh.mint_turn(now_ms()).is_err() => drop(p),
@@ -6548,12 +7340,13 @@ fn spawn_provision(
                 return;
             }
             (name, parked) = admit_claim(job_id, &orch.instance, &admitted, &runner_name, &waiting);
-            orch.record_mint(&repo, job_id, &name, profile_idx).await;
+            orch.record_mint(&repo, job_id, &name, profile_idx, &human)
+                .await;
             info!(
                 "provisioning {} runner for {repo} job {job_id}",
                 backend.kind()
             );
-            report = run_backend(
+            let report = run_backend(
                 &backend,
                 &orch.gh,
                 &repo,
@@ -6567,43 +7360,26 @@ fn spawn_provision(
                 cancel.clone(),
             )
             .await;
-            // A VM run is not measured by the Docker learner, so it feeds no class.
-            // It still names the job GitHub ran on its runner (ADR-0044), as a Docker
-            // run does: a JIT runner is not job-pinned, and a macOS runner is handed
-            // whichever queued job with its labels is oldest, so the verdict fetch
-            // would otherwise ask about the job it was minted for, which another
-            // runner ran or is still queued, and find no conclusion.
-            label = Some(job_label(&repo, workflow_name.as_deref(), &job_name));
-            if !report.timed_out && !report.reclaimed && !report.infra_error {
-                match orch.executed_class(&repo, &name, start + wait_ms).await {
-                    Some((_, ran_human, ran_job)) if ran_job != job_id => {
-                        info!(
-                            "runner {name} ran job {ran_job} ({ran_human}), not the job it was \
-                             minted for ({job_id})"
-                        );
-                        executed = Some(ran_job);
-                        label = Some(ran_human);
-                    }
-                    Some(_) => {}
-                    None => info!("runner {name}: no GitHub job records it as its runner"),
-                }
-            }
-        }
+            (report, Learns::Nothing)
+        };
 
-        orch.record_outcome(
+        orch.conclude(
             Finished {
                 repo: &repo,
-                job_id,
-                executed_job_id: executed,
-                class: class.as_deref(),
-                label: label.as_deref(),
+                ran: RanJob::assumed(job_id),
+                run_id: Some(run_id),
+                class: None,
+                label: Some(&human),
                 profile: &orch.cfg.profiles[profile_idx].name,
                 runner: &name,
                 attempt,
                 wait_ms,
                 parked: &parked,
                 duration_ms: now_ms().saturating_sub(start),
+                own,
             },
+            learns,
+            start + wait_ms,
             &report,
         )
         .await;
@@ -6655,6 +7431,26 @@ fn admit_claim(
     *runner_name.lock().unwrap() = Some(name.clone());
     admitted.store(true, Ordering::SeqCst);
     (name, parked)
+}
+
+/// A refusal as the parked claim should publish it (#80): once the claim has
+/// been parked for [`crate::limiter::PARKED_LONG_MS`] at a machine hold that only
+/// its own repository's jobs hold the floor of, it names the possible wait-on
+/// cycle ([`Limiter::stall`]); otherwise it is the gate's own line.
+fn stalled_view(
+    limiter: &Limiter,
+    waiting: &std::sync::Mutex<Parking>,
+    wait: &crate::limiter::Wait,
+) -> WaitView {
+    let claim = {
+        let cell = waiting.lock().unwrap();
+        cell.claim()
+            .map(|(repo, cap)| (repo.to_string(), cap, cell.parked_ms(now_ms())))
+    };
+    match claim {
+        Some((repo, cap, parked_ms)) => limiter.stall(wait, &repo, cap, parked_ms).view(),
+        None => wait.view(),
+    }
 }
 
 /// Say why a parked claim is waiting, overwriting whatever it said before.
@@ -6763,6 +7559,7 @@ fn with_services(mut reservation: Reservation, backend: &Backend) -> Reservation
     let extra = services_of(backend).per_job_mib();
     reservation.mib = reservation.mib.saturating_add(extra);
     reservation.shadow_mib = reservation.shadow_mib.saturating_add(extra);
+    reservation.shadow_p90_mib = reservation.shadow_p90_mib.saturating_add(extra);
     reservation
 }
 
@@ -6810,11 +7607,6 @@ async fn run_backend(
         }
     }
 }
-
-/// The autolimiter class + human label a finished runner's measurements belong to,
-/// plus the id of the job that actually ran (for the log line when it differs from
-/// the claim).
-type Attribution = (String, String, u64);
 
 /// Whether a runner registered with `runner_labels` could be handed a job asking
 /// for `job_labels`.
@@ -6914,6 +7706,15 @@ fn merge_cohorts(acc: &mut CohortSightings, fresh: HashMap<usize, Vec<String>>, 
     acc.retain(|_, classes| !classes.is_empty());
 }
 
+/// Whether a finished run may teach the class learner anything. A lifetime-cap
+/// kill, an idle reclaim or an infra failure ran no representative job, and a
+/// runner faber stopped at job start (ADR-0059 §6) took a job that is not the
+/// one it was minted for, so its outcome is recorded (job unknown or not) but
+/// never learned. The one gate for runs this process started and for adopted ones.
+fn learns_from(report: &RunReport, stopped_at_start: bool) -> bool {
+    RunEnd::of(report, stopped_at_start) == RunEnd::Finished
+}
+
 /// Rebuild the limiter's learned caps and CPU shares from replayed audit history,
 /// so a restart does not re-profile every class.
 ///
@@ -6928,12 +7729,9 @@ fn seed_limiter(limiter: &Limiter, replayed: &[OutcomeReplay]) {
             .clone()
             .unwrap_or_else(|| o.class.replace("::", " · "));
         let (oom_runner, oom_dind) = o.censored();
-        limiter.seed_censored(
-            &o.class,
-            &label,
-            (o.mem_peak_runner_mib, oom_runner),
-            (o.mem_peak_dind_mib, oom_dind),
-        );
+        let runner = replayed_sample(o.mem_peak_runner_mib, oom_runner, o.mem_limit_runner_mib);
+        let dind = replayed_sample(o.mem_peak_dind_mib, oom_dind, o.mem_limit_dind_mib);
+        limiter.seed_censored(&o.class, &label, (runner, oom_runner), (dind, oom_dind));
         limiter.seed_cpu(
             &o.class,
             &label,
@@ -7095,58 +7893,18 @@ fn live_job_ids(runs: &[(WorkflowRun, Vec<Job>)]) -> HashSet<u64> {
         .collect()
 }
 
-/// Fold this cycle's scan into the runner→executed-job map, then drop mappings past
-/// [`EXECUTED_TTL`] so it tracks the live working set instead of growing forever.
+/// The subset of [`live_job_ids`] GitHub reports `in_progress` in this scan: it
+/// has handed each to a runner, so none still wants one minted for it (#103).
 ///
-/// A job carries its `runner_name` from the moment GitHub dispatches it, so a run
-/// lasting longer than one poll interval is always captured before its runner tears
-/// down. Only faber's own runners are recorded — a peer's or a human's runner is not
-/// ours to learn from.
-fn harvest_executed(
-    map: &mut HashMap<String, ExecutedJob>,
-    runs: &[(WorkflowRun, Vec<Job>)],
-    now: u64,
-) {
-    for (run, jobs) in runs {
-        for job in jobs {
-            let Some(runner) = job.runner_name.as_deref() else {
-                continue; // still queued — no runner assigned yet
-            };
-            if !runner.starts_with("faber-") {
-                continue;
-            }
-            map.insert(
-                runner.to_string(),
-                ExecutedJob {
-                    job_id: job.id,
-                    workflow_id: run.workflow_id,
-                    workflow_name: run.name.clone(),
-                    job_name: job.name.clone(),
-                    seen_ms: now,
-                },
-            );
-        }
-    }
-    let ttl = EXECUTED_TTL.as_millis() as u64;
-    map.retain(|_, e| now.saturating_sub(e.seen_ms) <= ttl);
-}
-
-/// Look up the class to attribute a finished runner's measurements to.
-fn executed_class(
-    map: &HashMap<String, ExecutedJob>,
-    repo: &str,
-    runner: &str,
-) -> Option<Attribution> {
-    let e = map.get(runner)?;
-    Some((
-        class_key(repo, e.workflow_id, &e.job_name),
-        format!(
-            "{repo} · {} · {}",
-            e.workflow_name.as_deref().unwrap_or("workflow"),
-            e.job_name
-        ),
-        e.job_id,
-    ))
+/// Kept apart from `live` rather than narrowing it, because `live` also says
+/// whether an *admitted* claim's runner is executing a live job
+/// ([`executing_live_job`]), and an `in_progress` job may be that runner's own.
+fn started_job_ids(runs: &[(WorkflowRun, Vec<Job>)]) -> HashSet<u64> {
+    runs.iter()
+        .flat_map(|(_, jobs)| jobs.iter())
+        .filter(|j| j.status == "in_progress")
+        .map(|j| j.id)
+        .collect()
 }
 
 /// Resolve only on a genuine cancel; pend forever if every sender has dropped, so
@@ -7187,14 +7945,26 @@ enum ClaimVerdict {
     Reclaim(&'static str),
 }
 
+/// Why a parked claim whose job GitHub has handed to a runner is reclaimed
+/// (#103), whichever read showed it: the scan or the claim's own fetch.
+const PARKED_JOB_STARTED: &str = "job started on another runner";
+
 /// Parked-claim decision from the authoritative job fetch. A job that is gone
-/// (`None` = 404) or `completed` will never want a runner again ⇒ reclaim;
-/// anything still active ⇒ keep. (A *fetch error* is handled by the caller as
-/// keep — a claim is never released unconfirmed.)
+/// (`None` = 404) or `completed` will never want a runner again ⇒ reclaim. So
+/// does one that has started (#103): a parked claim has no runner yet, so its
+/// `in_progress` job is on another host's runner or on a runner this host minted
+/// for a sibling, and a runner minted now would only take some other job the
+/// gate never judged for it. Anything still waiting for a runner (`queued`,
+/// `waiting`, `requested`, `pending`) ⇒ keep. (A *fetch error* is handled by the
+/// caller as keep — a claim is never released unconfirmed.)
+///
+/// This is the one reading that differs from [`job_life`]'s, on purpose: an
+/// admitted claim's `in_progress` job may be its own runner's.
 fn parked_verdict(job: Option<&Job>) -> ClaimVerdict {
     match job {
         None => ClaimVerdict::Reclaim("job gone (404)"),
         Some(j) if is_terminal(&j.status) => ClaimVerdict::Reclaim("job completed"),
+        Some(j) if job_started(j) => ClaimVerdict::Reclaim(PARKED_JOB_STARTED),
         Some(_) => ClaimVerdict::Keep,
     }
 }
@@ -7214,7 +7984,9 @@ enum JobLife {
 
 /// [`JobLife`] from an authoritative job fetch that *succeeded* (`None` = 404).
 /// Mirrors [`parked_verdict`]'s reading of the same fetch, so the two phases can
-/// never disagree about what "this job is done" means.
+/// never disagree about what "this job is done" means. They differ on one status
+/// only, deliberately: `in_progress` is `Active` here, as an admitted claim's
+/// runner may be the one running it, while a parked claim is reclaimed (#103).
 fn job_life(job: Option<&Job>) -> JobLife {
     match job {
         None => JobLife::Terminal,
@@ -7281,19 +8053,15 @@ fn frozen_job_over(own: JobLife, sibling: Option<JobLife>, runner: RunnerLife) -
         && matches!(runner, RunnerLife::Idle | RunnerLife::Missing)
 }
 
-/// Whether this cycle's scan saw the runner registered as `name` executing a job
-/// GitHub still reports queued or in progress.
+/// Whether this cycle's scan saw the runner registered on `repo` as `name`
+/// executing a job GitHub still reports queued or in progress.
 ///
 /// Read from the same `runner_name` harvest the learner attributes runs by (see
 /// [`ExecutedJob`]): a job carries its runner's name from the moment it is
 /// dispatched, which is exactly the swap this guards — a runner minted for a job
 /// that has since finished elsewhere, busy with a sibling's.
-fn executing_live_job(
-    executed: &HashMap<String, ExecutedJob>,
-    name: &str,
-    live: &HashSet<u64>,
-) -> bool {
-    executed.get(name).is_some_and(|e| live.contains(&e.job_id))
+fn executing_live_job(executed: &Harvest, repo: &str, name: &str, live: &HashSet<u64>) -> bool {
+    taken_by(executed, repo, name).is_some_and(|e| live.contains(&e.job_id))
 }
 
 /// Whether the claim's runner **container** is running on this host — the one
@@ -7456,15 +8224,30 @@ fn job_started(job: &Job) -> bool {
     matches!(job.status.as_str(), "in_progress" | "completed")
 }
 
-/// `job_started`, and on a runner this host minted. Under demand provisioning
-/// several hosts claim the same queued job; one that a sibling's runner took
-/// is running there, not here, so it must not read as running on this host.
-fn job_started_here(job: &Job, local_runners: &HashSet<String>) -> bool {
-    job_started(job)
-        && job
-            .runner_name
-            .as_deref()
-            .is_some_and(|r| local_runners.contains(r))
+/// `job_started`, and on `runner`: the runner minted for the claim asking. A JIT
+/// runner is not pinned to the job it was minted for, so the claim's job may be
+/// running on a peer host's runner, or on the runner of another claim on this
+/// host. Either way that is not this claim's runner working, and it must not read
+/// as running here: the runner that has it reads so for its own claim.
+fn job_started_on(job: &Job, runner: Option<&str>) -> bool {
+    job_started(job) && runner.is_some() && job.runner_name.as_deref() == runner
+}
+
+/// One job read of a [`reconcile_claims`] pass, through the pass's memo: a job
+/// one claim polled as its own is the sibling another claim's runner holds, and
+/// is not read twice. A failed read is not kept, so it is tried again.
+async fn read_job_once(
+    gh: &Github,
+    memo: &mut HashMap<u64, Option<Job>>,
+    repo: &str,
+    job_id: u64,
+) -> Result<Option<Job>, GithubError> {
+    if let Some(job) = memo.get(&job_id) {
+        return Ok(job.clone());
+    }
+    let job = gh.job(repo, job_id).await?;
+    memo.insert(job_id, job.clone());
+    Ok(job)
 }
 
 /// The step a job is running right now, distilled from its GitHub step list for
@@ -7497,10 +8280,14 @@ fn current_step(steps: &[Step]) -> Option<StepView> {
 /// run with a single job left kept several dead claims alive, each re-minting
 /// runners for a job that no longer existed.
 ///
-/// * **Parked** (no runner yet) and not in `live`: fetch the job. `completed`/404 ⇒
-///   gone ⇒ reclaim. Still active (a later-page job the single-page scan missed) or
-///   a transient error ⇒ keep — a claim is never released unconfirmed, which would
-///   double-provision a job faber is legitimately still serving.
+/// * **Parked** (no runner yet) whose job is in `started` (the scan saw it
+///   `in_progress`): reclaim (#103). A runner has it already, and it is not one
+///   minted for this claim, so minting one now serves nobody waiting.
+/// * **Parked** and not in `live`: fetch the job. `completed`/404, or started ⇒
+///   reclaim. Still waiting for a runner (a later-page job the single-page scan
+///   missed, a `waiting` job) or a transient error ⇒ keep — a claim is never
+///   released unconfirmed, which would double-provision a job faber is
+///   legitimately still serving.
 /// * **Admitted** (a runner was minted): judged on its own job first, with the
 ///   runner as a veto and the local container listing as a tie-breaker — see
 ///   [`admitted_verdict`] for the full table. Reclaim needs [`IDLE_RECLAIM_GRACE`]
@@ -7511,7 +8298,7 @@ fn current_step(steps: &[Step]) -> Option<StepView> {
 ///
 /// Only ever *signals* via each claim's cancel token; the owning task does the
 /// teardown and the release, so claim ownership stays with exactly one task.
-async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
+async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>, started: &HashSet<u64>) {
     struct Snap {
         job_id: u64,
         repo: String,
@@ -7520,6 +8307,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
         runner_name: Option<String>,
         cancel: watch::Sender<bool>,
         step: Arc<std::sync::Mutex<Option<StepView>>>,
+        occupant: Arc<std::sync::Mutex<Option<Occupant>>>,
         started: Arc<AtomicBool>,
         frozen: bool,
         job_over: Arc<AtomicBool>,
@@ -7546,6 +8334,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
                 runner_name: c.runner_name.lock().unwrap().clone(),
                 cancel: c.cancel.clone(),
                 step: c.step.clone(),
+                occupant: c.occupant.clone(),
                 started: c.started.clone(),
                 frozen: c.frozen.lock().unwrap().is_some(),
                 job_over: c.job_over.clone(),
@@ -7556,13 +8345,6 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
     if claims.is_empty() {
         return;
     }
-    // Every runner name this host has minted for a live claim: a job counts as
-    // started here only when GitHub put it on one of these.
-    let local_runners: HashSet<String> = claims
-        .iter()
-        .filter_map(|c| c.runner_name.clone())
-        .collect();
-
     let now = now_ms();
     // One runners list per repo, fetched lazily the first time an admitted claim in
     // it needs one, then reused for the rest of this cycle. `None` is a *failed*
@@ -7571,12 +8353,20 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
     // The host's running runner containers, probed at most once per cycle and only
     // when some claim's verdict actually turns on it.
     let mut containers: Option<Option<HashSet<u64>>> = None;
+    // The admitted claims' job reads this pass, by job id (GitHub's job ids are
+    // unique across repositories).
+    let mut jobs_read: HashMap<u64, Option<Job>> = HashMap::new();
 
     let grace_ms = IDLE_RECLAIM_GRACE.as_millis() as u64;
     for c in claims {
         if !c.admitted {
-            // Parked. A claim GitHub still reports queued/in-progress is live — leave
-            // it be. Anything else gets the authoritative fetch below.
+            // Parked. A job the scan saw handed to a runner wants no runner minted
+            // for it (#103); one it saw queued is live — leave it be. Anything else
+            // gets the authoritative fetch below.
+            if started.contains(&c.job_id) {
+                reclaim(c.job_id, &c.cancel, PARKED_JOB_STARTED);
+                continue;
+            }
             if live.contains(&c.job_id) {
                 continue;
             }
@@ -7595,15 +8385,24 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
             continue;
         }
 
-        // Admitted. The same authoritative fetch serves two purposes: it refreshes
-        // the dashboard's live step, and it is the primary reclaim signal — the
-        // claim is reconciled against *its own job*, not against whichever job
-        // GitHub happened to hand its runner. A transport error leaves the
-        // last-known step rather than blanking it, and reads as `Unknown`.
-        let job = match orch.gh.job(&c.repo, c.job_id).await {
+        // Admitted. The same authoritative fetch serves two purposes: it is the
+        // primary reclaim signal — the claim is reconciled against *its own job*,
+        // not against whichever job GitHub happened to hand its runner — and, when
+        // its runner is the one running that job, it refreshes the dashboard's
+        // live step. A transport error leaves the last-known step rather than
+        // blanking it, and reads as `Unknown`.
+        let mine = c.runner_name.as_deref();
+        // Whether the own-job read answered, and whether it found the job on this
+        // claim's runner.
+        let mut own_read = false;
+        let mut holds_own = false;
+        let job = match read_job_once(&orch.gh, &mut jobs_read, &c.repo, c.job_id).await {
             Ok(Some(job)) => {
-                *c.step.lock().unwrap() = current_step(job.steps.as_deref().unwrap_or_default());
-                if job_started_here(&job, &local_runners) {
+                own_read = true;
+                holds_own = job_started_on(&job, mine);
+                if holds_own {
+                    *c.step.lock().unwrap() =
+                        current_step(job.steps.as_deref().unwrap_or_default());
                     c.started.store(true, Ordering::SeqCst);
                 }
                 // ADR-0056 §3: the poll that sees the job completed is the read
@@ -7615,7 +8414,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
                 job_life(Some(&job))
             }
             Ok(None) => {
-                *c.step.lock().unwrap() = None;
+                own_read = true;
                 job_life(None)
             }
             Err(e) => {
@@ -7623,6 +8422,54 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
                 JobLife::Unknown
             }
         };
+
+        // The job GitHub handed this claim's runner instead of its own, from the
+        // runner→job harvest. It is what the row names and whose step it shows;
+        // the verdict below never reads it, beyond the frozen check's release.
+        let sibling: Option<ExecutedJob> = match mine {
+            Some(name) if !holds_own => taken_by(&*orch.executed.lock().await, &c.repo, name)
+                .filter(|e| e.job_id != c.job_id)
+                .cloned(),
+            _ => None,
+        };
+        // A frozen claim (ADR-0032 §2) is let go once GitHub has finished the job
+        // its runner holds (#111), so it always reads the sibling. Otherwise the
+        // sibling is read for its live step alone: one read per claim whose runner
+        // took a sibling, skipped while GitHub's rate budget is low.
+        let release_pending = c.frozen && !c.job_over.load(Ordering::SeqCst);
+        let read_sibling = sibling
+            .as_ref()
+            .map(|e| e.job_id)
+            .filter(|_| release_pending || !orch.gh.rate_budget_low());
+        let sibling_life = match read_sibling {
+            Some(id) => Some(
+                match read_job_once(&orch.gh, &mut jobs_read, &c.repo, id).await {
+                    Ok(found) => {
+                        let steps = found.as_ref().and_then(|j| j.steps.as_deref());
+                        *c.step.lock().unwrap() = current_step(steps.unwrap_or_default());
+                        if found.as_ref().is_some_and(|j| job_started_on(j, mine)) {
+                            c.started.store(true, Ordering::SeqCst);
+                        }
+                        job_life(found.as_ref())
+                    }
+                    Err(e) => {
+                        warn!("reconcile: fetch job {id} in {}: {e}", c.repo);
+                        JobLife::Unknown
+                    }
+                },
+            ),
+            None => None,
+        };
+        match &sibling {
+            Some(e) => *c.occupant.lock().unwrap() = Some(Occupant::of(e)),
+            // The runner holds no job GitHub has shown, so no step is its: the own
+            // job's, if it is running, is another runner's (a peer's, or another
+            // claim's here). A latched sibling keeps its last step.
+            None if own_read && !holds_own && c.occupant.lock().unwrap().is_none() => {
+                *c.step.lock().unwrap() = None;
+            }
+            None => {}
+        }
 
         // The runner is the veto: busy means real work, whoever's job it is. The
         // entry's *presence* records that this repo was attempted, so a failure is
@@ -7643,7 +8490,8 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
         // nothing is known.
         let runner = match c.runner_name.as_deref() {
             Some(name) => {
-                let executing = executing_live_job(&*orch.executed.lock().await, name, live);
+                let executing =
+                    executing_live_job(&*orch.executed.lock().await, &c.repo, name, live);
                 match runners_by_repo[&c.repo].as_deref() {
                     Some(rs) => runner_life(rs, name, executing),
                     None if executing => RunnerLife::Busy,
@@ -7655,9 +8503,7 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
         // A busy runner is a running job, whoever's it is: GitHub hands a JIT
         // runner any matching queued job, so the claim's own job may still be
         // queued, or have run on a peer, while its runner works on a sibling. The
-        // own-job check above alone left such a claim `starting` for good. The
-        // dashboard's `step` stays the own job's: the sibling's steps would cost
-        // a fetch this pass does not otherwise make.
+        // own-job check above alone left such a claim `starting` for good.
         if runner == RunnerLife::Busy {
             c.started.store(true, Ordering::SeqCst);
         }
@@ -7665,37 +8511,14 @@ async fn reconcile_claims(orch: &Arc<Orchestrator>, live: &HashSet<u64>) {
         // A frozen claim (ADR-0032 §2) is let go once GitHub has finished the job its
         // runner holds (#111): until then a reclaim of it is refused (ADR-0017), and
         // its disk stays taken. Its runner may hold a sibling's job rather than its
-        // own, and only that one costs a fetch of its own — at most
-        // `freeze::MAX_FROZEN` a cycle, and none once the claim is marked.
-        if c.frozen && !c.job_over.load(Ordering::SeqCst) {
-            let sibling = match c.runner_name.as_deref() {
-                Some(name) => orch
-                    .executed
-                    .lock()
-                    .await
-                    .get(name)
-                    .map(|e| e.job_id)
-                    .filter(|&id| id != c.job_id),
-                None => None,
-            };
-            let sibling = match sibling {
-                Some(id) => Some(match orch.gh.job(&c.repo, id).await {
-                    Ok(found) => job_life(found.as_ref()),
-                    Err(e) => {
-                        warn!("reconcile: fetch job {id} in {}: {e}", c.repo);
-                        JobLife::Unknown
-                    }
-                }),
-                None => None,
-            };
-            if frozen_job_over(job, sibling, runner) {
-                info!(
-                    "reconcile: the frozen runner of job {} in {} holds a job GitHub has \
-                     finished; the critical floor thaws it so it exits",
-                    c.job_id, c.repo
-                );
-                c.job_over.store(true, Ordering::SeqCst);
-            }
+        // own, read above; none is read once the claim is marked.
+        if release_pending && frozen_job_over(job, sibling_life, runner) {
+            info!(
+                "reconcile: the frozen runner of job {} in {} holds a job GitHub has \
+                 finished; the critical floor thaws it so it exits",
+                c.job_id, c.repo
+            );
+            c.job_over.store(true, Ordering::SeqCst);
         }
 
         // Only an active job with no registration turns on the container listing,
@@ -7818,6 +8641,15 @@ async fn observe_host(orch: &Orchestrator, now: u64) -> Option<host::Outage> {
         // custody starts empty after a restart, so a replayed open fault would
         // never close. `observe_fault` is transition-gated, so this stays quiet.
         orch.observe_fault("host", "docker", None).await;
+        // A probe that fails while Docker answers is a fault of its own: named, and
+        // never a reason to restart the engine under the jobs it is running.
+        let probe = orch.limiter.probe_fault().map(|why| {
+            format!(
+                "{why}. Not restarting Docker. Admission refused until the probe works: check \
+                 that Docker can run autolimit.probe_image and that it has sh, grep and cat"
+            )
+        });
+        orch.observe_fault("host", "memory-probe", probe).await;
         return None;
     }
 
@@ -8196,6 +9028,22 @@ async fn reconcile_retries(orch: &Arc<Orchestrator>, repos: &[String]) {
                 // second go. A bypass that was only recorded is left to the sweep.
                 if orch.was_force_killed(j.id).await {
                     continue;
+                }
+                // Nor a job refused when it started (ADR-0059 §4): its runner
+                // was stopped as a refusal, and a re-run would only be refused
+                // again — or judged as the job it then is, which the job-start
+                // check does on every attempt.
+                if orch.was_refused_at_start(j.id).await {
+                    continue;
+                }
+                // Nor a job faber stopped after its start, or over a hook
+                // fault (ADR-0059 §2). Asked by its runner's name: the audit
+                // log holds that across a restart, and faber knows it even
+                // where it never learned which job the runner took.
+                if let Some(runner) = j.runner_name.as_deref() {
+                    if orch.stopped_its_job(repo, runner).await {
+                        continue;
+                    }
                 }
                 // A job whose runner faber is *still running* has no local verdict
                 // yet — see [`runner_still_claimed`]. Defer rather than conclude:
@@ -8681,10 +9529,13 @@ fn result_of(report: &RunReport) -> &'static str {
 /// `too_many_arguments` allow and an invitation to transpose two of them.
 struct Finished<'a> {
     repo: &'a str,
-    /// The job the runner was minted for.
-    job_id: u64,
-    /// The job GitHub actually dispatched to it, when that differs from `job_id`.
-    executed_job_id: Option<u64>,
+    /// The job that ran on it, and the one it was minted for.
+    ran: RanJob,
+    /// The workflow run of the job that ran: the claim's run when the runner ran
+    /// the job it was minted for, `None` when it ran another (ADR-0044) or the
+    /// claim had no run to name. A reader then takes the run from that job's
+    /// `decision` line.
+    run_id: Option<u64>,
     /// The learner class this sample was fed into — `None` when it was refused
     /// (see the `class` field of [`Record`]).
     class: Option<&'a str>,
@@ -8702,14 +9553,52 @@ struct Finished<'a> {
     parked: &'a Parked,
     /// Claim → finish, `wait_ms` included.
     duration_ms: u64,
+    /// What the runner was launched with, for the debit a taken class would
+    /// carry. `None` for a run this process did not start (an adoption) and for
+    /// a macOS VM, whose line then omits the taken figures.
+    own: Option<OwnLaunch>,
 }
 
-/// The human label for a job: `repo · workflow · job`. One shape, one function,
-/// because a decision line and its outcome line are meant to be greppable by the
-/// same string — two independently-formatted "labels" that differ by a token are
-/// exactly the sort of thing that makes a log searchable only by accident.
-fn job_label(repo: &str, workflow: Option<&str>, job_name: &str) -> String {
-    format!("{repo} · {} · {job_name}", workflow.unwrap_or("workflow"))
+/// What a run that finished its job may teach the learner ([`Orchestrator::learn`]).
+#[derive(Debug, Clone, Copy)]
+enum Learns {
+    /// Everything it measured: a container this process watched from its start.
+    /// `dind` and `capped_mib` are what it was launched with.
+    WholeRun { dind: bool, capped_mib: u64 },
+    /// Only that it was OOM-killed: a container adopted after a restart, whose
+    /// peaks from before the adoption nobody saw.
+    KillOnly,
+    /// Nothing: a macOS VM job is not measured by the Docker learner. It still
+    /// names the job GitHub ran on its runner (ADR-0044): a macOS runner is handed
+    /// whichever queued job with its labels is oldest.
+    Nothing,
+}
+
+/// What a runner was launched with that a class's debit depends on: its dind
+/// grant and the memory its own per-job services hold (ADR-0066 §1).
+#[derive(Debug, Clone, Copy)]
+struct OwnLaunch {
+    dind: bool,
+    services_mib: u64,
+}
+
+impl OwnLaunch {
+    fn of(backend: &Backend) -> Option<Self> {
+        match backend {
+            Backend::Docker(d) => Some(Self {
+                dind: d.dind.granted(),
+                services_mib: services_of(backend).per_job_mib(),
+            }),
+            Backend::MacosVm(_) => None,
+        }
+    }
+
+    /// What admission would debit for `class` for this runner as it was launched.
+    fn taken(self, limiter: &Limiter, class: &str) -> Reservation {
+        let mut r = limiter.reservation_for(class, self.dind);
+        r.mib = r.mib.saturating_add(self.services_mib);
+        r
+    }
 }
 
 /// A short, stable label for a verdict (dashboard + audit).
@@ -8765,7 +9654,7 @@ impl Orchestrator {
         for r in lost {
             // The job GitHub dispatched to it when the discovery scan saw one,
             // else the job its name says it was minted for.
-            let executed = self.executed.lock().await.get(&r.name).map(|e| e.job_id);
+            let executed = taken_by(&*self.executed.lock().await, repo, &r.name).map(|e| e.job_id);
             let job_id = executed.or_else(|| faber_job_id(&r.name)).unwrap_or(0);
             info!(
                 "{repo}: peer {}'s runner {} went offline holding job {job_id}",
@@ -8786,18 +9675,26 @@ impl Orchestrator {
     /// Record that this host is minting `name` on `repo` for `job_id`: in memory,
     /// for bypass detection ([`Self::note_minted`]), and as a `mint` line in the
     /// audit log, which is what lets a later process tell this runner from any
-    /// other after a restart (#105, [`vouched_mint`]).
+    /// other after a restart (#105, [`vouched_mint`]), and what names the job it was
+    /// minted for then: `label`.
     ///
     /// Called the moment the name is minted, before the runner registers. A line
     /// that fails to append costs nothing now — this process holds the mint in
     /// memory — and after a restart only the GitHub side of the runner: with no
     /// record, a reclaim of it is refused rather than guessed at.
-    async fn record_mint(&self, repo: &str, job_id: u64, name: &str, profile_idx: usize) {
+    async fn record_mint(
+        &self,
+        repo: &str,
+        job_id: u64,
+        name: &str,
+        profile_idx: usize,
+        label: &str,
+    ) {
         self.note_minted(name, job_id, profile_idx);
         let profile = &self.cfg.profiles[profile_idx].name;
         if let Err(e) = self
             .audit
-            .append(&Record::mint(repo, job_id, name, profile))
+            .append(&Record::mint(repo, job_id, name, profile, label))
             .await
         {
             warn!("audit append failed for the mint of {name}: {e}");
@@ -8915,6 +9812,34 @@ impl Orchestrator {
         }
         let on_bypass = self.on_bypass();
         for b in found {
+            // ADR-0059 §6: a job refused at start is not a bypass, if no step
+            // after the hook's started. One whose start is still being judged
+            // waits for that judgement rather than racing it.
+            match self.job_start_standing(&b, runs).await {
+                StartStanding::Undecided
+                | StartStanding::RefusedAtStart
+                | StartStanding::StoppedAfterStart => continue,
+                StartStanding::AllowedAtStart => {
+                    self.stop_allowed_job(&b, on_bypass, now).await;
+                    continue;
+                }
+                StartStanding::RanPastRefusal => {
+                    self.record_hook_fault_line(
+                        &b.repo,
+                        &b.runner,
+                        Some(b.job_id),
+                        Some(b.run_id),
+                        "bypass",
+                        format!(
+                            "job {} was refused at start on runner {}, and a step after the hook's \
+                             started anyway",
+                            b.job_id, b.runner
+                        ),
+                    )
+                    .await;
+                }
+                StartStanding::None => {}
+            }
             let trust_7d = {
                 let mut m = self.metrics.lock().await;
                 if !m.note_bypass(b.job_id, b.class, now) {
@@ -8955,6 +9880,61 @@ impl Orchestrator {
         }
     }
 
+    /// A job faber allowed at its start (an allow line of its own record, the
+    /// watch that delivered it long over) that the gate now refuses: stopped
+    /// at once, as the watch stops one it sees refused later, and written as a
+    /// `stopped_after_start` line. It is no bypass: no `gate_bypass` line, no
+    /// hold and no cache purge (ADR-0059 §2, §6). Only where `on_bypass` would
+    /// kill a bypass; otherwise nothing is done, as the watch does.
+    async fn stop_allowed_job(&self, b: &BypassView, on_bypass: OnBypass, now: u64) {
+        if !bypass_response(on_bypass, b.class).kill {
+            return;
+        }
+        self.stopped_runners
+            .lock()
+            .unwrap()
+            .insert(b.runner.clone(), now);
+        {
+            let mut m = self.metrics.lock().await;
+            m.note_killed(b.job_id, now);
+            m.note_stopped_after_start(&b.repo, &b.runner, true, now);
+        }
+        warn!(
+            "{}: stopping runner {} — the gate now refuses job {}, which faber allowed at its \
+             start (ADR-0059 §2)",
+            b.repo, b.runner, b.job_id
+        );
+        let cause = format!(
+            "runner {} (minted for job {}): the gate now refuses a job faber allowed at its \
+             start (job {}, {}); faber stopped it",
+            b.runner, b.minted_for, b.job_id, b.verdict
+        );
+        {
+            let mut m = self.metrics.lock().await;
+            m.recent_faults.push_back(FaultEvent {
+                ts_ms: now,
+                repo: b.repo.clone(),
+                scope: "job_start".to_string(),
+                action: "stopped_after_start".to_string(),
+                cause: cause.clone(),
+            });
+            while m.recent_faults.len() > FAULT_RECENT_CAP {
+                m.recent_faults.pop_front();
+            }
+        }
+        let rec = Record {
+            job_id: b.job_id,
+            run_id: Some(b.run_id),
+            runner: Some(b.runner.clone()),
+            verdict: Some(b.verdict.clone()),
+            ..Record::fault(&b.repo, "job_start", "stopped_after_start", Some(cause))
+        };
+        if let Err(e) = self.audit.append(&rec).await {
+            warn!("audit append failed: {e}");
+        }
+        self.kill_runner(b, false).await;
+    }
+
     /// One `gate_bypass` line on the faults feed and in the audit log, naming the
     /// job that ran, the runner, and (in `cause`) the job that runner was minted
     /// for. `action` is the class for the detection itself, or what enforcement
@@ -8990,6 +9970,13 @@ impl Orchestrator {
     /// (ADR-0030; ADR-0017's clearance protects legitimate work, and this is not).
     /// Nothing to do once its claim is gone: the runner already exited.
     async fn kill_bypassed_runner(&self, b: &BypassView) {
+        self.kill_runner(b, true).await;
+    }
+
+    /// Kill the runner `b` ran on. `bypass` is whether `b` is a recorded gate
+    /// bypass: only then is the kill written as a `gate_bypass` line. A job faber
+    /// allowed and stopped later is no bypass, and its stop is already written.
+    async fn kill_runner(&self, b: &BypassView, bypass: bool) {
         let containerized = self
             .inflight
             .lock()
@@ -9010,18 +9997,840 @@ impl Orchestrator {
             Some(true) => match crate::docker::force_kill_runner(&b.runner).await {
                 Ok(()) => {
                     self.metrics.lock().await.note_killed(b.job_id, now_ms());
-                    self.record_bypass_line(
-                        b,
-                        "killed",
+                    if bypass {
+                        self.record_bypass_line(
+                            b,
+                            "killed",
+                            format!(
+                                "killed runner {} mid-job: job {} is a trust bypass ({})",
+                                b.runner, b.job_id, b.verdict
+                            ),
+                        )
+                        .await
+                    }
+                }
+                Err(e) => {
+                    // Not done: the runner may still be running the refused job.
+                    // Kept, and tried again next cycle until it is gone (#66).
+                    warn!(
+                        "gate bypass: killing runner {} failed: {e:#} — trying again next cycle",
+                        b.runner
+                    );
+                    self.kill_retries
+                        .lock()
+                        .unwrap()
+                        .insert(b.runner.clone(), (b.clone(), bypass));
+                }
+            },
+        }
+    }
+
+    /// Where a found bypass stands with the job-start check (ADR-0059 §6).
+    async fn job_start_standing(
+        &self,
+        b: &BypassView,
+        runs: &[(WorkflowRun, Vec<Job>)],
+    ) -> StartStanding {
+        let deciding = self
+            .job_starts
+            .lock()
+            .unwrap()
+            .get(&b.runner)
+            .is_some_and(|w| !w.ended() && !w.stopping());
+        if deciding {
+            return StartStanding::Undecided;
+        }
+        if self
+            .metrics
+            .lock()
+            .await
+            .stopped_after_start
+            .get(&(b.repo.clone(), b.runner.clone()))
+            .is_some_and(|(_, allowed_at_start)| *allowed_at_start)
+        {
+            return StartStanding::StoppedAfterStart;
+        }
+        let attempt = runs
+            .iter()
+            .find(|(r, _)| r.id == b.run_id)
+            .map(|(r, _)| r.run_attempt);
+        let allowed_line = self
+            .metrics
+            .lock()
+            .await
+            .allowed_lines
+            .get(&(b.repo.clone(), b.runner.clone()))
+            .is_some_and(|(_, p)| {
+                matches!(p, crate::job_start::Passed::Allowed { run_id, run_attempt, .. }
+                    if *run_id == b.run_id && attempt.is_none_or(|a| a == *run_attempt))
+            });
+        if allowed_line {
+            return StartStanding::AllowedAtStart;
+        }
+        if !self.was_refused_at_start(b.job_id).await {
+            return StartStanding::None;
+        }
+        let steps = runs
+            .iter()
+            .flat_map(|(_, jobs)| jobs)
+            .find(|j| j.id == b.job_id)
+            .and_then(|j| j.steps.as_deref());
+        if crate::job_start::ran_past_hook(steps) {
+            StartStanding::RanPastRefusal
+        } else {
+            StartStanding::RefusedAtStart
+        }
+    }
+
+    /// Whether `job_id` was refused when it started, within the last week.
+    async fn was_refused_at_start(&self, job_id: u64) -> bool {
+        self.metrics
+            .lock()
+            .await
+            .refused_at_start
+            .contains_key(&job_id)
+    }
+
+    /// Whether faber stopped the job on `runner` after its start or over a
+    /// hook fault, within the last week, by this process or one before it.
+    async fn stopped_its_job(&self, repo: &str, runner: &str) -> bool {
+        let m = self.metrics.lock().await;
+        m.stopped_after_start
+            .contains_key(&(repo.to_string(), runner.to_string()))
+            || m.hook_faults.has(repo, runner, Some("stopped"))
+    }
+
+    /// Whether faber stopped `runner` at job start or over a hook fault.
+    fn was_stopped_at_start(&self, runner: &str) -> bool {
+        self.stopped_runners.lock().unwrap().contains_key(runner)
+    }
+
+    /// Start judging `w`'s runner's job when it starts (ADR-0059 §2).
+    fn watch_job_start(&self, w: crate::job_start::Watch) {
+        self.job_starts.lock().unwrap().insert(w.runner.clone(), w);
+    }
+
+    /// One pass over every runner whose job start faber is judging: read its
+    /// process table, decide, and do what was decided.
+    async fn job_start_pass(&self) {
+        // A watch lives no longer than its claim: a provision that failed before
+        // its container ran leaves nothing to judge. Read the claims first, so
+        // the two locks are never held together.
+        let live: HashSet<String> = self
+            .inflight
+            .lock()
+            .await
+            .values()
+            .filter(|c| c.containerized)
+            .filter_map(|c| c.runner_name.lock().unwrap().clone())
+            .collect();
+        let runners: Vec<String> = {
+            let mut watches = self.job_starts.lock().unwrap();
+            watches.retain(|runner, w| live.contains(runner) || w.stopping());
+            watches.keys().cloned().collect()
+        };
+        let on_bypass = self.on_bypass();
+        let deadlines = self.cfg.job_start;
+        for runner in runners {
+            let seen = crate::docker::job_start_seen(&runner).await;
+            let acts = {
+                let mut watches = self.job_starts.lock().unwrap();
+                let Some(w) = watches.get_mut(&runner) else {
+                    continue;
+                };
+                w.step(now_ms(), seen, &deadlines, on_bypass)
+            };
+            for act in acts {
+                self.job_start_act(&runner, act).await;
+            }
+            let mut watches = self.job_starts.lock().unwrap();
+            if watches.get(&runner).is_some_and(|w| w.ended()) {
+                watches.remove(&runner);
+            }
+        }
+    }
+
+    /// A snapshot of one watch, for the I/O an act needs without holding the
+    /// lock across it.
+    fn job_start_watch(&self, runner: &str) -> Option<crate::job_start::Watch> {
+        self.job_starts.lock().unwrap().get(runner).cloned()
+    }
+
+    /// Do one thing [`crate::job_start::Watch::step`] decided.
+    async fn job_start_act(&self, runner: &str, act: crate::job_start::Act) {
+        use crate::job_start::{Act, Passed};
+        let Some(w) = self.job_start_watch(runner) else {
+            return;
+        };
+        match act {
+            Act::Search { wide } => match self.judge_started_job(&w, wide).await {
+                Ok(judged) => {
+                    info!(
+                        "{}: runner {} took job {} ({}); at start the gate says {}",
+                        w.repo, w.runner, judged.job_id, judged.job_name, judged.verdict
+                    );
+                    if let Some(w) = self.job_starts.lock().unwrap().get_mut(runner) {
+                        w.judge(judged);
+                    }
+                }
+                Err(miss) => {
+                    // Said once per reason, not once per search: a job is
+                    // looked for every few seconds until it is found. The
+                    // first searches usually come before GitHub names the
+                    // runner on the job, so "not listed" is only worth a line
+                    // once a wide search has missed too.
+                    let quiet = miss == crate::job_start::Miss::NotListed && !wide;
+                    if quiet {
+                        debug!("{}: runner {}'s job not found yet", w.repo, w.runner);
+                    } else if w.last_miss() != Some(&miss) || wide {
+                        info!(
+                            "{}: runner {}'s job is not judged yet: {}",
+                            w.repo,
+                            w.runner,
+                            miss.words()
+                        );
+                    }
+                    if let Some(w) = self.job_starts.lock().unwrap().get_mut(runner) {
+                        w.missed(miss);
+                    }
+                }
+            },
+            Act::Deliver(d) => {
+                let landed = crate::docker::deliver_verdict(runner, d.archive()).await;
+                self.delivery_done(&w, &d, landed).await;
+            }
+            Act::Kill => match crate::docker::force_kill_runner(runner).await {
+                Ok(()) => {
+                    if let Some(w) = self.job_starts.lock().unwrap().get_mut(runner) {
+                        w.killed();
+                    }
+                }
+                Err(e) => warn!(
+                    "{}: stopping runner {runner} at job start: {e:#} — trying again",
+                    w.repo
+                ),
+            },
+            Act::RefusedAtStart(reason) => self.record_refused_at_start(&w, reason).await,
+            Act::Unverified => {
+                let job = w
+                    .judged()
+                    .map_or("its job".to_string(), |j| format!("job {}", j.job_id));
+                warn!(
+                    "{}: no verdict for runner {} by the search deadline — {job} runs \
+                     unverified at the hook's deadline (ADR-0059 §5)",
+                    w.repo, w.runner
+                );
+                self.record_fault(
+                    &w.repo,
+                    "job_start",
+                    "unverified",
+                    Some(format!(
+                        "runner {} (minted for job {}): no verdict by the deadline; the job runs \
+                         unverified on a private repository under record",
+                        w.runner, w.minted_for
+                    )),
+                )
+                .await;
+            }
+            Act::RanUnverified => self.record_passed_hook(&w, Passed::Unverified).await,
+            Act::Stands(passed) => {
+                // Loud, and in the audit log: a job runs on here on a verdict
+                // from before the restart, because faber could not ask again.
+                let stands = match passed {
+                    Passed::Allowed {
+                        run_id,
+                        run_attempt,
+                        ..
+                    } => format!(
+                        "the allow faber delivered before the restart (run {run_id}, attempt \
+                         {run_attempt}) stands"
+                    ),
+                    Passed::Unverified => {
+                        "its hook let it run unverified before the restart, and that stands"
+                            .to_string()
+                    }
+                };
+                let why = w
+                    .last_miss()
+                    .map_or_else(String::new, |m| format!(" ({})", m.words()));
+                warn!(
+                    "{}: runner {}'s job was past its hook before this start and could not be \
+                     judged again by the search deadline{why} — {stands} until faber can judge \
+                     it (ADR-0059 §2)",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "not_judged_again",
+                    format!(
+                        "runner {} (minted for job {}): not judged again by the search deadline \
+                         after a restart{why}; {stands} until faber can judge it",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
+            Act::NotWatched => {
+                // A runner whose hook fault is on record was watched from its
+                // start by the process that showed that fault: there is
+                // nothing to add, and "not watched" would be untrue of it.
+                if self
+                    .metrics
+                    .lock()
+                    .await
+                    .hook_faults
+                    .has(&w.repo, &w.runner, None)
+                {
+                    debug!(
+                        "{}: runner {} has a hook fault on record — nothing to add",
+                        w.repo, w.runner
+                    );
+                    return;
+                }
+                let judged = match w.judged() {
+                    Some(j) => format!("the gate allows job {} ({})", j.job_id, j.verdict),
+                    None => match w.last_miss() {
+                        Some(miss) => format!("faber has not judged it ({})", miss.words()),
+                        None => "faber has not judged it".to_string(),
+                    },
+                };
+                warn!(
+                    "{}: runner {}'s job started while faber was not watching — it runs \
+                     unverified; {judged} (ADR-0059 §2)",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "not_watched",
+                    format!(
+                        "runner {} (minted for job {}): its job started while faber was not \
+                         watching, and nothing says its hook let it through; it runs unverified \
+                         on a private repository under record; {judged}",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
+            Act::Unreadable(unread) => {
+                // Said where it ended, so a `docker top` that keeps failing is
+                // not hidden behind what the watch then makes of the job.
+                let secs = unread.as_secs();
+                warn!(
+                    "{}: could not read runner {}'s container for {secs} s, at least one \
+                     job-started hook deadline (ADR-0059 §2)",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "unreadable",
+                    format!(
+                        "runner {} (minted for job {}): faber could not read its container for \
+                         {secs} s",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
+            Act::Recovered => {
+                let job = w
+                    .judged()
+                    .map_or("its job".to_string(), |j| format!("job {}", j.job_id));
+                info!(
+                    "{}: runner {} — judged after all: the gate allows {job}",
+                    w.repo, w.runner
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "recovered",
+                    format!(
+                        "runner {} (minted for job {}): judged after all, and the gate allows \
+                         {job}",
+                        w.runner, w.minted_for
+                    ),
+                )
+                .await;
+            }
+            Act::StoppedAfterStart(why) => {
+                let now = now_ms();
+                // As for a refusal at start: the learner learns nothing from
+                // a runner faber stopped, and auto-retry leaves its job alone.
+                self.stopped_runners
+                    .lock()
+                    .unwrap()
+                    .insert(w.runner.clone(), now);
+                // Whether faber's own record says it allowed this job at its
+                // start. Its code then ran under an allow that was right by
+                // the rules in force, and stopping it now is no bypass.
+                let allowed_at_start = matches!(w.passed(), Some(Passed::Allowed { .. }));
+                {
+                    let mut m = self.metrics.lock().await;
+                    if let Some(j) = w.judged() {
+                        m.note_killed(j.job_id, now);
+                    }
+                    m.note_stopped_after_start(&w.repo, &w.runner, allowed_at_start, now);
+                }
+                let job = match w.judged() {
+                    Some(j) => format!(" (job {}, {})", j.job_id, j.verdict),
+                    None => match w.last_miss() {
+                        Some(miss) => format!(" (not judged: {})", miss.words()),
+                        None => " (not judged)".to_string(),
+                    },
+                };
+                warn!(
+                    "{}: stopping runner {} after its job's start — {}{job} (ADR-0059 §2)",
+                    w.repo,
+                    w.runner,
+                    why.words()
+                );
+                self.record_job_start_fault(
+                    &w,
+                    "stopped_after_start",
+                    format!(
+                        "runner {} (minted for job {}): {}{job}; faber stopped it",
+                        w.runner,
+                        w.minted_for,
+                        why.words()
+                    ),
+                )
+                .await;
+            }
+            Act::HookFault { stop, why } => {
+                let judged = w.judged().cloned();
+                if stop {
+                    self.stopped_runners
+                        .lock()
+                        .unwrap()
+                        .insert(w.runner.clone(), now_ms());
+                    if let Some(j) = &judged {
+                        self.metrics.lock().await.note_killed(j.job_id, now_ms());
+                    }
+                }
+                let written = self
+                    .record_hook_fault_line(
+                        &w.repo,
+                        &w.runner,
+                        judged.as_ref().map(|j| j.job_id),
+                        judged.as_ref().map(|j| j.run_id),
+                        if stop { "stopped" } else { "recorded" },
                         format!(
-                            "killed runner {} mid-job: job {} is a trust bypass ({})",
-                            b.runner, b.job_id, b.verdict
+                            "runner {} (minted for job {}): {why}{}",
+                            w.runner,
+                            w.minted_for,
+                            if stop { "; faber stopped it" } else { "" }
                         ),
                     )
-                    .await
+                    .await;
+                // Shown where it was written: a fault the log already holds,
+                // seen again by the watch a restart began, is not news.
+                if written {
+                    let view = self.job_start_view(&w, why);
+                    let mut m = self.metrics.lock().await;
+                    m.recent_hook_faults.push_back(view);
+                    while m.recent_hook_faults.len() > BYPASS_RECENT_CAP {
+                        m.recent_hook_faults.pop_front();
+                    }
                 }
-                Err(e) => warn!("gate bypass: killing runner {} failed: {e:#}", b.runner),
+            }
+        }
+    }
+
+    /// One `job_start` fault line, on the faults feed and in the audit log,
+    /// that names `w`'s runner and, where faber judged it, the job with its
+    /// run, attempt and verdict label. A line only: none of these is counted.
+    async fn record_job_start_fault(
+        &self,
+        w: &crate::job_start::Watch,
+        action: &str,
+        cause: String,
+    ) {
+        {
+            let mut m = self.metrics.lock().await;
+            m.recent_faults.push_back(FaultEvent {
+                ts_ms: now_ms(),
+                repo: w.repo.clone(),
+                scope: "job_start".to_string(),
+                action: action.to_string(),
+                cause: cause.clone(),
+            });
+            while m.recent_faults.len() > FAULT_RECENT_CAP {
+                m.recent_faults.pop_front();
+            }
+        }
+        let j = w.judged();
+        let rec = Record {
+            job_id: j.map_or(0, |j| j.job_id),
+            run_id: j.map(|j| j.run_id),
+            run_attempt: j.map(|j| j.run_attempt),
+            runner: Some(w.runner.clone()),
+            verdict: j.map(|j| j.verdict.clone()),
+            ..Record::fault(&w.repo, "job_start", action, Some(cause))
+        };
+        if let Err(e) = self.audit.append(&rec).await {
+            warn!("audit append failed: {e}");
+        }
+    }
+
+    /// What follows the delivery of verdict `d` to `w`'s runner, by whether it
+    /// `landed`.
+    ///
+    /// An allow that landed let the job past its hook, and that is written
+    /// down ([`Self::record_passed_hook`]). A refusal is enforced by the kill
+    /// that follows it, landed or not. An allow that did not land is tried
+    /// again while the hook waits, and nothing is written for it.
+    async fn delivery_done(
+        &self,
+        w: &crate::job_start::Watch,
+        d: &crate::job_start::Delivery,
+        landed: anyhow::Result<()>,
+    ) {
+        match landed {
+            Ok(()) => {
+                if let Some(passed) = w.passed_by(d) {
+                    self.record_passed_hook(w, passed).await;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "{}: delivering the verdict to runner {}: {e:#}",
+                    w.repo, w.runner
+                );
+                if d.decision == crate::job_start::StartDecision::Allow {
+                    if let Some(w) = self.job_starts.lock().unwrap().get_mut(&w.runner) {
+                        w.redeliver();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write down that the job on `w`'s runner got past its job-started hook,
+    /// and how (ADR-0059 §2): one `job_start` line in the audit log.
+    ///
+    /// The watch that saw it ends here and does not outlive this process. A
+    /// restart adopts the runner mid-job (ADR-0011) and finds its worker
+    /// running with no hook waiting, which is also all it could see of a job
+    /// whose hook never ran. This line is what [`Self::adopt_scan`] gives the
+    /// new watch to tell the two apart ([`passed_hooks`]).
+    async fn record_passed_hook(
+        &self,
+        w: &crate::job_start::Watch,
+        passed: crate::job_start::Passed,
+    ) {
+        let j = w.judged();
+        let rec = Record {
+            label: j.map(|j| job_label(&w.repo, Some(&j.workflow), &j.job_name)),
+            ..Record::job_start(
+                &w.repo,
+                j.map_or(0, |j| j.job_id),
+                &w.runner,
+                passed.word(),
+                passed.run(),
+                j.map(|j| j.verdict.clone()),
+            )
+        };
+        self.metrics
+            .lock()
+            .await
+            .note_allowed_line(&w.repo, &w.runner, passed, now_ms());
+        if let Err(e) = self.audit.append(&rec).await {
+            warn!(
+                "{}: the record that runner {}'s job got past its hook ({}) was not written: \
+                 {e} — a restart before that job ends will find it in progress with no waiting \
+                 hook, and no record of why",
+                w.repo,
+                w.runner,
+                passed.word()
+            );
+        }
+    }
+
+    /// Find the job GitHub gave `w`'s runner, by its `runner_name`, and judge it
+    /// among the repository's in-progress and queued runs, every listing read
+    /// to its last page; `wide` also reads the recent runs GitHub lists under
+    /// neither. The [`Miss`](crate::job_start::Miss) says what stood in the way
+    /// while there is no verdict: the job is not listed, GitHub defers saying
+    /// whose code it runs, or GitHub did not answer.
+    async fn judge_started_job(
+        &self,
+        w: &crate::job_start::Watch,
+        wide: bool,
+    ) -> Result<crate::job_start::Judged, crate::job_start::Miss> {
+        use crate::job_start::Miss;
+        let (run, job) = self
+            .find_started_job(w, wide)
+            .await
+            .map_err(|e| Miss::Github(e.to_string()))?
+            .ok_or(Miss::NotListed)?;
+        // The job found by `runner_name` is the one the runner took, whatever
+        // follows: recorded so the runner's outcome names it should faber stop
+        // the runner here (#103), even when no later scan lists its run.
+        self.harvest_executed(&w.repo, &[(run.clone(), vec![job.clone()])], now_ms())
+            .await;
+        let unread = |why: String| Miss::Unread {
+            job_id: job.id,
+            why,
+        };
+        let code = match authorship::without_reads(&run) {
+            Some(code) => code,
+            None => match authorship::codes_of(&*self.gh, [&run])
+                .await
+                .remove(&run.id)
+            {
+                Some(Ok(code)) => code,
+                Some(Err(Deferred(why))) => return Err(unread(why)),
+                None => return Err(unread("the read gave no answer".to_string())),
             },
+        };
+        let Some(profile) = self.cfg.profiles.get(w.profile_idx) else {
+            return Err(unread("the runner's profile is gone".to_string()));
+        };
+        let verdict = gate::trust_verdict(&job_context(&run, &job, code), &profile.policy);
+        Ok(crate::job_start::Judged {
+            job_id: job.id,
+            run_id: run.id,
+            run_attempt: run.run_attempt,
+            job_name: job.name.clone(),
+            workflow: run.name.clone().unwrap_or_default(),
+            verdict: verdict_str(&verdict),
+            decision: crate::job_start::start_decision(&verdict, self.on_bypass()),
+            record_only: crate::job_start::allowed_only_under_record(&verdict, self.on_bypass()),
+        })
+    }
+
+    /// The run and job whose `runner_name` is `w`'s runner, if GitHub has it yet.
+    ///
+    /// The run the runner was minted for is read first, then every run GitHub
+    /// lists as in progress or queued. A `wide` search goes on to the runs
+    /// created in the last [`WIDE_SEARCH_WINDOW`] that GitHub has not completed,
+    /// whatever status it gives them. Jobs of an ordinary pull request have
+    /// been refused for want of a verdict after a search of the two active
+    /// listings found nothing for its whole deadline, each in a run whose
+    /// jobs had waited the better part of an hour; which status GitHub gave
+    /// those runs was not recorded, so the wide search does not depend on
+    /// one, and it logs the status of a run it finds. A completed run is left
+    /// out because its job cannot be the one waiting in the hook.
+    async fn find_started_job(
+        &self,
+        w: &crate::job_start::Watch,
+        wide: bool,
+    ) -> Result<Option<(WorkflowRun, Job)>, GithubError> {
+        let mine = |jobs: Vec<Job>| {
+            jobs.into_iter()
+                .find(|j| j.runner_name.as_deref() == Some(w.runner.as_str()))
+        };
+        let mut read: HashSet<u64> = HashSet::new();
+        if w.minted_run != 0 {
+            read.insert(w.minted_run);
+            if let Some(job) = mine(self.gh.run_jobs(&w.repo, w.minted_run).await?) {
+                let run = self.gh.run(&w.repo, w.minted_run).await?;
+                return Ok(Some((run, job)));
+            }
+        }
+        for status in ["in_progress", "queued"] {
+            for run in self.gh.runs_with_status(&w.repo, status).await? {
+                if !read.insert(run.id) {
+                    continue;
+                }
+                if let Some(job) = mine(self.gh.run_jobs(&w.repo, run.id).await?) {
+                    return Ok(Some((run, job)));
+                }
+            }
+        }
+        if !wide {
+            return Ok(None);
+        }
+        let since = now_ms().saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
+        for run in self.gh.runs_created_since(&w.repo, since).await? {
+            if run.status.as_deref() == Some("completed") || !read.insert(run.id) {
+                continue;
+            }
+            if let Some(job) = mine(self.gh.run_jobs(&w.repo, run.id).await?) {
+                info!(
+                    "{}: runner {}'s job {} is in run {}, which GitHub lists as {} and \
+                     under neither queued nor in_progress",
+                    w.repo,
+                    w.runner,
+                    job.id,
+                    run.id,
+                    run.status.as_deref().unwrap_or("no status"),
+                );
+                return Ok(Some((run, job)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The dashboard's line for a refusal at start or a hook fault.
+    fn job_start_view(&self, w: &crate::job_start::Watch, reason: &str) -> JobStartView {
+        let j = w.judged();
+        JobStartView {
+            ts_ms: now_ms(),
+            repo: w.repo.clone(),
+            run_id: j.map_or(0, |j| j.run_id),
+            job_id: j.map_or(0, |j| j.job_id),
+            job_name: j.map(|j| j.job_name.clone()).unwrap_or_default(),
+            workflow: j.map(|j| j.workflow.clone()).unwrap_or_default(),
+            runner: w.runner.clone(),
+            minted_for: w.minted_for,
+            reason: reason.to_string(),
+            verdict: j.map(|j| j.verdict.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Record a job refused when it started (ADR-0059 §6): not a bypass. The
+    /// repo is not held, its cache is kept, the learner learns nothing from the
+    /// runner, and auto-retry leaves the job alone.
+    ///
+    /// One refusal for a runner, whoever reports it ([`OncePerRunner`]): it is
+    /// counted once for its repository, and a line is written once for each
+    /// distinct reason. The watch a restart begins on a hook that is still
+    /// waiting refuses the job again, and that is the same refusal. What keeps
+    /// the learner and auto-retry off the job is done every time.
+    async fn record_refused_at_start(
+        &self,
+        w: &crate::job_start::Watch,
+        reason: crate::job_start::Reason,
+    ) {
+        let now = now_ms();
+        self.stopped_runners
+            .lock()
+            .unwrap()
+            .insert(w.runner.clone(), now);
+        let view = self.job_start_view(w, reason.word());
+        {
+            let mut m = self.metrics.lock().await;
+            if view.job_id != 0 {
+                m.note_refused_at_start(view.job_id, now);
+            }
+            if m.refusals_at_start
+                .note(&w.repo, &w.runner, reason.key(), now)
+                == Noted::Known
+            {
+                debug!(
+                    "{}: the refusal at start on runner {} is on record already ({})",
+                    w.repo,
+                    w.runner,
+                    reason.key()
+                );
+                return;
+            }
+            m.recent_refused_at_start.push_back(view.clone());
+            while m.recent_refused_at_start.len() > BYPASS_RECENT_CAP {
+                m.recent_refused_at_start.pop_front();
+            }
+        }
+        let job = if view.job_id == 0 {
+            match w.last_miss() {
+                Some(miss) => format!("a job faber did not judge ({})", miss.words()),
+                None => "a job faber did not find".to_string(),
+            }
+        } else {
+            format!(
+                "job {} ({} · {})",
+                view.job_id, view.workflow, view.job_name
+            )
+        };
+        let cause = format!(
+            "{job} was refused when it started on runner {}, minted for job {} ({}{})",
+            w.runner,
+            w.minted_for,
+            reason.word(),
+            if view.verdict.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", view.verdict)
+            }
+        );
+        warn!("{}: {cause}", w.repo);
+        {
+            let mut m = self.metrics.lock().await;
+            m.recent_faults.push_back(FaultEvent {
+                ts_ms: now,
+                repo: w.repo.clone(),
+                scope: "refused_at_start".to_string(),
+                action: reason.key().to_string(),
+                cause: cause.clone(),
+            });
+            while m.recent_faults.len() > FAULT_RECENT_CAP {
+                m.recent_faults.pop_front();
+            }
+        }
+        let rec = Record {
+            job_id: view.job_id,
+            run_id: (view.run_id != 0).then_some(view.run_id),
+            runner: Some(w.runner.clone()),
+            verdict: (!view.verdict.is_empty()).then(|| view.verdict.clone()),
+            label: (view.job_id != 0)
+                .then(|| job_label(&w.repo, Some(&view.workflow), &view.job_name)),
+            ..Record::fault(&w.repo, "refused_at_start", reason.key(), Some(cause))
+        };
+        if let Err(e) = self.audit.append(&rec).await {
+            warn!("audit append failed: {e}");
+        }
+    }
+
+    /// One `hook_fault` line on the faults feed and in the audit log, and the
+    /// 7-day count (ADR-0059 §2): a job in progress with no waiting hook. Loud
+    /// wherever a bypass is.
+    ///
+    /// Once for a runner, whoever reports it and however often
+    /// ([`Metrics::note_hook_fault`]): the fault is counted once, and a line
+    /// is written once for each `action` faber took over it. Returns whether
+    /// this report was written.
+    async fn record_hook_fault_line(
+        &self,
+        repo: &str,
+        runner: &str,
+        job_id: Option<u64>,
+        run_id: Option<u64>,
+        action: &str,
+        cause: String,
+    ) -> bool {
+        let now = now_ms();
+        let count = {
+            let mut m = self.metrics.lock().await;
+            if m.note_hook_fault(repo, runner, action, now) == Noted::Known {
+                debug!("{repo}: hook fault on runner {runner} is on record already ({action})");
+                return false;
+            }
+            m.recent_faults.push_back(FaultEvent {
+                ts_ms: now,
+                repo: repo.to_string(),
+                scope: "hook_fault".to_string(),
+                action: action.to_string(),
+                cause: cause.clone(),
+            });
+            while m.recent_faults.len() > FAULT_RECENT_CAP {
+                m.recent_faults.pop_front();
+            }
+            m.hook_faults_since(now)
+        };
+        warn!("{repo}: hook fault — {cause}");
+        if let Some(msg) = hook_fault_warning(count) {
+            warn!("{msg}");
+        }
+        let rec = Record {
+            job_id: job_id.unwrap_or(0),
+            run_id,
+            runner: Some(runner.to_string()),
+            ..Record::fault(repo, "hook_fault", action, Some(cause))
+        };
+        if let Err(e) = self.audit.append(&rec).await {
+            warn!("audit append failed: {e}");
+        }
+        true
+    }
+
+    /// Try again every bypass kill that failed (ADR-0059 §4: faber retries until
+    /// the runner is gone). A runner whose claim has gone has exited, which is
+    /// what the kill was for.
+    async fn retry_bypass_kills(&self) {
+        let pending: Vec<(BypassView, bool)> = {
+            let mut retries = self.kill_retries.lock().unwrap();
+            std::mem::take(&mut *retries).into_values().collect()
+        };
+        for (b, bypass) in pending {
+            self.kill_runner(&b, bypass).await;
         }
     }
 
@@ -9439,6 +11248,95 @@ fn find_bypasses(
         }
     }
     out
+}
+
+/// Where a found bypass stands with the job-start check (ADR-0059 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartStanding {
+    /// No refusal at start applies: judge it as a bypass, as before.
+    None,
+    /// Its runner's job start is still being judged: wait for that.
+    Undecided,
+    /// Refused at start, and no step after the hook's ran: not a bypass.
+    RefusedAtStart,
+    /// Refused at start, yet a step after the hook's started: a bypass, and a
+    /// hook fault.
+    RanPastRefusal,
+    /// Allowed at its start by faber's own record, and stopped since on a
+    /// later judgement or because that allow no longer holds: not a bypass.
+    /// Its code ran under an allow that was right by the rules then in force.
+    StoppedAfterStart,
+    /// Allowed at its start by an allow line of faber's own record, and not
+    /// yet stopped: the gate now refuses it, so it is stopped, and no bypass.
+    AllowedAtStart,
+}
+
+/// The boot and dashboard warning while hook faults have been seen this week
+/// (ADR-0059 §2, §6): a runner ran a job's steps without faber's verdict.
+fn hook_fault_warning(faults_7d: usize) -> Option<String> {
+    (faults_7d > 0).then(|| {
+        format!(
+            "{faults_7d} hook fault{} in the last 7 days — a runner ran a job's steps with no \
+             job-started hook waiting for faber's verdict (ADR-0059). Check the runner image \
+             honours ACTIONS_RUNNER_HOOK_JOB_STARTED and runs a .js hook on its bundled Node.",
+            if faults_7d == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// The boot line naming how many jobs each repository had refused at start
+/// this week (ADR-0059 §4), so the record is on hand where GitHub may keep no
+/// log of the killed step.
+fn refused_at_start_note(per_repo: &BTreeMap<String, usize>) -> Option<String> {
+    (!per_repo.is_empty()).then(|| {
+        let list: Vec<String> = per_repo.iter().map(|(r, n)| format!("{r} ({n})")).collect();
+        format!(
+            "jobs refused when they started in the last 7 days, before any of their steps \
+             (ADR-0059): {}",
+            list.join(", ")
+        )
+    })
+}
+
+/// The audit fault lines of `scope` in `entries`, in the order they hold them.
+fn replayed_scope<'a>(
+    entries: &'a [crate::audit::Entry],
+    scope: &'a str,
+) -> impl Iterator<Item = &'a crate::audit::Entry> {
+    entries
+        .iter()
+        .filter(move |e| e.kind == "fault" && e.result.as_deref() == Some(scope))
+}
+
+/// The runners whose job faber stopped after its start, in audit `entries`:
+/// `(repo, runner, ts_ms, allowed_at_start)`.
+///
+/// `allowed_at_start` is whether faber's own record says it had let that job
+/// past its hook with an allow: a `job_start` line for the same repository
+/// and runner that names the run and attempt of the job that was stopped, or
+/// any such line where the job was stopped without being judged. A runner
+/// takes one job, so a line with no judged job to compare is about that job.
+fn replayed_stops_after_start(entries: &[crate::audit::Entry]) -> Vec<(String, String, u64, bool)> {
+    use crate::job_start::Passed;
+    let lines = passed_hooks(entries);
+    replayed_scope(entries, "job_start")
+        .filter(|e| e.action.as_deref() == Some("stopped_after_start"))
+        .filter_map(|e| {
+            let runner = e.runner.clone()?;
+            let allowed_at_start = match lines.get(&(e.repo.clone(), runner.clone())) {
+                Some(Passed::Allowed {
+                    run_id,
+                    run_attempt,
+                    ..
+                }) => e
+                    .run_id
+                    .zip(e.run_attempt)
+                    .is_none_or(|run| run == (*run_id, *run_attempt)),
+                Some(Passed::Unverified) | None => false,
+            };
+            Some((e.repo.clone(), runner, e.ts_ms, allowed_at_start))
+        })
+        .collect()
 }
 
 /// What enforcement does about one bypass (ADR-0030). Everything or nothing:
@@ -10056,7 +11954,7 @@ pub(crate) mod tests {
     /// A fan-out run: many jobs under one run id, each with its own status and the
     /// runner GitHub gave it. Mirrors the live shape that stranded claims — a wide
     /// deploy run where all but one job had finished.
-    fn fanout_run(jobs: &[(u64, &str, Option<&str>)]) -> (WorkflowRun, Vec<Job>) {
+    pub(crate) fn fanout_run(jobs: &[(u64, &str, Option<&str>)]) -> (WorkflowRun, Vec<Job>) {
         let (run, _) = run_with_job(0, "queued");
         let jobs = jobs
             .iter()
@@ -10091,6 +11989,11 @@ pub(crate) mod tests {
         ])];
         let live = live_job_ids(&runs);
         assert_eq!(live, [3, 4].into_iter().collect::<HashSet<u64>>());
+        // #103: of those, only the one GitHub has handed to a runner has started.
+        assert_eq!(
+            started_job_ids(&runs),
+            [3].into_iter().collect::<HashSet<u64>>()
+        );
     }
 
     // --- cohort sizing (issue #13) ----------------------------------------
@@ -10372,114 +12275,6 @@ pub(crate) mod tests {
         assert!(!labels_compatible(&[], &["faber".to_string()]));
     }
 
-    #[test]
-    fn attribution_keys_on_the_job_the_runner_actually_ran() {
-        // Live-observed scrambling: the runner minted for job 2 was handed job 1.
-        // Learning must land on job 1's class, not job 2's.
-        let mut map = HashMap::new();
-        let runs = vec![fanout_run(&[(1, "completed", Some("faber-2-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
-        let (key, label, ran) =
-            executed_class(&map, "owner/demo", "faber-2-100").expect("mapping harvested");
-        assert_eq!(key, class_key("owner/demo", 900, "job1"));
-        assert_eq!(label, "owner/demo · workflow · job1");
-        assert_eq!(ran, 1);
-    }
-
-    #[test]
-    fn attribution_is_absent_for_an_unknown_or_foreign_runner() {
-        let mut map = HashMap::new();
-        // A queued job has no runner; a non-faber runner is not ours to learn from.
-        let runs = vec![fanout_run(&[
-            (1, "queued", None),
-            (2, "completed", Some("gh-hosted-7")),
-        ])];
-        harvest_executed(&mut map, &runs, 1_000);
-        assert!(map.is_empty());
-        // An unmapped runner yields no attribution, so its run is kept out of the
-        // learner rather than attributed to the job it was minted for.
-        assert!(executed_class(&map, "owner/demo", "faber-9-100").is_none());
-    }
-
-    /// The October 2026 miss: a runner minted for one job took an older job of its
-    /// run, ran it in seconds, and exited before the next scan, so the scan-fed map
-    /// had nothing and the run went down as the minted-for job's. A miss asks GitHub
-    /// over the runs changed since admission, and only those.
-    #[tokio::test]
-    async fn attribution_asks_github_when_the_runner_beat_the_scan() {
-        let (base, seen) = spawn_routed_api(|req| match req {
-            r if r.contains("/actions/runs?status=completed") => (
-                "200 OK",
-                r#"{"workflow_runs":[
-                    {"id":41,"event":"release","workflow_id":900,"name":"Release",
-                     "repository":{"full_name":"owner/demo","private":true},
-                     "updated_at":"2026-03-02T10:01:30Z"},
-                    {"id":7,"event":"push","workflow_id":901,"name":"CI",
-                     "repository":{"full_name":"owner/demo","private":true},
-                     "updated_at":"2026-03-02T04:00:00Z"}]}"#,
-            ),
-            r if r.contains("/actions/runs?status=") => ("200 OK", r#"{"workflow_runs":[]}"#),
-            r if r.contains("/actions/runs/41/jobs") => (
-                "200 OK",
-                r#"{"jobs":[
-                    {"id":671,"name":"build","status":"completed",
-                     "runner_name":"faber-904-100"},
-                    {"id":904,"name":"test","status":"queued"}]}"#,
-            ),
-            _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
-        })
-        .await;
-        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
-        let admitted = crate::retry::parse_rfc3339_to_ms("2026-03-02T10:00:00Z").unwrap();
-
-        let (key, label, ran) = orch
-            .executed_class("owner/demo", "faber-904-100", admitted)
-            .await
-            .expect("found by asking GitHub");
-        assert_eq!(ran, 671);
-        assert_eq!(key, class_key("owner/demo", 900, "build"));
-        assert_eq!(label, "owner/demo · Release · build");
-        let asked = seen.lock().unwrap().clone();
-        assert!(
-            !asked.iter().any(|r| r.contains("/runs/7/jobs")),
-            "a run untouched since admission is not read: {asked:?}"
-        );
-
-        // The answer is kept, so asking again costs nothing.
-        let before = seen.lock().unwrap().len();
-        assert!(orch
-            .executed_class("owner/demo", "faber-904-100", admitted)
-            .await
-            .is_some());
-        assert_eq!(seen.lock().unwrap().len(), before);
-    }
-
-    /// A runner no job names stays unattributed after the lookup, rather than
-    /// falling back to the job it was minted for.
-    #[tokio::test]
-    async fn attribution_stays_absent_when_github_names_no_job() {
-        let (base, _seen) = spawn_routed_api(|_| ("200 OK", r#"{"workflow_runs":[]}"#)).await;
-        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
-        assert!(orch
-            .executed_class("owner/demo", "faber-9-100", 0)
-            .await
-            .is_none());
-    }
-
-    #[test]
-    fn attribution_map_is_bounded_by_ttl() {
-        let mut map = HashMap::new();
-        let runs = vec![fanout_run(&[(1, "completed", Some("faber-1-100"))])];
-        harvest_executed(&mut map, &runs, 1_000);
-        assert_eq!(map.len(), 1);
-        // A later cycle with nothing new ages the stale mapping out.
-        let ttl = EXECUTED_TTL.as_millis() as u64;
-        harvest_executed(&mut map, &[], 1_000 + ttl);
-        assert_eq!(map.len(), 1, "still inside the TTL");
-        harvest_executed(&mut map, &[], 1_001 + ttl);
-        assert!(map.is_empty(), "past the TTL");
-    }
-
     #[tokio::test]
     async fn persisting_skip_records_once_across_cycles() {
         let profiles = profiles();
@@ -10588,6 +12383,7 @@ pub(crate) mod tests {
                 pr: None,
                 run_created_at: None,
                 attempt: 1,
+                private: true,
             }],
             "cycle 1 claims + intends"
         );
@@ -10783,7 +12579,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parked_verdict_reclaims_gone_and_completed_keeps_active() {
+    fn parked_verdict_reclaims_gone_completed_and_started_keeps_waiting() {
         use ClaimVerdict::*;
         // 404 (job/run deleted) and completed ⇒ the job will never want a runner.
         assert_eq!(parked_verdict(None), Reclaim("job gone (404)"));
@@ -10791,9 +12587,16 @@ pub(crate) mod tests {
             parked_verdict(Some(&job_with_status(1, "completed"))),
             Reclaim("job completed")
         );
-        // Anything still active is kept — never released unconfirmed (this is what
-        // stops a still-queued, later-page job from being double-provisioned).
-        for s in ["queued", "in_progress", "waiting", "requested", "pending"] {
+        // #103: a parked claim has no runner, so a started job is another
+        // runner's, and one minted now would take a job nobody judged for it.
+        assert_eq!(
+            parked_verdict(Some(&job_with_status(1, "in_progress"))),
+            Reclaim(PARKED_JOB_STARTED)
+        );
+        // Anything still waiting for a runner is kept — never released unconfirmed
+        // (this is what stops a still-queued, later-page job from being
+        // double-provisioned).
+        for s in ["queued", "waiting", "requested", "pending"] {
             assert_eq!(
                 parked_verdict(Some(&job_with_status(1, s))),
                 Keep,
@@ -10811,30 +12614,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_job_counts_as_started_here_only_on_a_runner_this_host_minted() {
-        let local: HashSet<String> = ["faber-1-100".to_string()].into();
+    fn a_job_counts_as_started_only_on_the_claims_own_runner() {
+        let mine = Some("faber-1-100");
         let on = |status: &str, runner: Option<&str>| {
             let mut j = job_with_status(1, status);
             j.runner_name = runner.map(str::to_string);
             j
         };
-        assert!(job_started_here(
+        assert!(job_started_on(
             &on("in_progress", Some("faber-1-100")),
-            &local
+            mine
         ));
-        assert!(!job_started_here(
+        // A peer host's runner, or another claim's runner on this host: not this
+        // claim's runner working.
+        assert!(!job_started_on(
             &on("in_progress", Some("faber-9-900")),
-            &local
+            mine
         ));
-        assert!(!job_started_here(
-            &on("completed", Some("faber-9-900")),
-            &local
-        ));
-        assert!(!job_started_here(&on("in_progress", None), &local));
-        assert!(!job_started_here(
-            &on("queued", Some("faber-1-100")),
-            &local
-        ));
+        assert!(!job_started_on(&on("completed", Some("faber-9-900")), mine));
+        assert!(!job_started_on(&on("in_progress", None), mine));
+        assert!(!job_started_on(&on("queued", Some("faber-1-100")), mine));
+        // A claim with no runner yet holds no job.
+        assert!(!job_started_on(&on("in_progress", None), None));
     }
 
     #[test]
@@ -10960,22 +12761,45 @@ pub(crate) mod tests {
     #[test]
     fn executing_live_job_needs_a_still_live_job_that_names_the_runner() {
         let ours = "faber-42-1700";
-        let executed: HashMap<String, ExecutedJob> = [(
-            ours.to_string(),
+        let executed: Harvest = [(
+            ("owner/demo".to_string(), ours.to_string()),
             ExecutedJob {
                 job_id: 7,
                 workflow_id: 1,
                 workflow_name: None,
                 job_name: "test".to_string(),
                 seen_ms: 0,
+                ..ExecutedJob::default()
             },
         )]
         .into();
-        assert!(executing_live_job(&executed, ours, &[7].into()));
+        assert!(executing_live_job(
+            &executed,
+            "owner/demo",
+            ours,
+            &[7].into()
+        ));
         // The job it ran has finished: a JIT runner runs exactly one, so it is done.
-        assert!(!executing_live_job(&executed, ours, &HashSet::new()));
+        assert!(!executing_live_job(
+            &executed,
+            "owner/demo",
+            ours,
+            &HashSet::new()
+        ));
+        // One of the same name on another repo is another runner.
+        assert!(!executing_live_job(
+            &executed,
+            "owner/other",
+            ours,
+            &[7].into()
+        ));
         // Another runner, including a peer's twin, is not ours.
-        assert!(!executing_live_job(&executed, "faber-42-1703", &[7].into()));
+        assert!(!executing_live_job(
+            &executed,
+            "owner/demo",
+            "faber-42-1703",
+            &[7].into()
+        ));
     }
 
     #[test]
@@ -11298,14 +13122,15 @@ pub(crate) mod tests {
         });
 
         // The job GitHub records as running on runner A, harvested from the scan.
-        let executed: HashMap<String, ExecutedJob> = [(
-            runner_a.to_string(),
+        let executed: Harvest = [(
+            ("owner/demo".to_string(), runner_a.to_string()),
             ExecutedJob {
                 job_id: JOB_2,
                 workflow_id: 1,
                 workflow_name: None,
                 job_name: "job 2".to_string(),
                 seen_ms: 0,
+                ..ExecutedJob::default()
             },
         )]
         .into();
@@ -11339,7 +13164,7 @@ pub(crate) mod tests {
                 1..=6 => [JOB_2].into(),
                 _ => HashSet::new(),
             };
-            let executing = executing_live_job(&executed, runner_a, &live);
+            let executing = executing_live_job(&executed, "owner/demo", runner_a, &live);
             let life = runner_life(&listed, runner_a, executing);
             let (verdict, window) =
                 admitted_verdict(job_1, life, ContainerLife::Unknown, idle_since, now, grace);
@@ -11411,21 +13236,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn job_life_matches_the_parked_reading_of_the_same_fetch() {
-        // 404 and completed are terminal; everything else may still want a runner —
-        // the same split `parked_verdict` makes, so the two phases can't disagree.
+    fn job_life_matches_the_parked_reading_of_the_same_fetch_but_for_a_started_job() {
+        // 404 and completed are terminal in both phases, and a job still waiting
+        // for a runner is active in both, so the two can't disagree about what
+        // "this job is done" means.
         assert_eq!(job_life(None), JobLife::Terminal);
         assert_eq!(
-            job_life(Some(&job_with_status(1, "completed"))),
-            JobLife::Terminal
+            parked_verdict(None),
+            ClaimVerdict::Reclaim("job gone (404)")
         );
-        for s in ["queued", "in_progress", "waiting", "requested", "pending"] {
-            assert_eq!(
-                job_life(Some(&job_with_status(1, s))),
-                JobLife::Active,
-                "a {s} job is still active"
-            );
+        let completed = job_with_status(1, "completed");
+        assert_eq!(job_life(Some(&completed)), JobLife::Terminal);
+        assert!(matches!(
+            parked_verdict(Some(&completed)),
+            ClaimVerdict::Reclaim(_)
+        ));
+        for s in ["queued", "waiting", "requested", "pending"] {
+            let job = job_with_status(1, s);
+            assert_eq!(job_life(Some(&job)), JobLife::Active, "a {s} job is active");
+            assert_eq!(parked_verdict(Some(&job)), ClaimVerdict::Keep, "{s}");
         }
+        // The one deliberate difference (#103): an `in_progress` job is active
+        // for an admitted claim, whose own runner may be running it, and reclaims
+        // a parked one, which has no runner to be running it.
+        let started = job_with_status(1, "in_progress");
+        assert_eq!(job_life(Some(&started)), JobLife::Active);
+        assert_eq!(
+            parked_verdict(Some(&started)),
+            ClaimVerdict::Reclaim(PARKED_JOB_STARTED)
+        );
     }
 
     #[test]
@@ -12541,10 +14380,14 @@ pub(crate) mod tests {
             mcpu: 2000,
             disk_mib: 512,
             shadow_mib: 3000,
+            shadow_p90_mib: 2800,
         };
         let mut d = crate::docker::DockerConfig::new("ghcr.io/owner/my-runner:latest".into());
         let none = with_services(base, &Backend::Docker(d.clone()));
-        assert_eq!((none.mib, none.shadow_mib), (4096, 3000));
+        assert_eq!(
+            (none.mib, none.shadow_mib, none.shadow_p90_mib),
+            (4096, 3000, 2800)
+        );
 
         d.services = plan(&[
             ("postgres", Some("16"), 2048),
@@ -12552,7 +14395,10 @@ pub(crate) mod tests {
             ("mailpit", None, 128),
         ]);
         let r = with_services(base, &Backend::Docker(d));
-        assert_eq!((r.mib, r.shadow_mib), (4096 + 384, 3000 + 384));
+        assert_eq!(
+            (r.mib, r.shadow_mib, r.shadow_p90_mib),
+            (4096 + 384, 3000 + 384, 2800 + 384)
+        );
         assert_eq!((r.mcpu, r.disk_mib), (2000, 512), "memory only");
     }
 
@@ -12957,6 +14803,7 @@ pub(crate) mod tests {
                     event: "push".to_string(),
                     started_ms: 0,
                     step: Arc::new(std::sync::Mutex::new(None)),
+                    occupant: Arc::default(),
                     started: Arc::new(AtomicBool::new(false)),
                     cancel: watch::channel(false).0,
                     admitted: Arc::new(AtomicBool::new(false)),
@@ -13113,6 +14960,7 @@ pub(crate) mod tests {
             mcpu: 0,
             disk_mib: 0,
             shadow_mib: orch.limiter.snapshot().budget_mib,
+            shadow_p90_mib: orch.limiter.snapshot().budget_mib,
         });
         orch.inflight.lock().await.insert(
             JOB,
@@ -13126,6 +14974,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -13156,6 +15005,7 @@ pub(crate) mod tests {
                 pr: None,
                 run_created_at: None,
                 attempt: 1,
+                private: true,
                 job_labels: labels,
             },
         );
@@ -13237,7 +15087,9 @@ pub(crate) mod tests {
         );
         // #105: the mint is on faber's own record, exactly as registered — the line a
         // later process vouches for this runner by, and for nothing else.
-        let mints = mint_records(&orch.audit.read_since(0));
+        let mints: HashSet<_> = mint_records(&orch.audit.read_since(0))
+            .into_keys()
+            .collect();
         assert_eq!(
             mints,
             HashSet::from([("owner/demo".to_string(), registered.name.clone())])
@@ -13339,7 +15191,7 @@ pub(crate) mod tests {
         };
         *claim.runner_name.lock().unwrap() = Some("faber-7-1000".to_string());
         orch.inflight.lock().await.insert(7, claim);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         assert!(
             seen.lock().unwrap().is_empty(),
             "nothing may be asked of GitHub"
@@ -13350,7 +15202,7 @@ pub(crate) mod tests {
         let ours = drain_claim(watch::channel(false).0, true);
         *ours.runner_name.lock().unwrap() = Some("faber-8-2000".to_string());
         orch.inflight.lock().await.insert(8, ours);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let seen = seen.lock().unwrap().clone();
         assert!(
             seen.iter().any(|r| r.contains("/actions/jobs/8")),
@@ -13360,6 +15212,57 @@ pub(crate) mod tests {
             !seen.iter().any(|r| r.contains("/actions/jobs/7")),
             "{seen:?}"
         );
+    }
+
+    /// #103: a parked claim whose job has started is cancelled before it mints,
+    /// whether the scan saw the job `in_progress` or the claim's own fetch reads
+    /// it so; one whose job still waits for a runner keeps its claim.
+    #[tokio::test]
+    async fn a_parked_claim_whose_job_has_started_is_cancelled_before_it_mints() {
+        let (base, seen) = spawn_routed_api(|request| {
+            if request.starts_with("GET /repos/owner/demo/actions/jobs/3 ") {
+                (
+                    "200 OK",
+                    r#"{"id":3,"name":"build","status":"in_progress","runner_name":"faber-9-1"}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/4 ") {
+                ("200 OK", r#"{"id":4,"name":"build","status":"waiting"}"#)
+            } else {
+                ("404 Not Found", r#"{"message":"stand-in"}"#)
+            }
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        // 1: the scan saw it in progress. 2: the scan saw it queued. 3: not in the
+        // scan, and its fetch reads in progress. 4: not in the scan, and waiting.
+        let mut cancels = HashMap::new();
+        for job in [1u64, 2, 3, 4] {
+            let (tx, rx) = watch::channel(false);
+            orch.inflight
+                .lock()
+                .await
+                .insert(job, drain_claim(tx, false));
+            cancels.insert(job, rx);
+        }
+        let live: HashSet<u64> = [1, 2].into();
+        let started: HashSet<u64> = [1].into();
+        reconcile_claims(&orch, &live, &started).await;
+
+        assert!(*cancels[&1].borrow(), "started, by the scan: cancelled");
+        assert!(!*cancels[&2].borrow(), "queued: kept");
+        assert!(
+            *cancels[&3].borrow(),
+            "started, by its own fetch: cancelled"
+        );
+        assert!(!*cancels[&4].borrow(), "waiting: kept");
+        let seen = seen.lock().unwrap().clone();
+        for job in [1, 2] {
+            let path = format!("/actions/jobs/{job} ");
+            assert!(
+                !seen.iter().any(|r| r.contains(&path)),
+                "the scan settled job {job}: no fetch of it: {seen:?}"
+            );
+        }
     }
 
     /// A claim reads `running` once its runner is busy, whichever job it holds.
@@ -13415,7 +15318,7 @@ pub(crate) mod tests {
             "nothing is known before a pass"
         );
 
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let want = vec![
             // Own job queued, runner busy on a sibling.
             (7, JobPhase::Running),
@@ -13425,6 +15328,183 @@ pub(crate) mod tests {
             (9, JobPhase::Starting),
         ];
         assert_eq!(phases(orch.view().await), want);
+    }
+
+    /// An in-flight row names the job that occupies its slot, never the job its
+    /// claim was minted for. A JIT runner is not pinned: GitHub hands it a
+    /// sibling while the minted job runs on a peer's runner, or on another
+    /// claim's runner here. The row shows the sibling's identity and live step,
+    /// keeps the minted job as `minted_for`, and the minted job's step (another
+    /// runner's) is shown nowhere. The claims are still reconciled against their
+    /// own jobs: only what is displayed follows the runner.
+    #[tokio::test]
+    async fn a_row_names_the_job_its_runner_was_handed_not_the_one_it_was_minted_for() {
+        let (base, seen) = spawn_routed_api(|request| {
+            if request.starts_with("GET /repos/owner/demo/actions/jobs/7 ") {
+                // Claim 7's own job, running on a peer host's runner.
+                (
+                    "200 OK",
+                    r#"{"id":7,"name":"build","status":"in_progress","runner_name":"faber-7-5555",
+                        "steps":[{"name":"peer step","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/20 ") {
+                // The sibling claim 7's runner was handed.
+                (
+                    "200 OK",
+                    r#"{"id":20,"name":"e2e","status":"in_progress","runner_name":"faber-7-1000",
+                        "steps":[{"name":"Set up job","status":"completed","number":1},
+                                 {"name":"build + test","status":"in_progress","number":2},
+                                 {"name":"Complete job","status":"queued","number":3}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/8 ") {
+                // Claim 8's own job, on its own runner.
+                (
+                    "200 OK",
+                    r#"{"id":8,"name":"build","status":"in_progress","runner_name":"faber-8-2000",
+                        "steps":[{"name":"lint","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/9 ") {
+                // Claim 9's own job, taken by claim 10's runner on this host.
+                (
+                    "200 OK",
+                    r#"{"id":9,"name":"unit","status":"in_progress","runner_name":"faber-10-4000",
+                        "steps":[{"name":"cargo test","status":"in_progress","number":1}]}"#,
+                )
+            } else if request.starts_with("GET /repos/owner/demo/actions/jobs/10 ") {
+                ("200 OK", r#"{"id":10,"name":"build","status":"queued"}"#)
+            } else if request.starts_with("GET /repos/owner/demo/actions/runners?per_page=100 ") {
+                (
+                    "200 OK",
+                    r#"{"total_count":4,"runners":[
+                        {"id":1,"name":"faber-7-1000","status":"online","busy":true,"labels":[]},
+                        {"id":2,"name":"faber-8-2000","status":"online","busy":true,"labels":[]},
+                        {"id":3,"name":"faber-9-3000","status":"online","busy":false,"labels":[]},
+                        {"id":4,"name":"faber-10-4000","status":"online","busy":true,"labels":[]}
+                    ]}"#,
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"stand-in"}"#)
+            }
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        let mut cancels = HashMap::new();
+        for (job, runner) in [
+            (7, "faber-7-1000"),
+            (8, "faber-8-2000"),
+            (9, "faber-9-3000"),
+            (10, "faber-10-4000"),
+        ] {
+            let (tx, rx) = watch::channel(false);
+            cancels.insert(job, rx);
+            let mut claim = drain_claim(tx, true);
+            claim.pr = Some(1);
+            claim.workflow = Some("CI".to_string());
+            *claim.runner_name.lock().unwrap() = Some(runner.to_string());
+            orch.inflight.lock().await.insert(job, claim);
+        }
+        // What the discovery scan harvested: which job each runner was handed,
+        // with the identity of the run it is in.
+        {
+            let mut executed = orch.executed.lock().await;
+            executed.insert(
+                ("owner/demo".to_string(), "faber-7-1000".to_string()),
+                ExecutedJob {
+                    job_id: 20,
+                    workflow_id: 2,
+                    workflow_name: Some("E2E".to_string()),
+                    job_name: "e2e".to_string(),
+                    pr: Some(42),
+                    branch: Some("feat/x".to_string()),
+                    event: "pull_request".to_string(),
+                    seen_ms: now_ms(),
+                },
+            );
+            executed.insert(
+                ("owner/demo".to_string(), "faber-10-4000".to_string()),
+                ExecutedJob {
+                    job_id: 9,
+                    workflow_id: 1,
+                    workflow_name: Some("CI".to_string()),
+                    job_name: "unit".to_string(),
+                    pr: Some(1),
+                    branch: Some("main".to_string()),
+                    event: "push".to_string(),
+                    seen_ms: now_ms(),
+                },
+            );
+        }
+
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
+        let view = orch.view().await;
+        let row = |minted: u64| {
+            view.inflight
+                .iter()
+                .find(|v| v.minted_for.unwrap_or(v.job_id) == minted)
+                .unwrap_or_else(|| panic!("a row for claim {minted}"))
+        };
+
+        // Claim 7: its runner runs the sibling, so the row is the sibling's.
+        let r = row(7);
+        assert_eq!(r.job_id, 20);
+        assert_eq!(r.minted_for, Some(7));
+        assert_eq!(r.pr, Some(42));
+        assert_eq!(r.branch.as_deref(), Some("feat/x"));
+        assert_eq!(r.workflow.as_deref(), Some("E2E"));
+        assert_eq!(r.job_name, "e2e");
+        assert_eq!(r.event, "pull_request");
+        let step = r.step.as_ref().expect("the sibling's live step");
+        assert_eq!(
+            (step.name.as_str(), step.index, step.total),
+            ("build + test", 2, 3),
+            "never the peer's step of the minted job"
+        );
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Claim 8: its runner runs its own job; the row is unchanged.
+        let r = row(8);
+        assert_eq!((r.job_id, r.minted_for), (8, None));
+        assert_eq!(r.job_name, "build");
+        assert_eq!(r.step.as_ref().map(|s| s.name.as_str()), Some("lint"));
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Claim 9: its own job runs on claim 10's runner, and its own runner is
+        // idle. It is not running here, and the other runner's step is not its.
+        let r = row(9);
+        assert_eq!((r.job_id, r.minted_for), (9, None));
+        assert!(r.step.is_none(), "{:?}", r.step);
+        assert_eq!(r.phase, JobPhase::Starting);
+
+        // Claim 10: its runner runs job 9, so the row is job 9's.
+        let r = row(10);
+        assert_eq!((r.job_id, r.minted_for), (9, Some(10)));
+        assert_eq!(r.job_name, "unit");
+        assert_eq!(r.step.as_ref().map(|s| s.name.as_str()), Some("cargo test"));
+        assert_eq!(r.phase, JobPhase::Running);
+
+        // Reconciliation is untouched: every claim is judged on its own job, and
+        // none with a busy runner is reclaimed.
+        let requests = seen.lock().unwrap().clone();
+        for job in [7, 8, 9, 10] {
+            let path = format!("GET /repos/owner/demo/actions/jobs/{job} ");
+            assert!(
+                requests.iter().any(|r| r.starts_with(&path)),
+                "claim {job} polls its own job: {requests:?}"
+            );
+        }
+        for job in [7, 8, 10] {
+            assert!(!*cancels[&job].borrow(), "busy runner {job}: kept");
+        }
+        // One read per crossed claim, for the sibling's step, and none for a
+        // sibling another claim already polled as its own job this pass.
+        for job in [20, 9] {
+            let path = format!("GET /repos/owner/demo/actions/jobs/{job} ");
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with(&path)).count(),
+                1,
+                "job {job} is read once: {requests:?}"
+            );
+        }
     }
 
     /// #105's third rule through adoption itself. The container a `mint` line of
@@ -13454,6 +15534,7 @@ pub(crate) mod tests {
                 7,
                 "faber-7-1000",
                 "linux-docker",
+                "owner/demo · ci · build",
             ))
             .await
             .expect("audit append");
@@ -13509,7 +15590,7 @@ pub(crate) mod tests {
             "nothing is sent about a runner no record names"
         );
 
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let requests = seen.lock().unwrap().clone();
         assert!(
             requests.iter().any(|r| r.contains("/actions/jobs/7")),
@@ -13529,7 +15610,7 @@ pub(crate) mod tests {
 
     /// A stand-in for api.github.com that records each request line and answers
     /// it with whatever `route` gives for that line: a status and a JSON body.
-    async fn spawn_routed_api(
+    pub(crate) async fn spawn_routed_api(
         route: fn(&str) -> (&'static str, &'static str),
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13862,6 +15943,7 @@ pub(crate) mod tests {
                 services: Default::default(),
                 mirror: None,
                 vm_layout: Default::default(),
+                job_start: Default::default(),
                 waste,
             },
             owner: "owner".to_string(),
@@ -13888,6 +15970,9 @@ pub(crate) mod tests {
             minted: std::sync::Mutex::new(HashMap::new()),
             repo_holds: std::sync::Mutex::new(BTreeMap::new()),
             cache_purges: std::sync::Mutex::new(BTreeSet::new()),
+            kill_retries: std::sync::Mutex::new(BTreeMap::new()),
+            job_starts: std::sync::Mutex::new(HashMap::new()),
+            stopped_runners: std::sync::Mutex::new(HashMap::new()),
             profile_images: std::sync::Mutex::new(profile_images),
             retirements: std::sync::Mutex::new(Retirements::default()),
             verdicts_running: Arc::new(AtomicBool::new(false)),
@@ -13959,8 +16044,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 7,
-                executed_job_id: Some(9),
+                ran: RanJob::from_line(7, Some(9), None),
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · visual"),
                 profile: "linux-docker",
@@ -13969,6 +16054,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -13998,8 +16084,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 7,
-                executed_job_id: None,
+                ran: RanJob::assumed(7),
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "linux-docker",
@@ -14008,6 +16094,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -14034,8 +16121,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 7,
-                executed_job_id: None,
+                ran: RanJob::assumed(7),
+                run_id: None,
                 class: None,
                 label: None,
                 profile: "macos",
@@ -14044,6 +16131,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 1_000,
+                own: None,
             },
             &report,
         )
@@ -14072,6 +16160,7 @@ pub(crate) mod tests {
             event: "push".to_string(),
             started_ms: 0,
             step: Arc::new(std::sync::Mutex::new(None)),
+            occupant: Arc::default(),
             started: Arc::new(AtomicBool::new(false)),
             cancel: watch::channel(false).0,
             admitted: Arc::new(AtomicBool::new(true)),
@@ -14089,8 +16178,8 @@ pub(crate) mod tests {
     fn footprint_run(job_id: u64, executed: Option<u64>) -> Finished<'static> {
         Finished {
             repo: "owner/demo",
-            job_id,
-            executed_job_id: executed,
+            ran: RanJob::from_line(job_id, executed, None),
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",
@@ -14099,7 +16188,22 @@ pub(crate) mod tests {
             wait_ms: 10_000,
             parked: &NOT_PARKED,
             duration_ms: 90_000,
+            own: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_outcome_names_the_workflow_run_of_the_job_that_ran() {
+        let (orch, tmp) = test_orch();
+        let report = RunReport::default();
+        for (job_id, run_id) in [(7, Some(55)), (8, None)] {
+            let mut run = footprint_run(job_id, None);
+            run.run_id = run_id;
+            orch.record_outcome(run, &report).await;
+        }
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["run_id"], 55);
+        assert!(lines[1].get("run_id").is_none(), "{}", lines[1]);
     }
 
     #[tokio::test]
@@ -14131,6 +16235,7 @@ pub(crate) mod tests {
                 prepared_ms: Some(t0 + 21_000),
                 admitted_ms: Some(t0 + 31_000),
                 reserved_mcpu: Some(2_000),
+                reserved_mib: Some(3_072),
                 job: Some(JobTimes::of(&job)),
             }),
         );
@@ -14158,6 +16263,7 @@ pub(crate) mod tests {
         assert_eq!(rec["job_started_ms"], t0 + 40_000);
         assert_eq!(rec["job_completed_ms"], t0 + 100_000);
         assert_eq!(rec["cpu_reserved_mcpu"], 2_000);
+        assert_eq!(rec["mem_reserved_mib"], 3_072);
         assert_eq!(rec["cpu_throttled_runner_usec"], 1_500_000);
         assert_eq!(rec["io_runner"]["net_sent"], 4_000);
         assert!(
@@ -14172,6 +16278,883 @@ pub(crate) mod tests {
             .map(|s| s["bucket"].as_str().unwrap())
             .collect();
         assert_eq!(buckets, ["setup", "steps", "teardown"]);
+    }
+
+    /// The orchestrator a stopped-at-start outcome test runs on (#103): GitHub
+    /// answers nothing, runner `faber-7-1000` (minted for job 7) was stopped at
+    /// job start, its claim polled job 7 to completion, and the learner holds
+    /// one run of job 7's class. Returns the learner's classes as they stand.
+    async fn stopped_at_start_orch() -> (Arc<Orchestrator>, TempDir, String) {
+        let (base, _seen) = spawn_recording_api().await;
+        let (orch, tmp) = test_orch_on(profiles(), Github::at(base));
+        orch.limiter.record_run(
+            &class_key("owner/demo", 900, "build"),
+            "owner/demo · ci · build",
+            &RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(512),
+                ..Default::default()
+            },
+        );
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": 7, "name": "build", "status": "completed",
+            "created_at": "2026-03-02T10:00:00Z",
+            "started_at": "2026-03-02T10:00:40Z",
+            "completed_at": "2026-03-02T10:01:40Z",
+        }))
+        .unwrap();
+        orch.inflight.lock().await.insert(
+            7,
+            footprint_claim(Timeline {
+                job: Some(JobTimes::of(&job)),
+                ..Default::default()
+            }),
+        );
+        orch.stopped_runners
+            .lock()
+            .unwrap()
+            .insert("faber-7-1000".to_string(), now_ms());
+        let window = serde_json::to_string(&orch.limiter.snapshot().classes).unwrap();
+        (orch, tmp, window)
+    }
+
+    /// What an outcome says about the job that ran.
+    #[derive(Debug, PartialEq, Eq)]
+    struct OutcomeJob {
+        executed: Option<u64>,
+        label: Option<String>,
+        unknown: bool,
+    }
+
+    /// What the outcome of a run on `runner`, which ended on its own, will say
+    /// about its job, when the claim is labelled `owner/demo · ci · build`.
+    async fn outcome_job(orch: &Orchestrator, runner: &str, minted_for: u64) -> OutcomeJob {
+        let runner = EndedRunner {
+            repo: "owner/demo",
+            name: runner,
+            minted_for,
+            since_ms: 0,
+        };
+        let end = RunEnd::of(
+            &RunReport::default(),
+            orch.was_stopped_at_start(runner.name),
+        );
+        let ran = attribution::ran_job(&orch.gh, &orch.executed, runner, end).await;
+        OutcomeJob {
+            executed: ran.other(),
+            label: ran.label(Some("owner/demo · ci · build")),
+            unknown: ran.is_unknown(),
+        }
+    }
+
+    /// A container this process watched from its start, capped at 1 GiB.
+    const WHOLE_RUN: Learns = Learns::WholeRun {
+        dind: false,
+        capped_mib: 1024,
+    };
+
+    /// A refusal at start, as the outcome sees it.
+    fn refused_at_start() -> RunReport {
+        RunReport {
+            cause: Some("refused at job start".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// #103: a runner faber stopped at job start and whose job no read found is
+    /// recorded against the runner, job unknown. The job it was minted for ran
+    /// elsewhere, so none of it is on the line: no label, no executed job, none
+    /// of its times, no verdict fetch. The learner learns nothing.
+    #[tokio::test]
+    async fn a_runner_stopped_at_start_whose_job_is_not_found_is_recorded_as_job_unknown() {
+        let (orch, tmp, window) = stopped_at_start_orch().await;
+        assert_eq!(
+            outcome_job(&orch, "faber-7-1000", 7).await,
+            OutcomeJob {
+                executed: None,
+                label: None,
+                unknown: true,
+            }
+        );
+        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &refused_at_start())
+            .await;
+
+        let rec = &audit_lines(&tmp)[0];
+        assert_eq!(rec["kind"], "outcome");
+        assert_eq!(rec["runner"], "faber-7-1000");
+        assert_eq!(rec["job_unknown"], true);
+        assert_eq!(rec["result"], "failure");
+        for absent in [
+            "executed_job_id",
+            "label",
+            "class",
+            "queued_ms",
+            "job_started_ms",
+        ] {
+            assert!(rec.get(absent).is_none(), "{absent} on {rec}");
+        }
+        {
+            let m = orch.metrics.lock().await;
+            assert!(m.pending_verdicts.is_empty(), "no verdict fetch for job 7");
+            let o = m.recent_outcomes.back().unwrap();
+            assert_eq!(o.job_id, 0, "the feed names no job");
+            assert_eq!(o.runner, "faber-7-1000");
+            assert!(o.label.is_none() && o.job_name.is_none() && o.event.is_none());
+        }
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            window,
+            "the learner learns nothing"
+        );
+    }
+
+    /// #103, the merge condition: a `job_unknown` outcome teaches the class
+    /// learner nothing. The gate refuses a stopped-at-start report, and a
+    /// replay of the log onto a fresh learner leaves every class as it was
+    /// (the line has no `class`, so the replay drops it).
+    #[tokio::test]
+    async fn a_job_unknown_run_teaches_the_learner_nothing() {
+        let (orch, _tmp, _window) = stopped_at_start_orch().await;
+        let heavy = RunReport {
+            job_ok: true,
+            runner_peak_mib: Some(9000),
+            dind_peak_mib: Some(4000),
+            oom_runner: true,
+            ..Default::default()
+        };
+        assert!(learns_from(&heavy, false));
+        assert!(
+            !learns_from(&heavy, true),
+            "stopped at start is never learned"
+        );
+        assert!(!learns_from(
+            &RunReport {
+                timed_out: true,
+                ..Default::default()
+            },
+            false
+        ));
+
+        // One learned run in the log first, so the replay has something to compare.
+        let class = "owner/demo::900::build";
+        orch.record_outcome(
+            finished(5, Some(class)),
+            &RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(512),
+                ..Default::default()
+            },
+        )
+        .await;
+        let figures = |orch: &Orchestrator| {
+            let fresh = Limiter::new(orch.cfg.autolimit.clone(), &HashMap::new());
+            seed_limiter(&fresh, &orch.audit.replay_outcomes());
+            serde_json::to_string(&fresh.snapshot().classes).unwrap()
+        };
+        let live_before = serde_json::to_string(&orch.limiter.snapshot().classes).unwrap();
+        let replay_before = figures(&orch);
+
+        let ran = outcome_job(&orch, "faber-7-1000", 7).await;
+        assert!(ran.unknown);
+        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &heavy)
+            .await;
+        let lines = audit_lines(&_tmp);
+        let rec = lines.last().unwrap();
+        assert_eq!(rec["job_unknown"], true);
+        assert!(rec.get("class").is_none(), "{rec}");
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            live_before,
+            "the live learner is unchanged"
+        );
+        assert_eq!(figures(&orch), replay_before, "so is a restart's replay");
+    }
+
+    /// #103: the same runner, once a read by `runner_name` has found the job it
+    /// took, is recorded against that job; the learner still learns nothing.
+    #[tokio::test]
+    async fn a_runner_stopped_at_start_whose_job_is_found_is_recorded_against_that_job() {
+        let (orch, tmp, window) = stopped_at_start_orch().await;
+        orch.executed.lock().await.insert(
+            ("owner/demo".to_string(), "faber-7-1000".to_string()),
+            ExecutedJob {
+                job_id: 9,
+                workflow_id: 900,
+                workflow_name: Some("ci".to_string()),
+                job_name: "lint".to_string(),
+                seen_ms: now_ms(),
+                ..ExecutedJob::default()
+            },
+        );
+        assert_eq!(
+            outcome_job(&orch, "faber-7-1000", 7).await,
+            OutcomeJob {
+                executed: Some(9),
+                label: Some("owner/demo · ci · lint".to_string()),
+                unknown: false,
+            }
+        );
+        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &refused_at_start())
+            .await;
+
+        let rec = &audit_lines(&tmp)[0];
+        assert_eq!(rec["executed_job_id"], 9);
+        assert_eq!(rec["label"], "owner/demo · ci · lint");
+        assert!(rec.get("job_unknown").is_none(), "{rec}");
+        assert!(rec.get("class").is_none(), "{rec}");
+        {
+            let m = orch.metrics.lock().await;
+            assert_eq!(m.recent_outcomes.back().unwrap().job_id, 9);
+            assert_eq!(m.pending_verdicts.back().map(|p| p.job_id), Some(9));
+        }
+        assert_eq!(
+            serde_json::to_string(&orch.limiter.snapshot().classes).unwrap(),
+            window,
+            "the learner learns nothing"
+        );
+    }
+
+    /// #103, the adoption outcome: an adopted runner faber stopped at job start
+    /// is named the same way as one this process started, by the job it took or
+    /// as job unknown, and any other adopted runner keeps its claim's label.
+    #[tokio::test]
+    async fn an_adopted_runner_stopped_at_start_is_named_like_one_this_process_started() {
+        let (orch, _tmp, _window) = stopped_at_start_orch().await;
+        let a = adopted("/faber-runner-7-1000", "owner/demo");
+        assert_eq!(a.registration(), "faber-7-1000");
+        assert_eq!(
+            outcome_job(&orch, &a.registration(), a.job_id).await,
+            OutcomeJob {
+                executed: None,
+                label: None,
+                unknown: true,
+            }
+        );
+        orch.executed.lock().await.insert(
+            ("owner/demo".to_string(), "faber-7-1000".to_string()),
+            ExecutedJob {
+                job_id: 9,
+                workflow_id: 900,
+                workflow_name: Some("ci".to_string()),
+                job_name: "lint".to_string(),
+                seen_ms: now_ms(),
+                ..ExecutedJob::default()
+            },
+        );
+        assert_eq!(
+            outcome_job(&orch, &a.registration(), a.job_id).await,
+            OutcomeJob {
+                executed: Some(9),
+                label: Some("owner/demo · ci · lint".to_string()),
+                unknown: false,
+            }
+        );
+        // Not stopped: the claim's label, as before.
+        let other = adopted("/faber-runner-8-2000", "owner/demo");
+        assert_eq!(
+            outcome_job(&orch, &other.registration(), other.job_id).await,
+            OutcomeJob {
+                executed: None,
+                label: Some("owner/demo · ci · build".to_string()),
+                unknown: false,
+            }
+        );
+    }
+
+    // --- which job ran, asked the same way by every run -----------------------
+
+    /// GitHub as it answers when the runner minted for job 7 was handed job 9,
+    /// `ci · lint`: no active run, and one completed run that names it.
+    fn sibling_ran(request: &str) -> (&'static str, &'static str) {
+        if request.contains("/actions/runs?status=completed") {
+            (
+                "200 OK",
+                r#"{"workflow_runs":[
+                    {"id":41,"event":"push","workflow_id":901,"name":"ci",
+                     "repository":{"full_name":"owner/demo","private":true},
+                     "updated_at":"2126-03-02T10:00:00Z"}]}"#,
+            )
+        } else if request.contains("/actions/runs?status=") {
+            ("200 OK", r#"{"workflow_runs":[]}"#)
+        } else if request.contains("/actions/runs/41/jobs") {
+            (
+                "200 OK",
+                r#"{"jobs":[{"id":9,"name":"lint","status":"completed",
+                    "runner_name":"faber-7-1000"}]}"#,
+            )
+        } else {
+            ("404 Not Found", r#"{"message":"stand-in"}"#)
+        }
+    }
+
+    /// GitHub as it answers when the runner ran job 7, which it was minted for.
+    fn minted_ran(request: &str) -> (&'static str, &'static str) {
+        if request.contains("/actions/runs/41/jobs") {
+            (
+                "200 OK",
+                r#"{"jobs":[{"id":7,"name":"build","status":"completed",
+                    "runner_name":"faber-7-1000"}]}"#,
+            )
+        } else {
+            sibling_ran(request)
+        }
+    }
+
+    /// GitHub as it answers when no job names the runner.
+    fn no_job_named(request: &str) -> (&'static str, &'static str) {
+        if request.contains("/actions/runs?status=") {
+            ("200 OK", r#"{"workflow_runs":[]}"#)
+        } else {
+            ("404 Not Found", r#"{"message":"stand-in"}"#)
+        }
+    }
+
+    /// What a scan finds when `runner` was handed job 9, `ci · lint`.
+    fn lint_on(runner: &str) -> (WorkflowRun, Vec<Job>) {
+        let (mut run, mut jobs) = run_with_job(9, "in_progress");
+        run.name = Some("ci".to_string());
+        jobs[0].name = "lint".to_string();
+        jobs[0].runner_name = Some(runner.to_string());
+        (run, jobs)
+    }
+
+    /// An orchestrator whose log holds `mint`, the line faber wrote for
+    /// `faber-7-1000`, against a GitHub that answers with `route`.
+    async fn restarted_orch(
+        route: fn(&str) -> (&'static str, &'static str),
+        mint: Option<Record>,
+    ) -> (
+        Arc<Orchestrator>,
+        TempDir,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (base, seen) = spawn_routed_api(route).await;
+        let (orch, tmp) = test_orch_on(profiles(), Github::at(base));
+        if let Some(mint) = mint {
+            orch.audit.append(&mint).await.expect("audit append");
+        }
+        (orch, tmp, seen)
+    }
+
+    /// The `mint` line of `faber-7-1000`, minted for `nightly · build`.
+    fn mint_line() -> Record {
+        Record::mint(
+            "owner/demo",
+            7,
+            "faber-7-1000",
+            "linux-docker",
+            "owner/demo · nightly · build",
+        )
+    }
+
+    /// Adopt the container of `faber-7-1000` as a restart does, and hand back the
+    /// task that watches it, whose container ends in `report`.
+    async fn adopt_container(
+        orch: &Arc<Orchestrator>,
+        report: RunReport,
+    ) -> impl std::future::Future<Output = ()> {
+        let scan = crate::docker::Scan {
+            adoptable: vec![adopted("/faber-runner-7-1000", "owner/demo")],
+            opaque: Vec::new(),
+        };
+        let mut watched = None;
+        let n = orch
+            .adopt_scan(scan, |orch, a, _, profile_idx, guard| {
+                let report = report.clone();
+                let ends = |_, _, _, _| async move { Ok(report) };
+                watched = Some(run_adopted(orch, a, profile_idx, guard, ends));
+            })
+            .await;
+        assert_eq!(n, 1);
+        watched.expect("handed on to be watched")
+    }
+
+    /// Adopt the macOS VM of `faber-7-1000`, whose VM ends in `report` once the
+    /// returned sender says so.
+    async fn adopt_macos_vm(
+        orch: &Arc<Orchestrator>,
+        report: RunReport,
+    ) -> (tokio::sync::oneshot::Sender<()>, JoinHandle<()>) {
+        let rebuilt = crate::vm::adopt::Rebuilt {
+            claim: crate::vm::proto::ClaimId::try_from("7-1000").unwrap(),
+            slot: crate::vm::proto::Slot::try_from(0).unwrap(),
+            job_id: 7,
+            started_unix: now_ms() / 1000 - 60,
+        };
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let (claimed, task) = orch
+            .adopt_vm_with(rebuilt, |_, _, _, _, _| async move {
+                let _ = ended.await;
+                Ok(report)
+            })
+            .await;
+        assert!(claimed, "its claim is rebuilt");
+        (end, task)
+    }
+
+    /// The one `outcome` line in the log.
+    fn outcome_line(tmp: &TempDir) -> serde_json::Value {
+        let mut outcomes: Vec<_> = audit_lines(tmp)
+            .into_iter()
+            .filter(|l| l["kind"] == "outcome")
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        outcomes.remove(0)
+    }
+
+    fn clean_exit() -> RunReport {
+        RunReport {
+            job_ok: true,
+            ..Default::default()
+        }
+    }
+
+    fn oom_kill() -> RunReport {
+        RunReport {
+            oom_runner: true,
+            runner_peak_mib: Some(700),
+            ..Default::default()
+        }
+    }
+
+    /// The four paths a run can end on give the same answer to "which job ran":
+    /// a container and a macOS VM, each started by this process or adopted from the
+    /// one before it. The runner was handed job 9 in place of job 7.
+    #[tokio::test]
+    async fn every_path_names_the_job_that_ran() {
+        let line = |tmp: &TempDir| {
+            let rec = outcome_line(tmp);
+            assert_eq!(rec["job_id"], 7, "minted for: {rec}");
+            assert_eq!(rec["executed_job_id"], 9, "{rec}");
+            assert_eq!(rec["label"], "owner/demo · ci · lint", "{rec}");
+            assert!(rec.get("job_unknown").is_none(), "{rec}");
+        };
+        // Started by this process: a container, then a macOS VM.
+        for learns in [WHOLE_RUN, Learns::Nothing] {
+            let (orch, tmp, _) = restarted_orch(sibling_ran, None).await;
+            let mut run = footprint_run(7, None);
+            run.run_id = Some(40);
+            orch.conclude(run, learns, 0, &clean_exit()).await;
+            line(&tmp);
+            assert!(
+                outcome_line(&tmp).get("run_id").is_none(),
+                "the claim's run is the minted job's"
+            );
+        }
+
+        let (orch, tmp, _) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        adopt_container(&orch, clean_exit()).await.await;
+        line(&tmp);
+        assert!(orch.inflight.lock().await.is_empty(), "claim released");
+
+        let (orch, tmp, _) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        let (end, task) = adopt_macos_vm(&orch, clean_exit()).await;
+        end.send(()).unwrap();
+        task.await.unwrap();
+        line(&tmp);
+        assert!(orch.inflight.lock().await.is_empty(), "claim released");
+    }
+
+    /// The same through the real provision task: a Docker claim is admitted, its
+    /// registration is refused, and the harvest names job 9 on its runner. Nothing
+    /// started, so GitHub hears of the registration alone. Its `mint` line carries
+    /// the label of the job it was minted for.
+    #[tokio::test]
+    async fn a_provisioned_run_leaves_a_labelled_mint_and_names_the_job_that_ran() {
+        fn route(request: &str) -> (&'static str, &'static str) {
+            if request.contains("/generate-jitconfig") {
+                return ("503 Service Unavailable", r#"{"message":"stand-in"}"#);
+            }
+            sibling_ran(request)
+        }
+        let published: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let labels = vec!["docker".to_string()];
+        let profile = Profile {
+            name: "linux-docker".to_string(),
+            labels: labels.clone(),
+            backend: Backend::Docker(crate::docker::DockerConfig::new(
+                "ghcr.io/owner/my-runner:latest".to_string(),
+            )),
+            policy: TrustPolicy::new([], [], labels.clone()),
+        };
+        let (base, seen) = spawn_routed_api(route).await;
+        let (orch, tmp) = test_orch_on(vec![profile], Github::at(base));
+        orch.limiter.set_vm_total_for_test(20_480);
+        let claim = Claim {
+            containerized: true,
+            runner_name: published.clone(),
+            ..drain_claim(watch::channel(false).0, false)
+        };
+        orch.inflight.lock().await.insert(7, claim);
+        // Held until the runner has its name, so the outcome waits for the harvest.
+        let mut harvest = orch.executed.lock().await;
+        let task = spawn_provision(
+            orch.clone(),
+            "owner/demo".to_string(),
+            ProvisionIntent {
+                job_id: 7,
+                profile_idx: 0,
+                job_name: "build".to_string(),
+                workflow_id: 900,
+                workflow_name: Some("nightly".to_string()),
+                run_id: 900,
+                head_sha: String::new(),
+                content_ref: String::new(),
+                pr: None,
+                run_created_at: None,
+                attempt: 1,
+                private: true,
+                job_labels: labels,
+            },
+        );
+        let name = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let name = published.lock().unwrap().clone();
+                match name {
+                    Some(name) => break name,
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("the runner is named");
+        harvest_executed(&mut harvest, "owner/demo", &[lint_on(&name)], now_ms());
+        drop(harvest);
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the provision ends at the refused registration")
+            .expect("provision task");
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "the registration alone: {asked:?}");
+        let lines = audit_lines(&tmp);
+        let mint = lines.iter().find(|l| l["kind"] == "mint").unwrap();
+        assert_eq!(mint["label"], "owner/demo · nightly · build");
+        let rec = outcome_line(&tmp);
+        assert_eq!(rec["job_id"], 7);
+        assert_eq!(rec["executed_job_id"], 9, "{rec}");
+        assert_eq!(rec["label"], "owner/demo · ci · lint");
+        assert!(rec.get("class").is_none(), "an infra error teaches nothing");
+    }
+
+    /// ADR-0011: adopting asks GitHub nothing. The question comes once the run has
+    /// ended.
+    #[tokio::test]
+    async fn adoption_asks_github_nothing_until_the_run_ends() {
+        let (orch, _tmp, seen) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        let watched = adopt_container(&orch, clean_exit()).await;
+        assert!(seen.lock().unwrap().is_empty());
+        watched.await;
+        assert!(!seen.lock().unwrap().is_empty());
+
+        let (orch, _tmp, seen) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        let (end, task) = adopt_macos_vm(&orch, clean_exit()).await;
+        tokio::task::yield_now().await;
+        assert!(seen.lock().unwrap().is_empty());
+        end.send(()).unwrap();
+        task.await.unwrap();
+        assert!(!seen.lock().unwrap().is_empty());
+    }
+
+    /// A reclaimed runner ran no job, so GitHub is not asked which one it was.
+    #[tokio::test]
+    async fn a_reclaimed_run_is_not_asked_about() {
+        let reclaimed = RunReport {
+            reclaimed: true,
+            ..Default::default()
+        };
+        let (orch, tmp, seen) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        adopt_container(&orch, reclaimed.clone()).await.await;
+        let rec = outcome_line(&tmp);
+        assert_eq!(rec["result"], "reclaimed");
+        assert_eq!(rec["label"], "owner/demo · nightly · build");
+        assert!(rec.get("executed_job_id").is_none(), "{rec}");
+        assert!(seen.lock().unwrap().is_empty());
+
+        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &reclaimed)
+            .await;
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A run that hit its cap, or whose running container was lost, still names the
+    /// job it took, but that is all the answer is for: it is never learned from, and
+    /// with GitHub's rate budget low nothing is sent for it.
+    #[tokio::test]
+    async fn a_run_cut_short_names_its_job_and_teaches_nothing() {
+        let timed_out = RunReport {
+            timed_out: true,
+            ..oom_kill()
+        };
+        let lost = RunReport {
+            infra_error: true,
+            lost: true,
+            ..oom_kill()
+        };
+        for report in [timed_out.clone(), lost] {
+            let (orch, tmp, _) = restarted_orch(sibling_ran, None).await;
+            orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &report)
+                .await;
+            let rec = outcome_line(&tmp);
+            assert_eq!(rec["executed_job_id"], 9, "{rec}");
+            assert_eq!(rec["label"], "owner/demo · ci · lint");
+            assert!(rec.get("class").is_none(), "{rec}");
+            assert!(orch.limiter.snapshot().classes.is_empty());
+        }
+
+        let (base, seen) = spawn_job_api(Some(10)).await;
+        let (orch, tmp) = test_orch_on(profiles(), Github::at(base));
+        orch.gh.job("owner/demo", 1).await.unwrap();
+        assert!(orch.gh.rate_budget_low());
+        seen.lock().unwrap().clear();
+        orch.conclude(footprint_run(7, None), WHOLE_RUN, 0, &timed_out)
+            .await;
+        let asked = seen.lock().unwrap().clone();
+        assert!(!asked.iter().any(|r| r.contains("/runs")), "{asked:?}");
+        let rec = outcome_line(&tmp);
+        assert!(rec.get("executed_job_id").is_none(), "{rec}");
+        assert_eq!(rec["label"], "owner/demo · ci · build", "the claim's own");
+    }
+
+    /// A backend that failed before a job could run costs GitHub nothing, so a storm
+    /// of failed starts multiplies no requests. Its outcome names the job the
+    /// harvest already has for the runner, or else the minted one.
+    #[tokio::test]
+    async fn a_failed_start_asks_github_nothing_and_reads_the_harvest() {
+        let failed = RunReport {
+            infra_error: true,
+            ..Default::default()
+        };
+        for harvested in [false, true] {
+            let (orch, tmp, seen) = restarted_orch(sibling_ran, None).await;
+            let run = footprint_run(7, None);
+            if harvested {
+                orch.harvest_executed(run.repo, &[lint_on(run.runner)], now_ms())
+                    .await;
+            }
+            orch.conclude(run, WHOLE_RUN, 0, &failed).await;
+            let asked = seen.lock().unwrap().clone();
+            assert!(asked.is_empty(), "{asked:?}");
+            let rec = outcome_line(&tmp);
+            assert_eq!(rec["job_id"], 7);
+            if harvested {
+                assert_eq!(rec["executed_job_id"], 9, "{rec}");
+                assert_eq!(rec["label"], "owner/demo · ci · lint");
+            } else {
+                assert!(rec.get("executed_job_id").is_none(), "{rec}");
+                assert_eq!(rec["label"], "owner/demo · ci · build");
+            }
+            assert!(rec.get("class").is_none(), "{rec}");
+        }
+    }
+
+    /// An adopted runner's OOM bumps the class of the job that ran, and arms the
+    /// retry of that job: the class it was minted for is not touched.
+    #[tokio::test]
+    async fn an_adopted_oom_teaches_the_class_that_ran() {
+        let ran = class_key("owner/demo", 901, "lint");
+        let (orch, tmp, _) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        adopt_container(&orch, oom_kill()).await.await;
+        assert_eq!(outcome_line(&tmp)["class"], ran.as_str());
+        assert_eq!(
+            orch.limiter.label_for(&ran).as_deref(),
+            Some("owner/demo · ci · lint")
+        );
+        assert_eq!(orch.limiter.snapshot().classes.len(), 1, "that class alone");
+        assert_eq!(
+            ending_for(&orch, "faber-7-1000", 9).await,
+            Some(EndKind::Oom)
+        );
+        assert_eq!(ending_for(&orch, "faber-7-1000", 7).await, None);
+
+        // A run that was not killed teaches nothing: its peak predates the adoption.
+        let (orch, tmp, _) = restarted_orch(sibling_ran, Some(mint_line())).await;
+        let measured = RunReport {
+            runner_peak_mib: Some(700),
+            ..clean_exit()
+        };
+        adopt_container(&orch, measured).await.await;
+        assert!(outcome_line(&tmp).get("class").is_none());
+        assert!(orch.limiter.snapshot().classes.is_empty());
+    }
+
+    /// With no answer from GitHub, or none that names the runner, the outcome keeps
+    /// the claim's job and label. An OOM then teaches no class, as the class would
+    /// be a guess, and so arms no retry.
+    #[tokio::test]
+    async fn an_adopted_run_nobody_names_keeps_its_minted_job_and_teaches_nothing() {
+        fn unreachable(_: &str) -> (&'static str, &'static str) {
+            ("500 Internal Server Error", "{}")
+        }
+        for route in [unreachable, no_job_named as fn(&str) -> _] {
+            let (orch, tmp, _) = restarted_orch(route, Some(mint_line())).await;
+            adopt_container(&orch, oom_kill()).await.await;
+            let rec = outcome_line(&tmp);
+            assert_eq!(rec["job_id"], 7);
+            assert_eq!(rec["label"], "owner/demo · nightly · build");
+            for absent in ["executed_job_id", "job_unknown", "class"] {
+                assert!(rec.get(absent).is_none(), "{absent} on {rec}");
+            }
+            assert!(orch.limiter.snapshot().classes.is_empty());
+            assert_eq!(ending_for(&orch, "faber-7-1000", 7).await, None);
+        }
+    }
+
+    /// An adopted runner that ran the job it was minted for is learned from once
+    /// GitHub says so.
+    #[tokio::test]
+    async fn an_adopted_oom_of_the_minted_job_teaches_its_class() {
+        let (orch, tmp, _) = restarted_orch(minted_ran, Some(mint_line())).await;
+        adopt_container(&orch, oom_kill()).await.await;
+        let rec = outcome_line(&tmp);
+        assert!(rec.get("executed_job_id").is_none(), "{rec}");
+        assert_eq!(rec["class"], class_key("owner/demo", 901, "build").as_str());
+        assert_eq!(
+            ending_for(&orch, "faber-7-1000", 7).await,
+            Some(EndKind::Oom)
+        );
+    }
+
+    /// The label an adopted container's run is recorded under, and the workflow and
+    /// job its in-flight row names, with `mint` in the log. The limiter has learned
+    /// `learned` as the label of its class.
+    async fn adopted_names(
+        mint: Option<Record>,
+        learned: Option<&str>,
+    ) -> (String, Option<String>, String) {
+        let (orch, tmp, _) = restarted_orch(no_job_named, mint).await;
+        if let Some(label) = learned {
+            let class = class_key("owner/demo", 900, "build");
+            let measured = RunReport {
+                runner_peak_mib: Some(512),
+                ..clean_exit()
+            };
+            orch.limiter.record_run(&class, label, &measured);
+        }
+        let watched = adopt_container(&orch, clean_exit()).await;
+        let row = orch.view().await.inflight.remove(0);
+        watched.await;
+        let label = outcome_line(&tmp)["label"].as_str().unwrap().to_string();
+        (label, row.workflow, row.job_name)
+    }
+
+    #[tokio::test]
+    async fn an_adopted_run_keeps_the_label_its_mint_line_carries() {
+        let named = |label: &str, workflow: Option<&str>| {
+            (
+                label.to_string(),
+                workflow.map(str::to_string),
+                "build".to_string(),
+            )
+        };
+        let from_mint = named("owner/demo · nightly · build", Some("nightly"));
+        assert_eq!(adopted_names(Some(mint_line()), None).await, from_mint);
+        // It wins over what the limiter learned.
+        let learned = Some("owner/demo · 900 · build");
+        assert_eq!(adopted_names(Some(mint_line()), learned).await, from_mint);
+
+        // A line written before the label was on it, one for another repo and one
+        // for another runner all leave what adoption knew without it.
+        let bare = Record {
+            label: None,
+            ..mint_line()
+        };
+        let other_repo = Record {
+            repo: "owner/other".to_string(),
+            ..mint_line()
+        };
+        let other_runner = Record {
+            runner: Some("faber-7-1001".to_string()),
+            ..mint_line()
+        };
+        for mint in [Some(bare), Some(other_repo), Some(other_runner), None] {
+            assert_eq!(
+                adopted_names(mint.clone(), None).await,
+                named("owner/demo · workflow · build", None),
+                "{mint:?}"
+            );
+            assert_eq!(
+                adopted_names(mint.clone(), learned).await,
+                named("owner/demo · 900 · build", Some("900")),
+                "{mint:?}"
+            );
+        }
+    }
+
+    /// An adopted macOS VM carries no name of its job, so its row and its outcome
+    /// take the workflow and the job from the mint line.
+    #[tokio::test]
+    async fn an_adopted_vm_is_named_by_its_mint_line() {
+        let (orch, tmp, _) = restarted_orch(no_job_named, Some(mint_line())).await;
+        let (end, task) = adopt_macos_vm(&orch, clean_exit()).await;
+        let row = orch.view().await.inflight.remove(0);
+        assert_eq!(row.workflow.as_deref(), Some("nightly"));
+        assert_eq!(row.job_name, "build");
+        end.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(outcome_line(&tmp)["label"], "owner/demo · nightly · build");
+        let o = orch.view().await.outcomes[0].clone();
+        assert_eq!(o.workflow.as_deref(), Some("nightly"));
+        assert_eq!(o.job_name.as_deref(), Some("build"));
+
+        // A line from before the label: no names, and no error.
+        let bare = Record {
+            label: None,
+            ..mint_line()
+        };
+        let (orch, tmp, _) = restarted_orch(no_job_named, Some(bare)).await;
+        let (end, task) = adopt_macos_vm(&orch, clean_exit()).await;
+        let row = orch.view().await.inflight.remove(0);
+        assert_eq!((row.workflow, row.job_name.as_str()), (None, ""));
+        end.send(()).unwrap();
+        task.await.unwrap();
+        assert!(outcome_line(&tmp).get("label").is_none());
+    }
+
+    /// The `mint` line both backends write carries the job's label.
+    #[tokio::test]
+    async fn a_mint_line_carries_the_jobs_label() {
+        let (orch, tmp) = test_orch_with(profiles());
+        orch.record_mint(
+            "owner/demo",
+            7,
+            "faber-7-1000",
+            0,
+            "owner/demo · nightly · build",
+        )
+        .await;
+        let line = &audit_lines(&tmp)[0];
+        assert_eq!(line["kind"], "mint");
+        assert_eq!(line["label"], "owner/demo · nightly · build");
+    }
+
+    /// The host-OOM line and the runner-retirement sample name the job that ran.
+    /// For a runner whose job is unknown the line names none, and no sample is
+    /// taken: the minted job ran on another runner.
+    #[tokio::test]
+    async fn a_host_oom_and_a_retirement_sample_name_the_job_that_ran() {
+        let report = RunReport {
+            runner_mem_events: Some(crate::docker::MemEvents {
+                oom: 0,
+                oom_kill: 1,
+            }),
+            ..Default::default()
+        };
+        for (executed, unknown, host_oom, sampled) in [
+            (None, None, 7, Some(7)),
+            (Some(9), None, 9, Some(9)),
+            (None, Some(true), 0, None),
+        ] {
+            let (orch, tmp) = test_orch_with(profiles());
+            let run = Finished {
+                ran: RanJob::from_line(7, executed, unknown),
+                ..footprint_run(7, None)
+            };
+            orch.record_outcome(run, &report).await;
+            let lines = audit_lines(&tmp);
+            let line = lines.iter().find(|l| l["kind"] == "host_oom").unwrap();
+            assert_eq!(line["job_id"], host_oom);
+            let due = orch.retirements.lock().unwrap().due(now_ms());
+            assert_eq!(due.first().map(|(_, c)| c.job_id), sampled);
+        }
     }
 
     /// A local stand-in for GitHub that answers any `actions/jobs/{id}` with a
@@ -14324,7 +17307,7 @@ pub(crate) mod tests {
         *claim.runner_name.lock().unwrap() = Some("faber-7-1000".to_string());
         let footprint = claim.footprint.clone();
         orch.inflight.lock().await.insert(7, claim);
-        reconcile_claims(&orch, &HashSet::new()).await;
+        reconcile_claims(&orch, &HashSet::new(), &HashSet::new()).await;
         let stored = footprint.lock().unwrap().job.clone().expect("stored");
         assert_eq!(stored.job_id, 7);
         assert!(stored.is_complete());
@@ -14399,8 +17382,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 7,
-                executed_job_id: None,
+                ran: RanJob::assumed(7),
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14411,6 +17394,7 @@ pub(crate) mod tests {
                     by_gate: [("image".to_string(), 500), ("memory".to_string(), 3_500)].into(),
                 },
                 duration_ms: 31_000,
+                own: None,
             },
             &report,
         )
@@ -14458,8 +17442,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 7,
-                executed_job_id: None,
+                ran: RanJob::assumed(7),
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14468,6 +17452,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 90_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -14547,8 +17532,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "owner/demo",
-                job_id: MINTED_FOR,
-                executed_job_id: Some(RAN),
+                ran: RanJob::from_line(MINTED_FOR, Some(RAN), None),
+                run_id: None,
                 class: Some("owner/demo::900::test"),
                 label: Some("owner/demo · CI · test"),
                 profile: "faber-docker",
@@ -14557,6 +17542,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 40_000,
+                own: None,
             },
             &report,
         )
@@ -14603,10 +17589,11 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 42,
-                // Unset because the runner ran exactly the job it was minted for —
-                // `class` being present is what says the attribution succeeded.
-                executed_job_id: None,
+                // Names no other job because the runner ran exactly the one it was
+                // minted for — `class` being present is what says the attribution
+                // succeeded.
+                ran: RanJob::assumed(42),
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14615,6 +17602,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -14644,8 +17632,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 42,
-                executed_job_id: None,
+                ran: RanJob::assumed(42),
+                run_id: None,
                 class: Some("o/r::1::e2e"),
                 label: Some("o/r · ci · e2e"),
                 profile: "linux-docker",
@@ -14654,6 +17642,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -14679,8 +17668,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 42,
-                executed_job_id: None,
+                ran: RanJob::assumed(42),
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14689,6 +17678,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             // A genuine non-zero exit: the runner ran, the job's step failed.
             &RunReport::default(),
@@ -14755,8 +17745,8 @@ pub(crate) mod tests {
             orch.record_outcome(
                 Finished {
                     repo: "o/r",
-                    job_id: i as u64,
-                    executed_job_id: None,
+                    ran: RanJob::assumed(i as u64),
+                    run_id: None,
                     class: None,
                     label: None,
                     profile: "linux-docker",
@@ -14765,6 +17755,7 @@ pub(crate) mod tests {
                     wait_ms: 0,
                     parked: &NOT_PARKED,
                     duration_ms: 1_000,
+                    own: None,
                 },
                 &report,
             )
@@ -14810,8 +17801,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 42,
-                executed_job_id: None,
+                ran: RanJob::assumed(42),
+                run_id: None,
                 class: Some("o/r::1::build"),
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14820,6 +17811,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -14833,8 +17825,8 @@ pub(crate) mod tests {
         orch.record_outcome(
             Finished {
                 repo: "o/r",
-                job_id: 43,
-                executed_job_id: None,
+                ran: RanJob::assumed(43),
+                run_id: None,
                 class: None,
                 label: Some("o/r · ci · build"),
                 profile: "linux-docker",
@@ -14843,6 +17835,7 @@ pub(crate) mod tests {
                 wait_ms: 0,
                 parked: &NOT_PARKED,
                 duration_ms: 60_000,
+                own: None,
             },
             &RunReport {
                 job_ok: true,
@@ -14933,6 +17926,7 @@ pub(crate) mod tests {
             event: "push".to_string(),
             started_ms: 0,
             step: Arc::new(std::sync::Mutex::new(None)),
+            occupant: Arc::default(),
             started: Arc::new(AtomicBool::new(false)),
             cancel,
             admitted: Arc::new(AtomicBool::new(admitted)),
@@ -15287,8 +18281,8 @@ pub(crate) mod tests {
     fn finished<'a>(job_id: u64, class: Option<&'a str>) -> Finished<'a> {
         Finished {
             repo: "owner/demo",
-            job_id,
-            executed_job_id: None,
+            ran: RanJob::assumed(job_id),
+            run_id: None,
             class,
             label: Some("owner/demo · ci · e2e"),
             profile: "linux-docker",
@@ -15297,6 +18291,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         }
     }
 
@@ -15330,6 +18325,81 @@ pub(crate) mod tests {
         );
         let silent = lines[1].as_object().unwrap();
         assert!(silent.keys().all(|k| !k.starts_with("cpu_")), "{silent:?}");
+    }
+
+    #[tokio::test]
+    async fn an_outcome_records_the_memory_limits_it_ran_under() {
+        let (orch, tmp) = test_orch();
+        let with_dind = RunReport {
+            applied_runner_mib: 4096,
+            applied_dind_mib: 2048,
+            ..Default::default()
+        };
+        let without = RunReport {
+            applied_runner_mib: 4096,
+            ..Default::default()
+        };
+        orch.record_outcome(finished(7, None), &with_dind).await;
+        orch.record_outcome(finished(8, None), &without).await;
+        orch.record_outcome(finished(9, None), &RunReport::default())
+            .await;
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_limit_runner_mib"], 4096);
+        assert_eq!(lines[0]["mem_limit_dind_mib"], 2048);
+        assert_eq!(lines[1]["mem_limit_runner_mib"], 4096);
+        assert!(lines[1].get("mem_limit_dind_mib").is_none());
+        let silent = lines[2].as_object().unwrap();
+        assert!(
+            silent.keys().all(|k| !k.starts_with("mem_limit_")
+                && !k.starts_with("mem_reserved")
+                && !k.ends_with("_taken_mib")
+                && !k.ends_with("_taken_mcpu")),
+            "{silent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_with_a_class_records_what_its_class_would_debit() {
+        let (orch, tmp) = test_orch();
+        let own = Some(OwnLaunch {
+            dind: true,
+            services_mib: 512,
+        });
+        let taken_class = "owner/demo::900::e2e";
+        // Minted for another class: the claim's own debit is what it was minted
+        // with, the taken figures are the class that ran.
+        orch.inflight.lock().await.insert(
+            7,
+            footprint_claim(Timeline {
+                reserved_mcpu: Some(1_000),
+                reserved_mib: Some(1_111),
+                ..Default::default()
+            }),
+        );
+        let run = Finished {
+            own,
+            ..finished(7, Some(taken_class))
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // No class: neither taken figure.
+        let run = Finished {
+            own,
+            ..finished(8, None)
+        };
+        orch.record_outcome(run, &RunReport::default()).await;
+        // A class but nothing known of the launch (an adoption): omitted too.
+        orch.record_outcome(finished(9, Some(taken_class)), &RunReport::default())
+            .await;
+
+        let want = orch.limiter.reservation_for(taken_class, true);
+        let lines = audit_lines(&tmp);
+        assert_eq!(lines[0]["mem_reserved_mib"], 1_111);
+        assert_eq!(lines[0]["mem_taken_mib"], want.mib + 512);
+        assert_eq!(lines[0]["cpu_taken_mcpu"], want.mcpu);
+        for l in &lines[1..] {
+            assert!(l.get("mem_taken_mib").is_none(), "{l:?}");
+            assert!(l.get("cpu_taken_mcpu").is_none(), "{l:?}");
+        }
     }
 
     #[tokio::test]
@@ -15704,6 +18774,74 @@ pub(crate) mod tests {
         assert_eq!(orch.docker_custody.lock().await.restarting(t(2_400)), 2);
     }
 
+    /// One failed pressure probe, as the limiter's loop reports it.
+    fn fail_probe(orch: &Orchestrator, error: &str, docker_answers: bool) {
+        let failure = crate::limiter::ProbeFailure {
+            error: error.to_string(),
+            docker_answers,
+        };
+        orch.limiter
+            .observe_probe("example-probe:1", Err(failure), now_ms());
+    }
+
+    #[tokio::test]
+    async fn a_broken_probe_image_never_restarts_docker_and_the_fault_names_it() {
+        let (orch, _tmp) = test_orch_host(floor(None, 25));
+        let t = |s: u64| 1_790_000_000_000 + s * 1000;
+        // Far past every clock revival has: an hour of failures, Docker answering.
+        for s in (0..3_600).step_by(20) {
+            fail_probe(
+                &orch,
+                "vm-pressure probe failed: Unable to find image 'example-probe:1' locally",
+                true,
+            );
+            assert!(observe_host(&orch, t(s)).await.is_none(), "at {s}s");
+        }
+        let faults = orch.view().await.faults;
+        assert_eq!(faults.len(), 1, "said once, and no Docker fault beside it");
+        assert_eq!(
+            (faults[0].scope.as_str(), faults[0].action.as_str()),
+            ("memory-probe", "failed")
+        );
+        assert_eq!(
+            faults[0].cause,
+            "the memory probe (image example-probe:1) fails although Docker answers: vm-pressure \
+             probe failed: Unable to find image 'example-probe:1' locally. Not restarting Docker. \
+             Admission refused until the probe works: check that Docker can run \
+             autolimit.probe_image and that it has sh, grep and cat"
+        );
+        let good = crate::docker::VmPressure {
+            mem_available_mib: 8_192,
+            cpu_some_avg60: None,
+        };
+        orch.limiter
+            .observe_probe("example-probe:1", Ok(good), now_ms());
+        assert!(observe_host(&orch, t(3_600)).await.is_none());
+        assert_eq!(orch.view().await.faults[0].action, "recovered");
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_times_out_is_still_restarted() {
+        let (orch, _tmp) = test_orch_host(floor(None, 25));
+        let t = |s: u64| 1_790_000_000_000 + s * 1000;
+        for _ in 0..3 {
+            fail_probe(
+                &orch,
+                "docker run --rm exceeded 180s — no answer in time",
+                false,
+            );
+        }
+        let first = observe_host(&orch, t(0)).await.expect("an outage");
+        assert_eq!(first.revival, host::Revival::Wait);
+        let due = observe_host(&orch, t(600)).await.unwrap();
+        assert_eq!(due.revival, host::Revival::Restart);
+        assert_eq!(orch.view().await.faults[0].scope, "docker");
+        // It answers again before the restart, with only the probe still failing:
+        // nothing is due any more.
+        fail_probe(&orch, "vm-pressure probe failed: no such image", true);
+        assert!(observe_host(&orch, t(620)).await.is_none());
+    }
+
     #[tokio::test]
     async fn a_linux_vm_out_of_service_is_the_docker_fault_and_restarts_nothing() {
         let (orch, _tmp) = test_orch_host(floor(None, 25));
@@ -15778,6 +18916,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -15806,6 +18945,7 @@ pub(crate) mod tests {
                 pr: None,
                 run_created_at: None,
                 attempt: 1,
+                private: true,
                 job_labels: labels,
             },
         );
@@ -15968,6 +19108,7 @@ pub(crate) mod tests {
                 event: "pull_request".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: watch::channel(false).0,
                 admitted: admitted.clone(),
@@ -15996,6 +19137,7 @@ pub(crate) mod tests {
                 pr: Some(7),
                 run_created_at: Some("2026-11-01T10:00:00Z".to_string()),
                 attempt: 1,
+                private: true,
                 job_labels: labels,
             },
         );
@@ -16284,6 +19426,7 @@ pub(crate) mod tests {
                 event: "push".to_string(),
                 started_ms: now_ms(),
                 step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
                 started: Arc::new(AtomicBool::new(false)),
                 cancel: cancel.clone(),
                 admitted: admitted.clone(),
@@ -16312,6 +19455,7 @@ pub(crate) mod tests {
                 pr: None,
                 run_created_at: None,
                 attempt: 1,
+                private: true,
                 job_labels: labels,
             },
         );
@@ -16366,6 +19510,7 @@ pub(crate) mod tests {
                 pr: None,
                 run_created_at: None,
                 attempt: 1,
+                private: true,
                 job_labels: Vec::new(),
             },
         );
@@ -16395,6 +19540,238 @@ pub(crate) mod tests {
     // --- gate bypasses (ADR-0030) --------------------------------------------
 
     /// `profiles()` with its gate's bypass response set to `on_bypass`.
+    /// The case the wide search is for: a job starts on a faber runner in a run
+    /// GitHub lists under neither `queued` nor `in_progress`. The ordinary
+    /// search misses such a run, and says why; the wide one reads the recent
+    /// runs GitHub has not completed and judges the job. A completed run is
+    /// never read.
+    #[tokio::test]
+    async fn a_job_in_a_run_outside_both_active_listings_is_found_by_the_wide_search() {
+        use crate::job_start::{DeadlineOutcome, Miss, StartDecision, Watch};
+        let (base, seen) = spawn_routed_api(|request| {
+            let run = |id: u64, status: &str| {
+                format!(
+                    r#"{{"id":{id},"event":"push","name":"CI","status":"{status}","head_branch":"main","repository":{{"full_name":"owner/demo","private":true}}}}"#
+                )
+            };
+            let body = if request.contains("/actions/runs?status=") {
+                r#"{"workflow_runs":[]}"#.to_string()
+            } else if request.contains("/actions/runs?created=") {
+                format!(
+                    r#"{{"workflow_runs":[{},{}]}}"#,
+                    run(70, "pending"),
+                    run(80, "completed")
+                )
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"in_progress","runner_name":"faber-5-100","labels":["faber","docker"]}]}"#.to_string()
+            } else {
+                // The minted run holds no job on this runner.
+                r#"{"jobs":[]}"#.to_string()
+            };
+            ("200 OK", Box::leak(body.into_boxed_str()))
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        let w = Watch::new(
+            "owner/demo",
+            "faber-5-100",
+            5,
+            50,
+            0,
+            DeadlineOutcome::Refuse,
+        );
+
+        assert_eq!(
+            orch.judge_started_job(&w, false).await,
+            Err(Miss::NotListed),
+            "the two active listings do not hold the run"
+        );
+        let judged = orch
+            .judge_started_job(&w, true)
+            .await
+            .expect("the wide search finds it");
+        assert_eq!((judged.job_id, judged.run_id), (7, 70));
+        assert_eq!(judged.decision, StartDecision::Allow);
+        assert!(!judged.record_only, "the gate admits it in either mode");
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|r| r.contains("/actions/runs?created=%3E%3D") && r.contains("per_page=100")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
+            "a completed run's job cannot be waiting in the hook: {seen:?}"
+        );
+    }
+
+    /// The blind spot the backstop closes: a run GitHub lists as `pending`,
+    /// under neither `queued` nor `in_progress`, holds a queued job. The scan
+    /// finds it through the created-since listing and judges it like any other,
+    /// and reads no jobs of a run that is completed.
+    #[tokio::test]
+    async fn a_queued_job_in_a_pending_run_is_decided_through_the_backstop_listing() {
+        let (base, seen) = spawn_routed_api(|request| {
+            let run = |id: u64, status: &str| {
+                format!(
+                    r#"{{"id":{id},"event":"push","name":"CI","status":"{status}","head_branch":"main","actor":{{"login":"owner"}},"triggering_actor":{{"login":"owner"}},"repository":{{"full_name":"owner/demo","private":true}}}}"#
+                )
+            };
+            let body = if request.contains("/actions/runs?status=") {
+                r#"{"workflow_runs":[]}"#.to_string()
+            } else if request.contains("/actions/runs?created=") {
+                format!(
+                    r#"{{"workflow_runs":[{},{}]}}"#,
+                    run(70, "pending"),
+                    run(80, "completed")
+                )
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued","labels":["self-hosted","docker"]}]}"#.to_string()
+            } else {
+                r#"{"jobs":[]}"#.to_string()
+            };
+            ("200 OK", Box::leak(body.into_boxed_str()))
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        let (mut spawned, mut seen_jobs, mut live, mut started) =
+            (Vec::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        reconcile_repo(
+            &orch,
+            "owner/demo",
+            &mut spawned,
+            &mut seen_jobs,
+            &mut live,
+            &mut started,
+        )
+        .await
+        .expect("the scan succeeds");
+        for h in &spawned {
+            h.abort();
+        }
+
+        assert_eq!(spawned.len(), 1, "the pending run's job is provisioned");
+        assert!(seen_jobs.contains(&7) && live.contains(&7));
+        assert_eq!(orch.metrics.lock().await.counts.provisioned, 1);
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
+            "a completed run's jobs are not fetched: {seen:?}"
+        );
+    }
+
+    /// A run both listings return is read once.
+    #[test]
+    fn the_backstop_merge_skips_completed_and_known_runs() {
+        let run = |id: u64, status: &str| {
+            let (mut r, _) = run_with_job(1, "queued");
+            r.id = id;
+            r.status = Some(status.to_string());
+            r
+        };
+        let mut runs = vec![run(1, "queued")];
+        merge_backstop_runs(
+            &mut runs,
+            vec![
+                run(1, "queued"),
+                run(2, "completed"),
+                run(3, "pending"),
+                run(3, "pending"),
+            ],
+        );
+        let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    /// A job queued past the threshold that routes to a profile and has no
+    /// decision is named; one inside the threshold, one with a decision, one the
+    /// gate does not target, and one no profile routes are not.
+    #[tokio::test]
+    async fn the_stale_queued_check_names_only_undecided_jobs_past_the_threshold() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        let profiles = profiles();
+        let rc = ReconcileCtx {
+            profiles: &profiles,
+            services: &orch.cfg.services,
+            metrics: &orch.metrics,
+            inflight: &orch.inflight,
+            audit: &orch.audit,
+        };
+        let now = crate::retry::parse_rfc3339_to_ms("2026-03-02T10:30:00Z").unwrap();
+        let job_at = |id: u64, at: &str| {
+            let (run, mut jobs) = run_with_job(id, "queued");
+            jobs[0].created_at = Some(at.to_string());
+            (run, jobs)
+        };
+        let mut scan = vec![
+            job_at(1, "2026-03-02T10:00:00Z"), // 30 min: stale
+            job_at(2, "2026-03-02T10:25:00Z"), // 5 min: young
+            job_at(3, "2026-03-02T10:00:00Z"), // 30 min but decided
+        ];
+        let (run4, mut jobs4) = job_at(4, "2026-03-02T10:00:00Z");
+        jobs4[0].labels = vec!["ubuntu-latest".to_string()]; // not ours
+        scan.push((run4, jobs4));
+        let (run5, mut jobs5) = job_at(5, "2026-03-02T10:00:00Z");
+        jobs5[0].status = "in_progress".to_string(); // not queued
+        scan.push((run5, jobs5));
+
+        let stale = stale_undecided(&rc, &scan, now, |id| id == 3);
+        assert_eq!(
+            stale,
+            vec![StaleQueued {
+                run_id: 900,
+                job_id: 1,
+                job_name: "build".to_string(),
+                queued_mins: 30,
+            }]
+        );
+        assert_eq!(stale_queued_summary(&[]), None);
+        let text = stale_queued_summary(&stale).unwrap();
+        for part in ["run 900", "job 1", "build", "30 min", "10 min"] {
+            assert!(text.contains(part), "{part:?} missing from: {text}");
+        }
+    }
+
+    /// The fault reaches the feed and the audit log, once, and a later clean
+    /// scan records its recovery.
+    #[tokio::test]
+    async fn a_stale_queued_job_is_recorded_as_a_fault_once_and_recovers() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        let stale = vec![StaleQueued {
+            run_id: 70,
+            job_id: 7,
+            job_name: "build".to_string(),
+            queued_mins: 42,
+        }];
+        for _ in 0..3 {
+            orch.observe_fault("owner/demo", "stale_queued", stale_queued_summary(&stale))
+                .await;
+        }
+        orch.observe_fault("owner/demo", "stale_queued", stale_queued_summary(&[]))
+            .await;
+        let m = orch.metrics.lock().await;
+        let faults: Vec<(&str, &str)> = m
+            .recent_faults
+            .iter()
+            .map(|f| (f.scope.as_str(), f.action.as_str()))
+            .collect();
+        assert_eq!(
+            faults,
+            vec![("stale_queued", "failed"), ("stale_queued", "recovered")]
+        );
+        assert!(m.recent_faults[0].cause.contains("run 70 job 7"));
+    }
+
+    /// A job that has a claim or a recorded verdict is decided; a stranger is not.
+    #[test]
+    fn a_job_with_throttle_state_has_a_decision() {
+        let mut m = Metrics::default();
+        assert!(!m.has_decision(7));
+        m.provision_gate(7, 1_000);
+        assert!(m.has_decision(7));
+    }
+
     fn bypass_profiles(on_bypass: OnBypass) -> Vec<Profile> {
         let mut p = profiles();
         p[0].policy = p[0].policy.clone().with_on_bypass(on_bypass);
@@ -16581,6 +19958,1692 @@ pub(crate) mod tests {
         let replayed = replayed_bypasses(&orch.audit.read_since(0));
         assert_eq!(replayed.len(), 1);
         assert_eq!((replayed[0].0, replayed[0].2), (7, BypassClass::Trust));
+    }
+
+    fn hook_steps(ran: bool) -> Option<Vec<Step>> {
+        let step = |n: i64, name: &str, status: &str, conclusion: Option<&str>| Step {
+            name: name.to_string(),
+            status: status.to_string(),
+            number: n,
+            conclusion: conclusion.map(str::to_string),
+            started_at: None,
+            completed_at: None,
+        };
+        Some(vec![
+            step(1, "Set up job", "completed", Some("success")),
+            step(2, "Set up runner", "completed", Some("failure")),
+            if ran {
+                step(3, "Run tests", "in_progress", None)
+            } else {
+                step(3, "Run tests", "queued", None)
+            },
+        ])
+    }
+
+    /// ADR-0059 §6, #66: a job the job-start check stopped before its first
+    /// step is recorded as refused at start, not as a bypass. Even under
+    /// `enforce` the repo is not held, its cache is kept, the runner teaches the
+    /// learner nothing, and auto-retry leaves the job alone. A step after the
+    /// hook's makes it a bypass after all, and a hook fault.
+    #[tokio::test]
+    async fn a_job_refused_at_start_is_not_a_bypass_and_teaches_no_class() {
+        use crate::job_start::{DeadlineOutcome, Judged, Reason, StartDecision, Watch};
+        let (orch, tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted("faber-5-100", 5, 0);
+        let mut w = Watch::new(
+            "owner/demo",
+            "faber-5-100",
+            5,
+            50,
+            0,
+            DeadlineOutcome::Refuse,
+        );
+        w.judge(Judged {
+            job_id: 7,
+            run_id: 70,
+            run_attempt: 1,
+            job_name: "build".into(),
+            workflow: "CI".into(),
+            verdict: "refuse:actor:dependabot[bot]".into(),
+            decision: StartDecision::Refuse(Reason::Actor),
+            record_only: false,
+        });
+        orch.record_refused_at_start(&w, Reason::Actor).await;
+
+        let mut runs = ran_on("faber-5-100", "dependabot[bot]");
+        runs[0].1[0].steps = hook_steps(false);
+        orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(!orch.was_bypass(7).await);
+        let view = orch.view().await;
+        assert!(view.bypasses.is_empty());
+        assert!(view.repo_holds.is_empty(), "{:?}", view.repo_holds);
+        assert!(orch.cache_purges.lock().unwrap().is_empty());
+        assert!(orch.kill_retries.lock().unwrap().is_empty());
+        assert_eq!(view.refused_at_start.len(), 1);
+        assert_eq!(view.refused_at_start[0].reason, "actor");
+        assert_eq!(view.refused_at_start[0].minted_for, 5);
+        assert_eq!(view.refused_at_start_7d.get("owner/demo"), Some(&1));
+        // The learner and auto-retry both leave it alone.
+        assert!(orch.was_stopped_at_start("faber-5-100"));
+        assert!(orch.was_refused_at_start(7).await);
+        let lines: Vec<_> = audit_lines(&tmp)
+            .into_iter()
+            .filter(|l| l["result"] == "refused_at_start")
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["action"], "actor");
+        assert_eq!(lines[0]["job_id"], 7);
+        assert_eq!(lines[0]["runner"], "faber-5-100");
+        // A restart reads it back.
+        let week = orch.audit.read_since(0);
+        let replayed: Vec<u64> = replayed_scope(&week, "refused_at_start")
+            .map(|e| e.job_id)
+            .collect();
+        assert_eq!(replayed, vec![7]);
+
+        // A step after the hook's started: a bypass after all, and a hook fault.
+        runs[0].1[0].steps = hook_steps(true);
+        orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(orch.was_bypass(7).await);
+        assert!(audit_lines(&tmp)
+            .iter()
+            .any(|l| l["result"] == "hook_fault" && l["job_id"] == 7));
+        assert_eq!(orch.view().await.hook_faults_7d, 1);
+    }
+
+    /// A job whose start is still being judged is not yet a bypass: detection
+    /// waits for the job-start check rather than racing it to a hold.
+    #[tokio::test]
+    async fn a_bypass_waits_while_its_job_start_is_judged() {
+        use crate::job_start::{DeadlineOutcome, Watch};
+        let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted("faber-5-100", 5, 0);
+        orch.watch_job_start(Watch::new(
+            "owner/demo",
+            "faber-5-100",
+            5,
+            50,
+            0,
+            DeadlineOutcome::Refuse,
+        ));
+        let runs = ran_on("faber-5-100", "dependabot[bot]");
+        orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(!orch.was_bypass(7).await);
+        assert!(orch.view().await.repo_holds.is_empty());
+        // Once the watch is gone, detection judges it as before.
+        orch.job_starts.lock().unwrap().clear();
+        orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(orch.was_bypass(7).await);
+    }
+
+    /// [`adopted`], with the label a runner started with a job-started hook
+    /// carries (ADR-0059 §1), for a hook whose deadline outcome is `refuse`.
+    fn adopted_with_hook(container: &str, repo: &str) -> crate::docker::Adopted {
+        adopted_with_outcome(container, repo, "refuse")
+    }
+
+    /// [`adopted_with_hook`], for the deadline outcome `hook` names.
+    fn adopted_with_outcome(container: &str, repo: &str, hook: &str) -> crate::docker::Adopted {
+        let line = serde_json::json!({
+            "Name": container,
+            "Running": true,
+            "StartedAt": "2026-08-28T10:00:00Z",
+            "Memory": 1073741824i64,
+            "NanoCpus": 0,
+            "Image": "ghcr.io/owner/my-runner:latest",
+            "Labels": {
+                "org.faber.repo": repo,
+                "org.faber.run-id": "900",
+                "org.faber.provision-attempt": "1",
+                "org.faber.profile": "linux-docker",
+                "org.faber.class": format!("{repo}::900::build"),
+                "org.faber.reserved-mib": "1024",
+                "org.faber.serves": "",
+                "org.faber.hook": hook,
+            }
+        });
+        crate::docker::parse_adopted(&line.to_string()).expect("adoptable")
+    }
+
+    /// The job on `faber-<job_id>-…`, in run 900, as the job-start check
+    /// judges it: allowed.
+    fn allowed_job(job_id: u64) -> crate::job_start::Judged {
+        crate::job_start::Judged {
+            job_id,
+            run_id: 900,
+            run_attempt: 1,
+            job_name: "build".into(),
+            workflow: "CI".into(),
+            verdict: "provision".into(),
+            decision: crate::job_start::StartDecision::Allow,
+            record_only: false,
+        }
+    }
+
+    /// Every act an adopted runner's watch asks for while its job is in
+    /// mid-run, with the worker running and no hook waiting, from its first
+    /// pass until after the search deadline. Its first search finds `judged`,
+    /// or with `None` no search finds anything.
+    fn acts_mid_run(
+        orch: &Orchestrator,
+        runner: &str,
+        judged: Option<crate::job_start::Judged>,
+    ) -> (Vec<crate::job_start::Act>, crate::job_start::Watch) {
+        use crate::job_start::{Seen, Top};
+        let mut w = orch
+            .job_start_watch(runner)
+            .expect("an adopted runner with a hook is watched");
+        let d = orch.cfg.job_start;
+        let search = d.search.as_millis() as u64;
+        let mid_run = Seen::Running(Top {
+            worker: true,
+            hook_waiting: false,
+        });
+        let mut acts = w.step(0, mid_run, &d, orch.on_bypass());
+        if let Some(judged) = judged {
+            w.judge(judged);
+        }
+        for now in [2_000, search, search + 2_000] {
+            acts.extend(w.step(now, mid_run, &d, orch.on_bypass()));
+        }
+        (acts, w)
+    }
+
+    /// A restart, as far as the job-start check sees one. Before it, the
+    /// process that minted `faber-7-1000` sees its hook waiting, judges the job
+    /// it took and delivers the allow, which lands. After it, a new process has
+    /// only the log the first one wrote and the containers it left running:
+    /// that runner, and `faber-8-2000`, whose hook nothing recorded. Both are
+    /// adopted. Returns the new process and its log.
+    async fn restarted_past_a_delivered_allow() -> (Arc<Orchestrator>, TempDir) {
+        use crate::job_start::{Act, DeadlineOutcome, Seen, Top, Watch};
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        let d = before.cfg.job_start;
+        let waiting = Seen::Running(Top {
+            worker: true,
+            hook_waiting: true,
+        });
+        let mut w = Watch::new(
+            "owner/demo",
+            "faber-7-1000",
+            7,
+            900,
+            0,
+            DeadlineOutcome::Refuse,
+        );
+        w.step(0, waiting, &d, OnBypass::Enforce);
+        w.judge(allowed_job(7));
+        let acts = w.step(2_000, waiting, &d, OnBypass::Enforce);
+        let [Act::Deliver(delivery)] = acts.as_slice() else {
+            panic!("an allow is delivered to the waiting hook: {acts:?}");
+        };
+        before.delivery_done(&w, delivery, Ok(())).await;
+
+        let (after, log_after) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        std::fs::copy(
+            log.path.join("audit.jsonl"),
+            log_after.path.join("audit.jsonl"),
+        )
+        .expect("the log the first process wrote");
+        let scan = crate::docker::Scan {
+            adoptable: vec![
+                adopted_with_hook("/faber-runner-7-1000", "owner/demo"),
+                adopted_with_hook("/faber-runner-8-2000", "owner/demo"),
+            ],
+            opaque: Vec::new(),
+        };
+        assert_eq!(after.adopt_scan(scan, |_, _, _, _, _| {}).await, 2);
+        (after, log_after)
+    }
+
+    /// The fault a job in progress whose hook never ran gets under `enforce`.
+    const STOPPED_FOR_NO_HOOK: crate::job_start::Act = crate::job_start::Act::HookFault {
+        stop: true,
+        why: "no job-started hook was seen waiting",
+    };
+
+    /// ADR-0059 §2 across a restart (ADR-0011): a job that got past its hook
+    /// before the restart is in mid-run when the next process adopts its
+    /// runner. Its worker is running and no hook is waiting, because the hook
+    /// already let it through. Under `enforce` that job used to be stopped as
+    /// a hook fault once the search deadline passed.
+    ///
+    /// It is told from a job whose hook never ran by faber's own record of the
+    /// allow it delivered, and by nothing else: the second runner here is in
+    /// the same state with no such record, and is still a hook fault.
+    #[tokio::test]
+    async fn an_adopted_job_already_past_its_hook_is_not_a_hook_fault() {
+        use crate::job_start::{Act, Passed};
+        let (after, _log) = restarted_past_a_delivered_allow().await;
+
+        let (acts, w) = acts_mid_run(&after, "faber-7-1000", Some(allowed_job(7)));
+        assert_eq!(
+            w.passed(),
+            Some(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only: false
+            })
+        );
+        assert!(
+            !acts
+                .iter()
+                .any(|a| matches!(a, Act::HookFault { .. } | Act::Kill)),
+            "a job its hook let through before the restart was stopped: {acts:?}"
+        );
+        assert!(w.ended(), "and there is nothing left to watch");
+
+        // The control: nothing recorded that this runner's hook ever ran.
+        let (acts, w) = acts_mid_run(&after, "faber-8-2000", Some(allowed_job(8)));
+        assert_eq!(w.passed(), None);
+        assert!(
+            acts.contains(&STOPPED_FOR_NO_HOOK) && acts.contains(&Act::Kill),
+            "a job in progress whose hook never ran is still stopped: {acts:?}"
+        );
+    }
+
+    /// The `job_start` fault lines in the test orchestrator's audit log.
+    fn job_start_faults(tmp: &TempDir) -> Vec<serde_json::Value> {
+        audit_lines(tmp)
+            .into_iter()
+            .filter(|l| l["kind"] == "fault" && l["result"] == "job_start")
+            .collect()
+    }
+
+    /// The same restart while GitHub does not answer: the new process cannot
+    /// judge the job again by the search deadline. Under `enforce` that job
+    /// too used to be stopped as a hook fault, though faber's own log showed
+    /// the allow it had delivered. The recorded allow stands for now, the job
+    /// runs on, and faber says so on the faults feed and in the audit log.
+    /// The watch stays, and when GitHub answers and the gate allows the job,
+    /// faber closes what it said. A runner with no record is stopped, as
+    /// before.
+    #[tokio::test]
+    async fn an_adopted_job_faber_cannot_judge_again_runs_on_its_recorded_allow() {
+        use crate::job_start::{Act, Miss, Passed, Seen, Top};
+        let (after, log) = restarted_past_a_delivered_allow().await;
+        for runner in ["faber-7-1000", "faber-8-2000"] {
+            after
+                .job_starts
+                .lock()
+                .unwrap()
+                .get_mut(runner)
+                .expect("adopted and watched")
+                .missed(Miss::Github("timed out".to_string()));
+        }
+
+        let stands = Passed::Allowed {
+            run_id: 900,
+            run_attempt: 1,
+            record_only: false,
+        };
+        let (acts, mut w) = acts_mid_run(&after, "faber-7-1000", None);
+        assert_eq!(acts.last(), Some(&Act::Stands(stands)), "{acts:?}");
+        assert!(
+            !acts
+                .iter()
+                .any(|a| matches!(a, Act::HookFault { .. } | Act::Kill | Act::Unverified)),
+            "a job faber's own log says it allowed was faulted: {acts:?}"
+        );
+        assert!(
+            w.late() && !w.ended() && !w.stopping(),
+            "the watch stays, and looks again"
+        );
+
+        // Said aloud: the job runs on a verdict from before the restart.
+        after.watch_job_start(w.clone());
+        after
+            .job_start_act("faber-7-1000", Act::Stands(stands))
+            .await;
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["action"], "not_judged_again");
+        assert_eq!(said[0]["runner"], "faber-7-1000");
+        let cause = said[0]["cause"].as_str().expect("a cause");
+        for part in [
+            "runner faber-7-1000",
+            "not judged again by the search deadline after a restart",
+            "GitHub did not answer: timed out",
+            "run 900, attempt 1",
+            "stands until faber can judge it",
+        ] {
+            assert!(cause.contains(part), "{part:?} missing from: {cause}");
+        }
+        let view = after.view().await;
+        assert!(
+            view.faults
+                .iter()
+                .any(|f| f.scope == "job_start" && f.action == "not_judged_again"),
+            "{:?}",
+            view.faults
+        );
+
+        // GitHub answers, and the gate allows the job: faber closes it.
+        let d = after.cfg.job_start;
+        let later = d.search.as_millis() as u64 + 4_000;
+        let mid_run = Seen::Running(Top {
+            worker: true,
+            hook_waiting: false,
+        });
+        w.judge(allowed_job(7));
+        assert_eq!(
+            w.step(later, mid_run, &d, after.on_bypass()),
+            vec![Act::Recovered]
+        );
+        assert!(w.ended());
+        after.watch_job_start(w);
+        after.job_start_act("faber-7-1000", Act::Recovered).await;
+        let said = job_start_faults(&log);
+        let actions: Vec<_> = said.iter().map(|l| l["action"].clone()).collect();
+        assert_eq!(actions, ["not_judged_again", "recovered"], "{said:?}");
+        assert_eq!(said[1]["job_id"], 7);
+        assert_eq!(said[1]["runner"], "faber-7-1000");
+
+        // The control: with nothing recorded, no verdict is no verdict.
+        let (acts, _) = acts_mid_run(&after, "faber-8-2000", None);
+        assert!(
+            acts.contains(&STOPPED_FOR_NO_HOOK) && acts.contains(&Act::Kill),
+            "a job in progress whose hook never ran is still stopped: {acts:?}"
+        );
+    }
+
+    /// The judgement says whether its allow is one only `record` gives
+    /// (ADR-0059 §5). A trust refusal, here a denied actor, is allowed at
+    /// start on a host that records and refused on one that enforces, and
+    /// only the first is marked.
+    #[tokio::test]
+    async fn a_trust_refusal_let_through_under_record_is_marked_as_such() {
+        use crate::job_start::{DeadlineOutcome, Reason, StartDecision, Watch};
+        for (mode, decision, record_only) in [
+            (OnBypass::Record, StartDecision::Allow, true),
+            (
+                OnBypass::Enforce,
+                StartDecision::Refuse(Reason::Actor),
+                false,
+            ),
+        ] {
+            let (base, _seen) = spawn_routed_api(|request| {
+                if request.contains("/actions/runs/50/jobs") {
+                    (
+                        "200 OK",
+                        r#"{"jobs":[{"id":7,"name":"build","status":"in_progress","runner_name":"faber-5-100","labels":["faber","docker"]}]}"#,
+                    )
+                } else if request.contains("/actions/runs/50") {
+                    (
+                        "200 OK",
+                        r#"{"id":50,"event":"push","name":"CI","status":"in_progress","head_branch":"main","actor":{"login":"dependabot[bot]"},"triggering_actor":{"login":"dependabot[bot]"},"repository":{"full_name":"owner/demo","private":true}}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"stand-in"}"#)
+                }
+            })
+            .await;
+            let (orch, _tmp) = test_orch_on(bypass_profiles(mode), Github::at(base));
+            let w = Watch::new(
+                "owner/demo",
+                "faber-5-100",
+                5,
+                50,
+                0,
+                DeadlineOutcome::Refuse,
+            );
+            let judged = orch
+                .judge_started_job(&w, false)
+                .await
+                .expect("the job is in the run its runner was minted for");
+            assert_eq!(judged.verdict, "refuse:actor:dependabot[bot]", "{mode:?}");
+            assert_eq!(
+                (judged.decision, judged.record_only),
+                (decision, record_only),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// What is written when a job gets past its hook, and when nothing is. An
+    /// allow that landed and a hook that left at its deadline each leave one
+    /// `job_start` line. An allow that did not land leaves none, and is tried
+    /// again; a refusal lets nothing past.
+    #[tokio::test]
+    async fn a_job_past_its_hook_is_written_down_once_it_is() {
+        use crate::job_start::{
+            Act, DeadlineOutcome, Delivery, Passed, Reason, Seen, StartDecision, Top, Watch,
+        };
+        let (orch, tmp) = test_orch_with(profiles());
+        let lines = |tmp: &TempDir| -> Vec<serde_json::Value> {
+            audit_lines(tmp)
+                .into_iter()
+                .filter(|l| l["kind"] == "job_start")
+                .collect()
+        };
+        let d = orch.cfg.job_start;
+        let waiting = Seen::Running(Top {
+            worker: true,
+            hook_waiting: true,
+        });
+        let mut w = Watch::new(
+            "owner/demo",
+            "faber-7-1000",
+            7,
+            900,
+            0,
+            DeadlineOutcome::Allow,
+        );
+        w.step(0, waiting, &d, OnBypass::Record);
+        w.judge(allowed_job(7));
+        let acts = w.step(2_000, waiting, &d, OnBypass::Record);
+        let [Act::Deliver(allow)] = acts.as_slice() else {
+            panic!("an allow is delivered to the waiting hook: {acts:?}");
+        };
+        assert!(w.ended(), "the watch counts the allow as delivered");
+        orch.watch_job_start(w.clone());
+
+        // Not landed: nothing is written, and the allow is owed again.
+        orch.delivery_done(&w, allow, Err(anyhow::anyhow!("no such container")))
+            .await;
+        assert!(lines(&tmp).is_empty(), "{:?}", lines(&tmp));
+        assert!(
+            !orch.job_start_watch("faber-7-1000").unwrap().ended(),
+            "an allow that did not land is delivered again while the hook waits"
+        );
+        // A refusal, landed or not, lets nothing past.
+        let refuse = Delivery {
+            decision: StartDecision::Refuse(Reason::Actor),
+            ..*allow
+        };
+        orch.delivery_done(&w, &refuse, Ok(())).await;
+        assert!(lines(&tmp).is_empty(), "{:?}", lines(&tmp));
+
+        // Landed.
+        orch.delivery_done(&w, allow, Ok(())).await;
+        let written = lines(&tmp);
+        assert_eq!(written.len(), 1, "{written:?}");
+        let mut keys: Vec<&str> = written[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action",
+                "job_id",
+                "kind",
+                "label",
+                "repo",
+                "run_attempt",
+                "run_id",
+                "runner",
+                "ts_ms",
+                "verdict"
+            ]
+        );
+        assert_eq!(written[0]["action"], "allowed");
+        assert_eq!(written[0]["repo"], "owner/demo");
+        assert_eq!(written[0]["runner"], "faber-7-1000");
+        assert_eq!(written[0]["job_id"], 7);
+        assert_eq!(written[0]["run_id"], 900);
+        assert_eq!(written[0]["run_attempt"], 1);
+        assert_eq!(written[0]["verdict"], "provision");
+
+        // The hook leaving at its own deadline, for a job faber never judged.
+        let unjudged = Watch::new(
+            "owner/demo",
+            "faber-8-2000",
+            8,
+            900,
+            0,
+            DeadlineOutcome::Allow,
+        );
+        orch.watch_job_start(unjudged);
+        orch.job_start_act("faber-8-2000", Act::RanUnverified).await;
+        let written = lines(&tmp);
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(written[1]["action"], "unverified");
+        assert_eq!(written[1]["runner"], "faber-8-2000");
+        assert_eq!(written[1]["job_id"], 0);
+        assert!(
+            written[1].get("run_id").is_none() && written[1].get("verdict").is_none(),
+            "{}",
+            written[1]
+        );
+
+        // An allow that only `record` gives says so, in the line's `action`:
+        // a trust refusal the gate let through because this host records.
+        let mut lenient = Watch::new(
+            "owner/demo",
+            "faber-9-3000",
+            9,
+            900,
+            0,
+            DeadlineOutcome::Allow,
+        );
+        lenient.judge(crate::job_start::Judged {
+            verdict: "refuse:actor:octo-bot".into(),
+            record_only: true,
+            ..allowed_job(9)
+        });
+        orch.watch_job_start(lenient.clone());
+        orch.delivery_done(&lenient, allow, Ok(())).await;
+        let written = lines(&tmp);
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert_eq!(written[2]["action"], "allowed_under_record");
+        assert_eq!(written[2]["verdict"], "refuse:actor:octo-bot");
+        assert_eq!(written[2]["runner"], "faber-9-3000");
+
+        // Each reads back as what a watch begun on that runner is told.
+        let read = passed_hooks(&orch.audit.read_since(0));
+        let told = |runner: &str| {
+            read.get(&("owner/demo".to_string(), runner.to_string()))
+                .copied()
+        };
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert_eq!(
+            told("faber-7-1000"),
+            Some(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only: false
+            })
+        );
+        assert_eq!(told("faber-8-2000"), Some(Passed::Unverified));
+        assert_eq!(
+            told("faber-9-3000"),
+            Some(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only: true
+            })
+        );
+    }
+
+    /// A watch begun on an adopted runner is given the record that names that
+    /// runner on that repo, and no other: matched as a `mint` line is. A line
+    /// that does not read as a record is none, and a runner started before the
+    /// hook existed is not watched at all.
+    #[tokio::test]
+    async fn adoption_gives_each_watch_only_the_hook_record_that_names_its_runner() {
+        use crate::job_start::Passed;
+        let (orch, _tmp) = test_orch_with(profiles());
+        for rec in [
+            Record::job_start(
+                "owner/demo",
+                7,
+                "faber-7-1000",
+                "allowed",
+                Some((900, 1)),
+                Some("provision".to_string()),
+            ),
+            Record::job_start("owner/demo", 0, "faber-8-2000", "unverified", None, None),
+            Record::job_start(
+                "owner/demo",
+                13,
+                "faber-13-7000",
+                "allowed_under_record",
+                Some((900, 1)),
+                Some("refuse:actor:octo-bot".to_string()),
+            ),
+            // This host's record of a runner on another repo.
+            Record::job_start(
+                "owner/other",
+                9,
+                "faber-9-3000",
+                "allowed",
+                Some((900, 1)),
+                None,
+            ),
+            // An allow that does not say which run it was for.
+            Record::job_start("owner/demo", 10, "faber-10-4000", "allowed", None, None),
+            // The same runner's name on a line of another kind.
+            Record::mint(
+                "owner/demo",
+                11,
+                "faber-11-5000",
+                "linux-docker",
+                "owner/demo · ci · build",
+            ),
+        ] {
+            orch.audit.append(&rec).await.expect("audit append");
+        }
+        let scan = crate::docker::Scan {
+            adoptable: vec![
+                adopted_with_hook("/faber-runner-7-1000", "owner/demo"),
+                adopted_with_hook("/faber-runner-8-2000", "owner/demo"),
+                adopted_with_hook("/faber-runner-9-3000", "owner/demo"),
+                adopted_with_hook("/faber-runner-10-4000", "owner/demo"),
+                adopted_with_hook("/faber-runner-11-5000", "owner/demo"),
+                adopted("/faber-runner-12-6000", "owner/demo"),
+                adopted_with_hook("/faber-runner-13-7000", "owner/demo"),
+            ],
+            opaque: Vec::new(),
+        };
+        assert_eq!(orch.adopt_scan(scan, |_, _, _, _, _| {}).await, 7);
+
+        let told = |runner: &str| orch.job_start_watch(runner).map(|w| w.passed());
+        let allowed = |record_only| {
+            Some(Some(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only,
+            }))
+        };
+        assert_eq!(told("faber-7-1000"), allowed(false));
+        assert_eq!(told("faber-13-7000"), allowed(true));
+        assert_eq!(told("faber-8-2000"), Some(Some(Passed::Unverified)));
+        assert_eq!(told("faber-9-3000"), Some(None), "another repo's record");
+        assert_eq!(told("faber-10-4000"), Some(None), "not a readable record");
+        assert_eq!(told("faber-11-5000"), Some(None), "a mint is not a record");
+        assert_eq!(told("faber-12-6000"), None, "no hook, so no watch");
+    }
+
+    /// The `hook_fault` lines in the test orchestrator's audit log.
+    fn hook_fault_lines(tmp: &TempDir) -> Vec<serde_json::Value> {
+        audit_lines(tmp)
+            .into_iter()
+            .filter(|l| l["kind"] == "fault" && l["result"] == "hook_fault")
+            .collect()
+    }
+
+    /// The process that starts on the log another one wrote: a new orchestrator
+    /// that has read the week's hook faults back from it, as a boot does.
+    async fn restarted_on(log: &TempDir, on_bypass: OnBypass) -> (Arc<Orchestrator>, TempDir) {
+        let (after, log_after) = test_orch_with(bypass_profiles(on_bypass));
+        std::fs::copy(
+            log.path.join("audit.jsonl"),
+            log_after.path.join("audit.jsonl"),
+        )
+        .expect("the log the first process wrote");
+        let week = after.audit.read_since(0);
+        after.metrics.lock().await.restore_job_start(&week);
+        (after, log_after)
+    }
+
+    /// [`acts_mid_run`], with the hook fault the watch asks for recorded as the
+    /// job-start loop records it. Nothing here reaches Docker: a kill the watch
+    /// asks for is returned and not carried out.
+    async fn watched_mid_run(
+        orch: &Orchestrator,
+        runner: &str,
+        judged: Option<crate::job_start::Judged>,
+    ) -> Vec<crate::job_start::Act> {
+        let (acts, w) = acts_mid_run(orch, runner, judged);
+        orch.watch_job_start(w);
+        for act in &acts {
+            if matches!(act, crate::job_start::Act::HookFault { .. }) {
+                orch.job_start_act(runner, act.clone()).await;
+            }
+        }
+        acts
+    }
+
+    /// ADR-0059 §2 on a host that records: a job whose hook never ran is a hook
+    /// fault, written down and left to run. The process that adopts its runner
+    /// after a restart sees what the first one saw, a worker and no hook
+    /// waiting, and used to write the same fault down again, so one job
+    /// counted twice in the week.
+    #[tokio::test]
+    async fn a_hook_fault_is_recorded_once_however_many_processes_watch_its_runner() {
+        use crate::job_start::{Act, DeadlineOutcome, Watch};
+        const RECORDED: Act = Act::HookFault {
+            stop: false,
+            why: "no job-started hook was seen waiting",
+        };
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Record));
+        before.watch_job_start(Watch::new(
+            "owner/demo",
+            "faber-7-1000",
+            7,
+            900,
+            0,
+            DeadlineOutcome::Refuse,
+        ));
+        let acts = watched_mid_run(&before, "faber-7-1000", Some(allowed_job(7))).await;
+        assert!(
+            acts.contains(&RECORDED) && !acts.contains(&Act::Kill),
+            "{acts:?}"
+        );
+        assert_eq!(hook_fault_lines(&log).len(), 1);
+        assert_eq!(before.view().await.hook_faults_7d, 1);
+
+        let (after, log) = restarted_on(&log, OnBypass::Record).await;
+        assert_eq!(after.view().await.hook_faults_7d, 1, "read back at boot");
+        let scan = crate::docker::Scan {
+            adoptable: vec![adopted_with_hook("/faber-runner-7-1000", "owner/demo")],
+            opaque: Vec::new(),
+        };
+        assert_eq!(after.adopt_scan(scan, |_, _, _, _, _| {}).await, 1);
+        let acts = watched_mid_run(&after, "faber-7-1000", Some(allowed_job(7))).await;
+        assert!(!acts.contains(&Act::Kill), "{acts:?}");
+
+        let lines = hook_fault_lines(&log);
+        assert_eq!(lines.len(), 1, "one job's fault, written once: {lines:?}");
+        let view = after.view().await;
+        assert_eq!(view.hook_faults_7d, 1, "and counted once");
+        assert!(
+            view.hook_faults.is_empty(),
+            "nothing new happened in this process: {:?}",
+            view.hook_faults
+        );
+    }
+
+    /// What the record-once gate must not take away. A fault a host only
+    /// recorded is still stopped by the next process if that one enforces,
+    /// and the stop is news: it is written and shown, though the fault is
+    /// counted once. A process after that, finding the runner still there,
+    /// stops it again and has nothing to add to the log.
+    #[tokio::test]
+    async fn a_hook_fault_a_later_process_stops_says_so_and_is_still_one_fault() {
+        use crate::job_start::{Act, DeadlineOutcome, Watch};
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Record));
+        before.watch_job_start(Watch::new(
+            "owner/demo",
+            "faber-7-1000",
+            7,
+            900,
+            0,
+            DeadlineOutcome::Refuse,
+        ));
+        let acts = watched_mid_run(&before, "faber-7-1000", Some(allowed_job(7))).await;
+        assert!(!acts.contains(&Act::Kill), "{acts:?}");
+        assert!(!before.was_stopped_at_start("faber-7-1000"));
+
+        let mut log = log;
+        for (process, written, shown) in [("the first to enforce", 2, 1), ("the next", 2, 0)] {
+            let (after, log_after) = restarted_on(&log, OnBypass::Enforce).await;
+            let scan = crate::docker::Scan {
+                adoptable: vec![adopted_with_hook("/faber-runner-7-1000", "owner/demo")],
+                opaque: Vec::new(),
+            };
+            assert_eq!(after.adopt_scan(scan, |_, _, _, _, _| {}).await, 1);
+            let acts = watched_mid_run(&after, "faber-7-1000", Some(allowed_job(7))).await;
+            assert!(
+                acts.contains(&STOPPED_FOR_NO_HOOK) && acts.contains(&Act::Kill),
+                "{process}: a job whose hook never ran is stopped under enforce: {acts:?}"
+            );
+            assert!(
+                after.was_stopped_at_start("faber-7-1000"),
+                "{process}: and the learner is kept off the runner it stopped"
+            );
+
+            let lines = hook_fault_lines(&log_after);
+            let actions: Vec<_> = lines.iter().map(|l| l["action"].clone()).collect();
+            assert_eq!(actions.len(), written, "{process}: {lines:?}");
+            assert_eq!(actions[..2], ["recorded", "stopped"], "{process}");
+            assert!(lines.iter().all(|l| l["runner"] == "faber-7-1000"));
+            let view = after.view().await;
+            assert_eq!(view.hook_faults_7d, 1, "{process}: one job, one fault");
+            assert_eq!(view.hook_faults.len(), shown, "{process}");
+            log = log_after;
+        }
+    }
+
+    /// The gate itself: a hook fault is one for its runner on its repository,
+    /// a line is written once for each thing faber did about it, and both are
+    /// forgotten a week after the fault was first recorded.
+    #[test]
+    fn a_hook_fault_is_one_for_its_runner_and_forgotten_past_the_window() {
+        use Noted::{First, Known, NewAction};
+        let mut m = Metrics::default();
+        let window = BYPASS_WINDOW.as_millis() as u64;
+        let demo = "owner/demo";
+        for (repo, runner, action, now, note) in [
+            (demo, "faber-7-1000", "recorded", 1_000, First),
+            (demo, "faber-7-1000", "recorded", 2_000, Known),
+            (demo, "faber-7-1000", "stopped", 3_000, NewAction),
+            (demo, "faber-7-1000", "stopped", 4_000, Known),
+            (demo, "faber-7-1000", "recorded", 4_000, Known),
+            // Another runner, and a runner of the same name on another repository.
+            (demo, "faber-8-2000", "bypass", 5_000, First),
+            ("owner/other", "faber-7-1000", "recorded", 5_000, First),
+        ] {
+            assert_eq!(
+                m.note_hook_fault(repo, runner, action, now),
+                note,
+                "{repo} {runner} {action} at {now}"
+            );
+        }
+        assert_eq!(m.hook_faults_since(5_000), 3);
+        // Counted from when it was first recorded, not from its latest line.
+        assert_eq!(m.hook_faults_since(1_001 + window), 2);
+        let later = 1_001 + window;
+        assert_eq!(
+            m.note_hook_fault(demo, "faber-9-3000", "recorded", later),
+            First
+        );
+        assert!(
+            !m.hook_faults.has(demo, "faber-7-1000", None),
+            "pruned past the window"
+        );
+    }
+
+    /// A boot reads the week back runner by runner. A log an older version
+    /// wrote can hold one fault several times over, and counts it once.
+    #[test]
+    fn a_boot_reads_each_runners_hook_fault_back_once() {
+        let line = |ts_ms: u64, runner: Option<&str>, scope: &str, action: &str| {
+            serde_json::from_value::<crate::audit::Entry>(serde_json::json!({
+                "ts_ms": ts_ms,
+                "kind": "fault",
+                "repo": "owner/demo",
+                "job_id": 7,
+                "runner": runner,
+                "result": scope,
+                "action": action,
+            }))
+            .expect("an audit line")
+        };
+        let mut m = Metrics::default();
+        m.restore_job_start(&[
+            line(1_000, Some("faber-7-1000"), "hook_fault", "recorded"),
+            // The same fault, written again by the process that adopted the
+            // runner, and by every cycle that saw a refused job run on.
+            line(2_000, Some("faber-7-1000"), "hook_fault", "recorded"),
+            line(3_000, Some("faber-7-1000"), "hook_fault", "stopped"),
+            line(4_000, Some("faber-8-2000"), "hook_fault", "bypass"),
+            line(4_500, Some("faber-8-2000"), "hook_fault", "bypass"),
+            // A fault of another kind on a third runner.
+            line(5_000, Some("faber-9-3000"), "refused_at_start", "actor"),
+            // Lines that name no runner can be matched to none.
+            line(6_000, None, "hook_fault", "recorded"),
+            line(7_000, None, "hook_fault", "recorded"),
+        ]);
+        assert_eq!(m.hook_faults_since(7_000), 4);
+        let demo = "owner/demo";
+        assert_eq!(
+            m.note_hook_fault(demo, "faber-7-1000", "stopped", 8_000),
+            Noted::Known
+        );
+        assert_eq!(
+            m.note_hook_fault(demo, "faber-8-2000", "bypass", 8_000),
+            Noted::Known
+        );
+        assert_eq!(
+            m.note_hook_fault(demo, "faber-9-3000", "recorded", 8_000),
+            Noted::First
+        );
+    }
+
+    /// The same fault from the other place one is found (ADR-0059 §6): a job
+    /// refused at start whose steps ran anyway. Bypass detection sees that job
+    /// on every cycle until it ends, and it is one hook fault.
+    #[tokio::test]
+    async fn a_job_that_ran_past_its_refusal_is_one_hook_fault_however_many_cycles_see_it() {
+        use crate::job_start::{DeadlineOutcome, Judged, Reason, StartDecision, Watch};
+        let (orch, tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted("faber-5-100", 5, 0);
+        let mut w = Watch::new(
+            "owner/demo",
+            "faber-5-100",
+            5,
+            50,
+            0,
+            DeadlineOutcome::Refuse,
+        );
+        w.judge(Judged {
+            job_id: 7,
+            run_id: 70,
+            run_attempt: 1,
+            job_name: "build".into(),
+            workflow: "CI".into(),
+            verdict: "refuse:actor:dependabot[bot]".into(),
+            decision: StartDecision::Refuse(Reason::Actor),
+            record_only: false,
+        });
+        orch.record_refused_at_start(&w, Reason::Actor).await;
+
+        let mut runs = ran_on("faber-5-100", "dependabot[bot]");
+        runs[0].1[0].steps = hook_steps(true);
+        for _ in 0..3 {
+            orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+                .await;
+        }
+        let lines = hook_fault_lines(&tmp);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["action"], "bypass");
+        assert_eq!(orch.view().await.hook_faults_7d, 1);
+    }
+
+    /// A process that starts on a log holding `lines` and finds `containers`
+    /// running: it reads the week back as a boot does, then adopts them.
+    async fn restarted_with(
+        on_bypass: OnBypass,
+        lines: Vec<Record>,
+        containers: Vec<crate::docker::Adopted>,
+    ) -> (Arc<Orchestrator>, TempDir) {
+        let (orch, log) = test_orch_with(bypass_profiles(on_bypass));
+        for rec in lines {
+            orch.audit.append(&rec).await.expect("audit append");
+        }
+        let week = orch.audit.read_since(0);
+        orch.metrics.lock().await.restore_job_start(&week);
+        let found = containers.len();
+        let scan = crate::docker::Scan {
+            adoptable: containers,
+            opaque: Vec::new(),
+        };
+        assert_eq!(orch.adopt_scan(scan, |_, _, _, _, _| {}).await, found);
+        (orch, log)
+    }
+
+    /// [`allowed_job`], as a judgement that refuses it.
+    fn refused_job(job_id: u64) -> crate::job_start::Judged {
+        crate::job_start::Judged {
+            verdict: "refuse:actor:dependabot[bot]".into(),
+            decision: crate::job_start::StartDecision::Refuse(crate::job_start::Reason::Actor),
+            ..allowed_job(job_id)
+        }
+    }
+
+    /// Every case of an adopted runner whose worker is running with no hook
+    /// in sight, through the adopt path: the log a restart finds, the outcome
+    /// its container was stamped with, the mode now in force and what faber
+    /// makes of the job decide between letting it run, a hook fault, a stop
+    /// that is none, and a record that stands for now.
+    #[tokio::test]
+    async fn every_case_of_an_adopted_runner_with_no_hook_in_sight() {
+        use crate::job_start::{Act, Passed, StopWhy};
+        const RUNNER: &str = "faber-7-1000";
+        let line = |action: &str, run: Option<(u64, u64)>| {
+            Record::job_start("owner/demo", 7, RUNNER, action, run, None)
+        };
+        let allowed = || Some(line("allowed", Some((900, 1))));
+        let under_record = || Some(line("allowed_under_record", Some((900, 1))));
+        let unverified = || Some(line("unverified", None));
+        let fault = |stop| Act::HookFault {
+            stop,
+            why: "no job-started hook was seen waiting",
+        };
+        let stop = |why| vec![Act::StoppedAfterStart(why)];
+        let stands = |record_only| {
+            vec![Act::Stands(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only,
+            })]
+        };
+        // What the log holds, the hook's outcome, the mode, the judgement:
+        // what the watch asks for besides its searches and its kills, and
+        // whether it stays to look again.
+        type Case = (
+            Option<Record>,
+            &'static str,
+            OnBypass,
+            Option<crate::job_start::Judged>,
+            Vec<Act>,
+            bool,
+        );
+        let enforce = OnBypass::Enforce;
+        let record = OnBypass::Record;
+        let cases: Vec<Case> = vec![
+            // A record that holds under the mode.
+            (
+                allowed(),
+                "refuse",
+                enforce,
+                Some(allowed_job(7)),
+                vec![],
+                false,
+            ),
+            (
+                allowed(),
+                "refuse",
+                record,
+                Some(allowed_job(7)),
+                vec![],
+                false,
+            ),
+            (
+                allowed(),
+                "refuse",
+                enforce,
+                Some(refused_job(7)),
+                stop(StopWhy::Refused),
+                false,
+            ),
+            (allowed(), "refuse", enforce, None, stands(false), true),
+            (under_record(), "allow", record, None, stands(true), true),
+            (
+                unverified(),
+                "allow",
+                record,
+                None,
+                vec![Act::Stands(Passed::Unverified)],
+                true,
+            ),
+            // A record that does not hold under `enforce`.
+            (
+                under_record(),
+                "allow",
+                enforce,
+                Some(allowed_job(7)),
+                vec![],
+                false,
+            ),
+            (
+                unverified(),
+                "allow",
+                enforce,
+                Some(allowed_job(7)),
+                vec![],
+                false,
+            ),
+            (
+                unverified(),
+                "allow",
+                enforce,
+                Some(refused_job(7)),
+                stop(StopWhy::Refused),
+                false,
+            ),
+            (
+                unverified(),
+                "allow",
+                enforce,
+                None,
+                stop(StopWhy::DoesNotHold),
+                false,
+            ),
+            (
+                under_record(),
+                "allow",
+                enforce,
+                None,
+                stop(StopWhy::DoesNotHold),
+                false,
+            ),
+            // An allow for another run than the job's is no record of it.
+            (
+                Some(line("allowed", Some((901, 1)))),
+                "refuse",
+                enforce,
+                Some(allowed_job(7)),
+                vec![fault(true)],
+                false,
+            ),
+            // No record, where the hook would have stopped the job.
+            (
+                None,
+                "refuse",
+                enforce,
+                Some(allowed_job(7)),
+                vec![fault(true)],
+                false,
+            ),
+            (
+                None,
+                "refuse",
+                record,
+                Some(allowed_job(7)),
+                vec![fault(false)],
+                false,
+            ),
+            (None, "refuse", record, None, vec![fault(true)], false),
+            // No record, where the hook lets a job run at its deadline.
+            (
+                None,
+                "allow",
+                record,
+                Some(allowed_job(7)),
+                vec![Act::NotWatched],
+                false,
+            ),
+            (
+                None,
+                "allow",
+                record,
+                Some(refused_job(7)),
+                stop(StopWhy::NotWatched),
+                false,
+            ),
+            (None, "allow", record, None, vec![Act::NotWatched], true),
+            (
+                None,
+                "allow",
+                enforce,
+                Some(allowed_job(7)),
+                stop(StopWhy::NotWatched),
+                false,
+            ),
+            (
+                None,
+                "allow",
+                enforce,
+                Some(refused_job(7)),
+                stop(StopWhy::NotWatched),
+                false,
+            ),
+            (
+                None,
+                "allow",
+                enforce,
+                None,
+                stop(StopWhy::NotWatched),
+                false,
+            ),
+        ];
+        for (n, (line, outcome, mode, judgement, want, stays)) in cases.into_iter().enumerate() {
+            let case = format!(
+                "case {n}: {:?} / {outcome} / {mode:?} / {:?}",
+                line.as_ref().and_then(|l| l.action.clone()),
+                judgement.as_ref().map(|j| j.decision)
+            );
+            let (orch, _log) = restarted_with(
+                mode,
+                line.into_iter().collect(),
+                vec![adopted_with_outcome(
+                    "/faber-runner-7-1000",
+                    "owner/demo",
+                    outcome,
+                )],
+            )
+            .await;
+            let (acts, w) = acts_mid_run(&orch, RUNNER, judgement);
+            let said: Vec<Act> = acts
+                .into_iter()
+                .filter(|a| !matches!(a, Act::Search { .. } | Act::Kill))
+                .collect();
+            assert_eq!(said, want, "{case}");
+            assert_eq!(w.late(), stays, "{case}");
+            let stopped = matches!(
+                want.first(),
+                Some(Act::StoppedAfterStart(_) | Act::HookFault { stop: true, .. })
+            );
+            assert_eq!(w.stopping(), stopped, "{case}");
+            assert_eq!(w.ended(), !stays && !stopped, "{case}");
+        }
+    }
+
+    /// A job faber allowed at its start, by its own record, and stops later
+    /// because the gate now refuses it: stopped at once and written as its
+    /// own kind. It is not a hook fault and not a bypass, whichever job of
+    /// the runner's it is, and the repository is not held nor its cache
+    /// deleted. That holds for the next process too. A job faber never
+    /// allowed is still a bypass when the gate refuses it.
+    #[tokio::test]
+    async fn a_job_allowed_at_its_start_and_refused_later_is_stopped_and_is_no_bypass() {
+        use crate::job_start::{Act, DeadlineOutcome, Passed, Seen, StopWhy, Top, Watch};
+        // A runner minted for job 5 that took job 7, of run 900.
+        const RUNNER: &str = "faber-5-1000";
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.audit
+            .append(&Record::job_start(
+                "owner/demo",
+                7,
+                RUNNER,
+                "allowed",
+                Some((900, 1)),
+                Some("provision".to_string()),
+            ))
+            .await
+            .expect("audit append");
+        orch.note_minted(RUNNER, 5, 0);
+        let d = orch.cfg.job_start;
+        let mid_run = Seen::Running(Top {
+            worker: true,
+            hook_waiting: false,
+        });
+        let mut w = Watch::adopted(
+            "owner/demo",
+            RUNNER,
+            5,
+            50,
+            0,
+            DeadlineOutcome::Refuse,
+            Some(Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only: false,
+            }),
+        );
+        w.step(0, mid_run, &d, OnBypass::Enforce);
+        w.judge(refused_job(7));
+        let stopped = Act::StoppedAfterStart(StopWhy::Refused);
+        assert_eq!(
+            w.step(2_000, mid_run, &d, OnBypass::Enforce),
+            vec![stopped.clone(), Act::Kill],
+            "at once, not at the search deadline"
+        );
+        orch.watch_job_start(w);
+        orch.job_start_act(RUNNER, stopped).await;
+
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["action"], "stopped_after_start");
+        assert_eq!(said[0]["runner"], RUNNER);
+        assert_eq!(said[0]["job_id"], 7);
+        assert_eq!(said[0]["run_id"], 900);
+        assert_eq!(said[0]["verdict"], "refuse:actor:dependabot[bot]");
+        let cause = said[0]["cause"].as_str().expect("a cause");
+        assert!(
+            cause.contains("the gate now refuses a job faber allowed at its start")
+                && cause.contains("faber stopped it"),
+            "{cause}"
+        );
+        assert!(hook_fault_lines(&log).is_empty(), "not a hook fault");
+        assert_eq!(orch.view().await.hook_faults_7d, 0);
+        // The learner and auto-retry both leave it alone.
+        assert!(orch.was_stopped_at_start(RUNNER));
+        assert!(orch.was_force_killed(7).await);
+        assert!(orch.stopped_its_job("owner/demo", RUNNER).await);
+
+        // Bypass detection sees the refused job on that runner, and it is
+        // not the runner's own. It records no bypass and answers none.
+        let runs = ran_on(RUNNER, "dependabot[bot]");
+        let no_bypass = |orch: Arc<Orchestrator>, log: PathBuf| async move {
+            orch.detect_bypasses("owner/demo", &runs_on(RUNNER), &Codes::new())
+                .await;
+            assert!(!orch.was_bypass(7).await);
+            let view = orch.view().await;
+            assert!(view.bypasses.is_empty(), "{:?}", view.bypasses);
+            assert!(view.repo_holds.is_empty(), "{:?}", view.repo_holds);
+            assert!(orch.cache_purges.lock().unwrap().is_empty());
+            let lines = std::fs::read_to_string(log.join("audit.jsonl")).unwrap_or_default();
+            assert!(!lines.contains("gate_bypass"), "{lines}");
+        };
+        fn runs_on(runner: &str) -> Vec<(WorkflowRun, Vec<Job>)> {
+            ran_on(runner, "dependabot[bot]")
+        }
+        assert_eq!(runs[0].1[0].id, 7);
+        no_bypass(orch.clone(), log.path.clone()).await;
+
+        // The next process reads that back: still no bypass, and auto-retry
+        // still leaves the job alone.
+        let (after, log_after) = restarted_on(&log, OnBypass::Enforce).await;
+        after.note_minted(RUNNER, 5, 0);
+        assert!(after.stopped_its_job("owner/demo", RUNNER).await);
+        no_bypass(after, log_after.path.clone()).await;
+
+        // The control: a job faber did not watch start, and so never
+        // allowed, on a host that enforces. It is stopped the same way, and
+        // the refused job that ran there is a bypass, as before.
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted(RUNNER, 5, 0);
+        let mut w = Watch::adopted("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Allow, None);
+        w.step(0, mid_run, &d, OnBypass::Enforce);
+        w.judge(refused_job(7));
+        let search = d.search.as_millis() as u64;
+        let stopped = Act::StoppedAfterStart(StopWhy::NotWatched);
+        assert_eq!(
+            w.step(search, mid_run, &d, OnBypass::Enforce),
+            vec![stopped.clone(), Act::Kill]
+        );
+        orch.watch_job_start(w);
+        orch.job_start_act(RUNNER, stopped).await;
+        assert_eq!(job_start_faults(&log)[0]["action"], "stopped_after_start");
+        orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(orch.was_bypass(7).await, "never allowed, so a bypass");
+    }
+
+    /// A job faber let past its hook with an allow, whose watch has ended
+    /// (the allow was delivered), is stopped when bypass detection later sees
+    /// the gate refuse it: written once as `stopped_after_start`, no bypass,
+    /// no hold, no cache purge. The same after a restart. An `unverified`
+    /// line is no allow, and the job is still a bypass.
+    #[tokio::test]
+    async fn an_allowed_job_whose_watch_ended_is_stopped_not_a_bypass_when_refused_later() {
+        use crate::job_start::{DeadlineOutcome, Passed, Watch};
+        const RUNNER: &str = "faber-5-1000";
+        let stops = |log: &TempDir| -> usize {
+            job_start_faults(log)
+                .iter()
+                .filter(|l| l["action"] == "stopped_after_start")
+                .count()
+        };
+        let check = |orch: Arc<Orchestrator>, log: PathBuf, fresh: bool| async move {
+            for _ in 0..2 {
+                orch.detect_bypasses(
+                    "owner/demo",
+                    &ran_on(RUNNER, "dependabot[bot]"),
+                    &Codes::new(),
+                )
+                .await;
+            }
+            assert!(!orch.was_bypass(7).await);
+            let view = orch.view().await;
+            assert!(view.bypasses.is_empty(), "{:?}", view.bypasses);
+            assert!(view.repo_holds.is_empty(), "{:?}", view.repo_holds);
+            assert!(orch.cache_purges.lock().unwrap().is_empty());
+            if fresh {
+                assert!(orch.was_stopped_at_start(RUNNER));
+                assert!(orch.was_force_killed(7).await);
+            }
+            assert!(orch.stopped_its_job("owner/demo", RUNNER).await);
+            let lines = std::fs::read_to_string(log.join("audit.jsonl")).unwrap_or_default();
+            assert!(!lines.contains("gate_bypass"), "{lines}");
+        };
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted(RUNNER, 5, 0);
+        let mut w = Watch::new("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Refuse);
+        w.judge(allowed_job(7));
+        orch.record_passed_hook(
+            &w,
+            Passed::Allowed {
+                run_id: 900,
+                run_attempt: 1,
+                record_only: false,
+            },
+        )
+        .await;
+        check(orch.clone(), log.path.clone(), true).await;
+        assert_eq!(stops(&log), 1, "{:?}", job_start_faults(&log));
+
+        let (after, log_after) = restarted_on(&log, OnBypass::Enforce).await;
+        after.note_minted(RUNNER, 5, 0);
+        check(after, log_after.path.clone(), false).await;
+
+        // The control: a job that ran with no verdict was never allowed.
+        let (orch, _log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        orch.note_minted(RUNNER, 5, 0);
+        orch.record_passed_hook(&w, Passed::Unverified).await;
+        orch.detect_bypasses(
+            "owner/demo",
+            &ran_on(RUNNER, "dependabot[bot]"),
+            &Codes::new(),
+        )
+        .await;
+        assert!(orch.was_bypass(7).await, "unverified is no allow");
+    }
+
+    /// Which stops the next process reads back as stops of a job faber had
+    /// allowed: a `job_start` line of an allow for the same runner, for the
+    /// run and attempt of the job that was stopped, or for any where the job
+    /// was stopped without being judged.
+    #[test]
+    fn a_boot_reads_back_which_stopped_jobs_faber_had_allowed() {
+        let entry = |v: serde_json::Value| -> crate::audit::Entry {
+            serde_json::from_value(v).expect("an audit line")
+        };
+        let allow = |runner: &str, action: &str, run: Option<(u64, u64)>| {
+            entry(serde_json::json!({
+                "ts_ms": 1_000, "kind": "job_start", "repo": "owner/demo", "job_id": 7,
+                "runner": runner, "action": action,
+                "run_id": run.map(|r| r.0), "run_attempt": run.map(|r| r.1),
+            }))
+        };
+        let stop = |runner: &str, run: Option<(u64, u64)>| {
+            entry(serde_json::json!({
+                "ts_ms": 2_000, "kind": "fault", "repo": "owner/demo",
+                "job_id": if run.is_some() { 7 } else { 0 },
+                "runner": runner, "result": "job_start", "action": "stopped_after_start",
+                "run_id": run.map(|r| r.0), "run_attempt": run.map(|r| r.1),
+            }))
+        };
+        let entries = vec![
+            allow("faber-1-1", "allowed", Some((900, 1))),
+            stop("faber-1-1", Some((900, 1))),
+            allow("faber-2-1", "allowed_under_record", Some((900, 1))),
+            stop("faber-2-1", None),
+            // An allow for another run than the job that was stopped.
+            allow("faber-3-1", "allowed", Some((900, 1))),
+            stop("faber-3-1", Some((901, 1))),
+            // A job that ran with no verdict, and one with no line at all.
+            allow("faber-4-1", "unverified", None),
+            stop("faber-4-1", Some((900, 1))),
+            stop("faber-5-1", None),
+            // Another fault of the same scope is not a stop.
+            entry(serde_json::json!({
+                "ts_ms": 3_000, "kind": "fault", "repo": "owner/demo", "job_id": 0,
+                "runner": "faber-6-1", "result": "job_start", "action": "not_judged_again",
+            })),
+        ];
+        let mut found: Vec<(String, bool)> = replayed_stops_after_start(&entries)
+            .into_iter()
+            .map(|(_, runner, _, allowed)| (runner, allowed))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("faber-1-1", true),
+                ("faber-2-1", true),
+                ("faber-3-1", false),
+                ("faber-4-1", false),
+                ("faber-5-1", false),
+            ]
+            .map(|(runner, allowed)| (runner.to_string(), allowed))
+        );
+    }
+
+    /// Auto-retry leaves alone a job faber stopped over a hook fault, in the
+    /// next process too. One it only recorded was not stopped.
+    #[test]
+    fn a_boot_reads_back_which_hook_faults_stopped_their_job() {
+        let line = |runner: &str, action: &str| -> crate::audit::Entry {
+            serde_json::from_value(serde_json::json!({
+                "ts_ms": 1_000, "kind": "fault", "repo": "owner/demo", "job_id": 0,
+                "runner": runner, "result": "hook_fault", "action": action,
+            }))
+            .expect("an audit line")
+        };
+        let mut m = Metrics::default();
+        m.restore_job_start(&[
+            line("faber-1-1", "stopped"),
+            line("faber-2-1", "recorded"),
+            line("faber-3-1", "recorded"),
+            line("faber-3-1", "stopped"),
+        ]);
+        let stopped = |runner| m.hook_faults.has("owner/demo", runner, Some("stopped"));
+        assert!(stopped("faber-1-1"));
+        assert!(!stopped("faber-2-1"));
+        assert!(stopped("faber-3-1"));
+        assert!(!stopped("faber-4-1"));
+    }
+
+    /// A refusal at start is one for its runner. The watch a restart begins
+    /// on a hook that is still waiting refuses the job again, when the first
+    /// process's delivery and its stop both failed, and used to write and
+    /// count the refusal a second time. What keeps the learner and
+    /// auto-retry off the job is still done every time.
+    #[tokio::test]
+    async fn a_refusal_at_start_is_one_however_many_processes_record_it() {
+        use crate::job_start::{DeadlineOutcome, Reason, Watch};
+        let refusals = |tmp: &TempDir| -> Vec<serde_json::Value> {
+            audit_lines(tmp)
+                .into_iter()
+                .filter(|l| l["kind"] == "fault" && l["result"] == "refused_at_start")
+                .collect()
+        };
+        let watch = |runner: &str| {
+            let mut w = Watch::new("owner/demo", runner, 5, 50, 0, DeadlineOutcome::Refuse);
+            w.judge(refused_job(7));
+            w
+        };
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        let w = watch("faber-5-100");
+        before.record_refused_at_start(&w, Reason::Actor).await;
+        assert_eq!(refusals(&log).len(), 1);
+        assert_eq!(
+            before.view().await.refused_at_start_7d.get("owner/demo"),
+            Some(&1)
+        );
+
+        let (after, log) = restarted_on(&log, OnBypass::Enforce).await;
+        let view = after.view().await;
+        assert_eq!(
+            view.refused_at_start_7d.get("owner/demo"),
+            Some(&1),
+            "read back at boot"
+        );
+        assert!(after.was_refused_at_start(7).await, "read back at boot");
+        assert!(!after.was_stopped_at_start("faber-5-100"));
+
+        after.record_refused_at_start(&w, Reason::Actor).await;
+        let lines = refusals(&log);
+        assert_eq!(lines.len(), 1, "one refusal, written once: {lines:?}");
+        let view = after.view().await;
+        assert_eq!(view.refused_at_start_7d.get("owner/demo"), Some(&1));
+        assert!(
+            view.refused_at_start.is_empty(),
+            "nothing new happened in this process: {:?}",
+            view.refused_at_start
+        );
+        assert!(
+            after.was_stopped_at_start("faber-5-100"),
+            "the learner is kept off the runner this process stopped"
+        );
+
+        // Another reason for the same runner is written, and not counted.
+        after.record_refused_at_start(&w, Reason::NoVerdict).await;
+        let lines = refusals(&log);
+        let reasons: Vec<_> = lines.iter().map(|l| l["action"].clone()).collect();
+        assert_eq!(reasons, ["actor", "no_verdict"], "{lines:?}");
+        assert_eq!(
+            after.view().await.refused_at_start_7d.get("owner/demo"),
+            Some(&1)
+        );
+
+        // Another runner's refusal is another refusal.
+        after
+            .record_refused_at_start(&watch("faber-6-200"), Reason::Actor)
+            .await;
+        assert_eq!(refusals(&log).len(), 3);
+        assert_eq!(
+            after.view().await.refused_at_start_7d.get("owner/demo"),
+            Some(&2)
+        );
+    }
+
+    /// A boot counts one refusal for a runner, however many lines the log
+    /// holds for it, and keeps each refused job out of bypass detection and
+    /// auto-retry.
+    #[test]
+    fn a_boot_reads_each_runners_refusal_back_once() {
+        let line = |ts_ms: u64, repo: &str, runner: Option<&str>, job_id: u64, reason: &str| {
+            serde_json::from_value::<crate::audit::Entry>(serde_json::json!({
+                "ts_ms": ts_ms, "kind": "fault", "repo": repo, "job_id": job_id,
+                "runner": runner, "result": "refused_at_start", "action": reason,
+            }))
+            .expect("an audit line")
+        };
+        let mut m = Metrics::default();
+        m.restore_job_start(&[
+            line(1_000, "owner/demo", Some("faber-5-100"), 7, "actor"),
+            line(2_000, "owner/demo", Some("faber-5-100"), 7, "actor"),
+            line(3_000, "owner/demo", Some("faber-5-100"), 7, "no_verdict"),
+            line(4_000, "owner/demo", Some("faber-6-200"), 0, "no_verdict"),
+            line(5_000, "owner/other", Some("faber-5-100"), 9, "actor"),
+            // Lines that name no runner can be matched to none.
+            line(6_000, "owner/other", None, 0, "no_verdict"),
+            line(7_000, "owner/other", None, 0, "no_verdict"),
+        ]);
+        let counts = m.refusals_at_start_since(7_000);
+        assert_eq!(counts.get("owner/demo"), Some(&2));
+        assert_eq!(counts.get("owner/other"), Some(&3));
+        assert!(m.refused_at_start.contains_key(&7) && m.refused_at_start.contains_key(&9));
+        assert_eq!(
+            m.refusals_at_start
+                .note("owner/demo", "faber-5-100", "no_verdict", 8_000),
+            Noted::Known
+        );
+    }
+
+    /// A job faber did not watch start is said once, as not watched, and not
+    /// at all for a runner whose hook fault is already on record: a process
+    /// that did watch it start showed that one.
+    #[tokio::test]
+    async fn a_job_faber_did_not_watch_start_is_written_as_not_watched() {
+        use crate::job_start::Act;
+        let containers = || {
+            vec![
+                adopted_with_outcome("/faber-runner-7-1000", "owner/demo", "allow"),
+                adopted_with_outcome("/faber-runner-8-2000", "owner/demo", "allow"),
+            ]
+        };
+        // The log holds a hook fault for the second runner, from a process
+        // that watched its job start.
+        let fault = Record {
+            job_id: 8,
+            runner: Some("faber-8-2000".to_string()),
+            ..Record::fault("owner/demo", "hook_fault", "recorded", None)
+        };
+        let (orch, log) = restarted_with(OnBypass::Record, vec![fault], containers()).await;
+        for (runner, job) in [("faber-7-1000", 7), ("faber-8-2000", 8)] {
+            let (acts, w) = acts_mid_run(&orch, runner, Some(allowed_job(job)));
+            assert_eq!(acts.last(), Some(&Act::NotWatched), "{runner}: {acts:?}");
+            assert!(
+                !acts
+                    .iter()
+                    .any(|a| matches!(a, Act::HookFault { .. } | Act::Kill)),
+                "{runner}: {acts:?}"
+            );
+            orch.watch_job_start(w);
+            orch.job_start_act(runner, Act::NotWatched).await;
+        }
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["action"], "not_watched");
+        assert_eq!(said[0]["runner"], "faber-7-1000");
+        assert_eq!(said[0]["job_id"], 7);
+        let cause = said[0]["cause"].as_str().expect("a cause");
+        assert!(
+            cause.contains("started while faber was not watching")
+                && cause.contains("the gate allows job 7"),
+            "{cause}"
+        );
+        assert_eq!(hook_fault_lines(&log).len(), 1, "and no new hook fault");
+        assert_eq!(orch.view().await.hook_faults_7d, 1);
+    }
+
+    /// A stretch in which faber could not read a runner's container is said
+    /// once, when it ends, with the runner and how long it lasted, where it
+    /// lasted at least one hook deadline. A shorter one is not said: a
+    /// `docker top` that fails now and then is no news.
+    #[tokio::test]
+    async fn a_container_faber_could_not_read_for_a_hook_deadline_is_a_fault_line() {
+        use crate::job_start::{Act, DeadlineOutcome, Seen, Top, Watch};
+        let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Record));
+        let d = crate::config::JobStartDeadlines {
+            search: Duration::from_secs(60),
+            hook: Duration::from_secs(90),
+        };
+        let runner = "faber-7-1000";
+        let no_worker = Seen::Running(Top {
+            worker: false,
+            hook_waiting: false,
+        });
+        let mut w = Watch::new("owner/demo", runner, 7, 900, 0, DeadlineOutcome::Allow);
+        let mut acts = w.step(0, Seen::Gone, &d, OnBypass::Record);
+        // Unreadable from 0 to 90 s, then for 10 s, then for 95 s.
+        let mut stretch = |acts: &mut Vec<Act>, from: u64, to: u64| {
+            for now in (from + 2_000..to).step_by(2_000) {
+                acts.extend(w.step(now, Seen::Unknown, &d, OnBypass::Record));
+            }
+            acts.extend(w.step(to, no_worker, &d, OnBypass::Record));
+        };
+        stretch(&mut acts, 0, 90_000);
+        stretch(&mut acts, 90_000, 100_000);
+        stretch(&mut acts, 100_000, 195_000);
+        assert_eq!(
+            acts,
+            vec![
+                Act::Unreadable(Duration::from_secs(90)),
+                Act::Unreadable(Duration::from_secs(95)),
+            ]
+        );
+        orch.watch_job_start(w);
+        for act in acts {
+            orch.job_start_act(runner, act).await;
+        }
+        let said = job_start_faults(&log);
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (line, secs) in said.iter().zip([90, 95]) {
+            assert_eq!(line["action"], "unreadable");
+            assert_eq!(line["runner"], runner);
+            let cause = line["cause"].as_str().expect("a cause");
+            assert!(
+                cause.contains(runner)
+                    && cause.contains(&format!("could not read its container for {secs} s")),
+                "{cause}"
+            );
+        }
+        assert!(hook_fault_lines(&log).is_empty(), "and no hook fault");
     }
 
     #[test]
@@ -17038,7 +22101,7 @@ pub(crate) mod tests {
             docker_profile("ghcr", "ghcr.io/owner/my-runner:1"),
             profile_named("macos", &["self-hosted", "macOS"]),
         ];
-        let unstated = unqualified_images(&profiles, &HostPolicy::default());
+        let unstated = unqualified_images(&profiles, &HostPolicy::default(), "busybox");
         assert_eq!(
             unstated
                 .iter()
@@ -17053,7 +22116,7 @@ pub(crate) mod tests {
                 ..HostPolicy::default()
             };
             assert!(
-                unqualified_images(&profiles, &host).is_empty(),
+                unqualified_images(&profiles, &host, "busybox").is_empty(),
                 "{stated:?}"
             );
         }
@@ -17061,6 +22124,71 @@ pub(crate) mod tests {
         let view = orch.view().await;
         assert_eq!(view.unqualified_images.len(), 1);
         assert!(view.healthy, "a warning, not a fault");
+    }
+
+    /// #9: a dind sidecar or probe image in a Docker Hub user namespace is
+    /// pulled by Docker itself, so it warns under an unstated or `false` key and
+    /// stays quiet under `true`; official, qualified, digest-pinned and
+    /// dind-denied images never warn.
+    #[tokio::test]
+    async fn a_docker_pulled_hub_image_is_warned_about_unless_the_key_is_true() {
+        use crate::docker::DindGrant::{Denied, Granted};
+        let with_dind = |name: &str, dind: &str, grant: crate::docker::DindGrant| {
+            let mut p = docker_profile(name, "ghcr.io/owner/my-runner:1");
+            if let Backend::Docker(d) = &mut p.backend {
+                d.dind_image = dind.to_string();
+                d.dind = grant;
+            }
+            p
+        };
+        let profiles = vec![
+            with_dind("hub", "owner/dind:27", Granted),
+            with_dind("denied", "owner/dind:27", Denied),
+            with_dind("official", "docker:dind", Granted),
+            with_dind("docker-io", "docker.io/owner/dind:27", Granted),
+            with_dind("pinned", "owner/dind@sha256:abc", Granted),
+        ];
+        let kinds = |host: &HostPolicy, probe: &str| {
+            unqualified_images(&profiles, host, probe)
+                .iter()
+                .map(|u| (u.profile.clone(), u.field))
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            ("hub".to_string(), "dind_image"),
+            (String::new(), "probe_image"),
+        ];
+        for stated in [None, Some(false)] {
+            let host = HostPolicy {
+                pull_unqualified_images: stated,
+                ..HostPolicy::default()
+            };
+            assert_eq!(kinds(&host, "owner/busybox"), both, "{stated:?}");
+            assert_eq!(
+                kinds(&host, "busybox"),
+                [("hub".to_string(), "dind_image")],
+                "{stated:?}"
+            );
+        }
+        let accepted = HostPolicy {
+            pull_unqualified_images: Some(true),
+            ..HostPolicy::default()
+        };
+        assert!(kinds(&accepted, "owner/busybox").is_empty());
+        assert!(kinds(&HostPolicy::default(), "ghcr.io/owner/busybox")
+            .iter()
+            .all(|(_, f)| *f != "probe_image"));
+        // The profile's own image and its dind image are two entries.
+        let mut p = docker_profile("both", "owner/my-runner:1");
+        if let Backend::Docker(d) = &mut p.backend {
+            d.dind_image = "owner/dind:27".to_string();
+            d.dind = Granted;
+        }
+        let two = unqualified_images(&[p], &HostPolicy::default(), "busybox");
+        assert_eq!(
+            two.iter().map(|u| u.field).collect::<Vec<_>>(),
+            ["image", "dind_image"]
+        );
     }
 
     // --- GitHub retiring a profile's runner warns, and only warns (#64) -----
@@ -17110,8 +22238,8 @@ pub(crate) mod tests {
         let (orch, _tmp) = test_orch_with(profiles());
         let finished = |job_id: u64| Finished {
             repo: "owner/demo",
-            job_id,
-            executed_job_id: Some(job_id + 100),
+            ran: RanJob::from_line(job_id, Some(job_id + 100), None),
+            run_id: None,
             class: None,
             label: None,
             profile: "linux-docker",
@@ -17120,6 +22248,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         };
         let broken = RunReport {
             infra_error: true,
@@ -17205,8 +22334,8 @@ pub(crate) mod tests {
         let runner: &'static str = Box::leak(format!("faber-{job_id}-100").into_boxed_str());
         Finished {
             repo: "owner/demo",
-            job_id,
-            executed_job_id: executed,
+            ran: RanJob::from_line(job_id, executed, None),
+            run_id: None,
             class: None,
             label: Some("owner/demo · ci · build"),
             profile: "linux-docker",
@@ -17215,6 +22344,7 @@ pub(crate) mod tests {
             wait_ms: 0,
             parked: &NOT_PARKED,
             duration_ms: 1_000,
+            own: None,
         }
     }
 
@@ -17301,6 +22431,43 @@ pub(crate) mod tests {
         assert_eq!(o.branch.as_deref(), Some("main"));
         assert_eq!(o.conclusion.as_deref(), Some("failure"));
         assert!(orch.metrics.lock().await.pending_verdicts.is_empty());
+    }
+
+    /// When the runner→job harvest names the sibling the runner ran, the outcome
+    /// carries that job's own identity, PR included: the one its in-flight row
+    /// showed, so the finished job stays in the group it ran in. Never the
+    /// minted job's.
+    #[tokio::test]
+    async fn an_outcome_of_a_harvested_sibling_carries_the_siblings_own_identity() {
+        let (orch, _tmp) = test_orch_with(profiles());
+        orch.inflight.lock().await.insert(7, pr_claim(2741));
+        orch.executed.lock().await.insert(
+            ("owner/demo".to_string(), "faber-7-100".to_string()),
+            ExecutedJob {
+                job_id: 107,
+                workflow_id: 2,
+                workflow_name: Some("E2E".to_string()),
+                job_name: "e2e".to_string(),
+                pr: Some(2750),
+                branch: Some("feat/y".to_string()),
+                event: "pull_request".to_string(),
+                seen_ms: now_ms(),
+            },
+        );
+        orch.record_outcome(verdict_run(7, Some(107)), &RunReport::default())
+            .await;
+        let o = orch.view().await.outcomes[0].clone();
+        assert_eq!(o.job_id, 107);
+        assert_eq!(o.pr, Some(2750), "the sibling's PR, never 2741");
+        assert_eq!(o.branch.as_deref(), Some("feat/y"));
+        assert_eq!(o.workflow.as_deref(), Some("E2E"));
+        assert_eq!(o.job_name.as_deref(), Some("e2e"));
+        assert_eq!(o.event.as_deref(), Some("pull_request"));
+        let m = orch.metrics.lock().await;
+        assert!(
+            m.pending_verdicts.iter().all(|p| !p.identity_from_job),
+            "the verdict fills the conclusion and keeps this identity"
+        );
     }
 
     /// GitHub marks a job completed seconds after its runner exits. A job not

@@ -113,7 +113,7 @@ jobs:
           required=(
             "linux · fmt · clippy · test · ui · infra"
             "test · macos-latest"
-            "desktop · cargo check"
+            "desktop · cargo test"
             "launcher · macos"
           )
           runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=100" \
@@ -305,7 +305,7 @@ jobs:
       # itself when package.json names a package manager, so it is refused
       # explicitly rather than by omission.
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.PINNED_NODE_VERSION }}
           package-manager-cache: false

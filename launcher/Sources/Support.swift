@@ -15,12 +15,39 @@ struct UsageError: Error, CustomStringConvertible {
 
 // MARK: - Output
 
+/// Whether `say` and `warn` start each line with a UTC timestamp. Only the two long-lived
+/// commands, `supervise` and `run`, turn it on (`logTimestamps()`): their output is a log an
+/// operator reads to date events, and nothing parses it. Every other command's stdout is
+/// machine-read (the daemon checks `--version` and `validate`), so it is never prefixed.
+nonisolated(unsafe) private var timestampLines = false
+
+/// Start timestamping every line `say` and `warn` write, from here on.
+func logTimestamps() { timestampLines = true }
+
+/// `2026-12-02T08:56:42.752Z`: RFC 3339, UTC, milliseconds.
+func logTimestamp(_ date: Date = Date()) -> String {
+    let ms = Int((date.timeIntervalSince1970 * 1000).rounded(.down))
+    var seconds = time_t(floorDiv(ms, 1000))
+    var parts = tm()
+    gmtime_r(&seconds, &parts)
+    return String(format: "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", Int(parts.tm_year) + 1900, Int(parts.tm_mon) + 1,
+                  Int(parts.tm_mday), Int(parts.tm_hour), Int(parts.tm_min), Int(parts.tm_sec),
+                  ms - floorDiv(ms, 1000) * 1000)
+}
+
+private func floorDiv(_ n: Int, _ d: Int) -> Int { n >= 0 ? n / d : -((-n + d - 1) / d) }
+
+/// The line as written: stamped when timestamping is on.
+func stamped(_ line: String, on: Bool = timestampLines, at date: Date = Date()) -> String {
+    on ? "\(logTimestamp(date)) \(line)" : line
+}
+
 /// stdout carries the machine-readable key=value lines; main.swift makes it line-buffered.
-func say(_ line: String) { print(line) }
+func say(_ line: String) { print(stamped(line)) }
 
 /// stderr carries diagnostics for a person.
 func warn(_ line: String) {
-    FileHandle.standardError.write(Data("faber-vm: \(line)\n".utf8))
+    FileHandle.standardError.write(Data((stamped("faber-vm: \(line)") + "\n").utf8))
 }
 
 func describe(_ error: Error) -> String {

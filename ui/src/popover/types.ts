@@ -23,7 +23,13 @@ export interface FrozenView {
 }
 
 export interface Inflight {
+  /** The job in the slot: the one GitHub handed the runner, else the one it was minted for. */
   job_id: number;
+  /**
+   * The job the runner was minted for, when GitHub handed it another (JIT runners are not pinned);
+   * `null` otherwise, and absent from an older daemon. Stable over the row's life: see `slotKey`.
+   */
+  minted_for?: number | null;
   profile?: string;
   repo?: string;
   pr?: number | null;
@@ -39,6 +45,13 @@ export interface Inflight {
   /** `JobPhase` in src/reconcile.rs; absent from an older daemon, which only says `admitted`. */
   phase?: 'queued' | 'starting' | 'running' | 'frozen';
 }
+
+/**
+ * A live row's key: its claim, which never changes, where `job_id` changes once GitHub hands the
+ * runner a sibling, and two rows can then show the same job (the sibling in one runner's slot, and
+ * the claim minted for it, still waiting, in another).
+ */
+export const slotKey = (j: Inflight): number => j.minted_for ?? j.job_id;
 
 /**
  * A finished run (`OutcomeEvent` in src/reconcile.rs). `result` measures the runner container,
@@ -95,10 +108,12 @@ export interface VmView {
   /** Whether a red wall also stops Docker jobs (`[host] wall_required`). */
   wall_required?: boolean;
   macos_vm_mib?: number;
+  /** Total charged to the running macOS VMs against the share (MiB): each VM's own charge, the larger of its profile's memory and `macos_vm_mib`. */
+  macos_charged_mib?: number;
   linux_vm_mib?: number;
   images?: { linux?: string; macos?: string };
   runner_image?: string;
-  /** The macOS VM session (ADR-0051): `up` and `not_required` admit; anything else refuses. */
+  /** The macOS VM session (ADR-0051): `up` and `not_required` admit; anything else refuses. `agent_down`: logged in, its supervisor agent not answering (#95). */
   session?: string;
   session_detail?: string | null;
   /** The gate refusing a macOS VM job right now, if one does. */
@@ -156,6 +171,12 @@ export interface ClassCap {
   reserve_p75_mib: number;
   p75_runs: number;
   p75_trips: number;
+  /** What a p90 reservation would debit (ADR-0066); equal to the caps until the window is full. */
+  reserve_p90_runner_mib: number;
+  reserve_p90_dind_mib: number;
+  reserve_p90_mib: number;
+  p90_runs: number;
+  p90_trips: number;
   /** The windows of measured peaks the caps are learned from, oldest first (MiB). Separate windows,
    * not one per run: a run that left no dind sample adds to the runner's only. Absent from an older daemon. */
   peaks_runner_mib?: number[];
@@ -201,10 +222,16 @@ export interface MachineView {
   swap_total_mib?: number | null;
   swap_rise_mib?: number;
   compressor_mib?: number | null;
+  /** MiB swapped out per minute over the last minute: observed, not gated on. */
+  swapout_rate_mib_per_min?: number | null;
+  /** Anonymous plus compressed pages, in MiB (macOS only). */
+  demand_mib?: number | null;
   /** `machine-pressure` or `swap` while the machine holds admission. */
   hold?: string | null;
   /** Docker VM larger than the machine's share (ADR-0021 § 2a): each line is the fix, as the daemon words it. */
   encroaches?: string[];
+  /** `[host] machine_hold_light_extras` is on: a hold also admits up to 2 light jobs beside its one. */
+  light_extras?: boolean;
 }
 
 /** One trip of the p75 reserve's fallback (`TripView`, src/reserve.rs). */
@@ -222,6 +249,10 @@ export interface Budget {
   docker_reachable?: boolean;
   /** What the reservation would be under p75 (ADR-0033 step 1): measured, not debited. */
   reserved_p75_mib?: number;
+  /** What the reservation would be under p90 (ADR-0066): measured, not debited. */
+  reserved_p90_mib?: number;
+  /** `[autolimit] window`: the runs a class's window holds when full; an older daemon omits it. */
+  window?: number;
   /** The autolimiter knobs the Limits view steps (settings/anatomy.md § 1); an older daemon omits them. */
   reserve_mib?: number;
   headroom_mib?: number;
@@ -378,7 +409,7 @@ export interface MirrorEcosystemView {
   repos: MirrorRepoCounters[];
 }
 
-/** `/api/state` → `mirror` (docs/mirrors.md). */
+/** `/api/state` → `mirror` (guide/mirrors.md). */
 export interface MirrorView {
   state?: string;
   max_size_gib?: number;
@@ -593,9 +624,9 @@ export interface DaemonState {
   budget?: Budget;
   update?: UpdateView;
   missing_images?: Array<{ profile: string; image: string; since_ms?: number; cause?: string }>;
-  /** Profile images that would be pulled from a Docker Hub user namespace only because `pull_unqualified_images` is unstated (#156). */
-  unqualified_images?: Array<{ profile: string; image: string; message: string }>;
-  /** The pull-through mirror (docs/mirrors.md); `null` with `[mirror]` absent. The daemon words its rows. */
+  /** Images that would be pulled from a Docker Hub user namespace: a profile's own image while `pull_unqualified_images` is unstated (#156), or its dind or the probe image, which Docker pulls itself unless the key is `true` (#9). `profile` is empty for the probe image. */
+  unqualified_images?: Array<{ profile: string; field?: 'image' | 'dind_image' | 'probe_image'; image: string; message: string }>;
+  /** The pull-through mirror (guide/mirrors.md); `null` with `[mirror]` absent. The daemon words its rows. */
   mirror?: MirrorView | null;
   runner_retirements?: Array<{
     profile: string;
@@ -632,8 +663,37 @@ export interface DaemonState {
   awake?: AwakeView;
   credential?: CredentialView;
   git_mirrors?: GitMirror[];
+  /** Speed-up hints (ADR faber-says-when-a-faster-way-to-run-jobs-is-off): faster ways to run jobs that this host leaves off. Empty with nothing to gain; absent from an older daemon. */
+  hints?: SpeedHint[];
   /** The operator's dismissals and trust acknowledgement (ADR-0064). Absent from an older daemon. */
   attention?: AttentionState;
+}
+
+/**
+ * One speed-up hint (ADR faber-says-when-a-faster-way-to-run-jobs-is-off): a capability faber has that this host leaves off, and what the
+ * step it shortens costs here. Every figure is this host's own, over `window_days`; with no timed
+ * step on record `runs`, `median_ms` and `total_ms` are absent and the row says so.
+ */
+export interface SpeedHint {
+  /** The capability: `git_mirror` (ADR-0035). */
+  kind: string;
+  /** Why it is not in use: no profile asks for it, or it is held off beside dind. */
+  cause: 'off' | 'dind_granted' | 'engine_marked';
+  /** The docker profiles that grant dind, for `dind_granted`. */
+  profiles?: string[];
+  /** Whether a docker profile already sets `git_mirror`; absent from an older daemon. */
+  asked?: boolean;
+  window_days: number;
+  /** Docker runs in the window, and how many of them were handed a Docker daemon. */
+  docker_runs: number;
+  dind_runs: number;
+  /** When the last run handed a Docker daemon finished; absent when none is on record. */
+  last_dind_ms?: number;
+  /** Runs in the window with a timed step of the kind the capability shortens. */
+  runs?: number;
+  /** The median time in such steps per run, and the sum over the window. */
+  median_ms?: number;
+  total_ms?: number;
 }
 
 /** One dismissed attention row (ADR-0064 § 2): its key and the identity it had when dismissed. */

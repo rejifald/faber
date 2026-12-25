@@ -18,6 +18,7 @@ const KNOWN: { title: string; group: NavGroup }[] = [
   { title: 'Admission tuning', group: 'Resources' },
   { title: 'Docker host', group: 'Resources' },
   { title: 'Linux VM', group: 'Resources' },
+  { title: 'macOS VMs', group: 'Resources' },
   { title: 'Trust', group: 'Jobs' },
   { title: 'Profiles', group: 'Jobs' },
   { title: 'Runner images', group: 'Jobs' },

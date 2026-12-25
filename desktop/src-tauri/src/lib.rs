@@ -495,6 +495,11 @@ struct StateView {
     /// `days_remaining`. Absent on an older daemon = none.
     #[serde(default)]
     runner_retirements: Vec<serde_json::Value>,
+    /// The GitHub token's state (ADR-0027), passed through opaque for the
+    /// popover's row; the tooltip reads only `status` and `expires_at_ms`.
+    /// Absent on an older daemon = none.
+    #[serde(default)]
+    credential: Option<serde_json::Value>,
     /// The autolimiter snapshot — budget, ledger, per-class caps, warnings.
     #[serde(default)]
     budget: BudgetView,
@@ -1210,6 +1215,27 @@ fn retirement_summary(list: &[serde_json::Value]) -> String {
     }
 }
 
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The tooltip's token suffix (ADR-0027): only while the daemon reports the
+/// token `expiring`. Days round up, as `credential::expiry` rounds them. A
+/// warning, so it rides alongside the status word; the glyph does not change.
+fn token_summary(credential: Option<&serde_json::Value>, now_ms: u64) -> String {
+    let Some(c) = credential else {
+        return String::new();
+    };
+    if c.get("status").and_then(serde_json::Value::as_str) != Some("expiring") {
+        return String::new();
+    }
+    let Some(at) = c.get("expires_at_ms").and_then(serde_json::Value::as_u64) else {
+        return String::new();
+    };
+    if at <= now_ms {
+        return " · token expired".to_string();
+    }
+    format!(" · token expires in {}d", (at - now_ms).div_ceil(DAY_MS))
+}
+
 /// The tooltip's waiting split: ` · 7 waiting (4 queued, 2 starting, 1 frozen)`,
 /// empty when nothing waits. Each part is named only when it is non-zero.
 fn waiting_summary(st: &StateView) -> String {
@@ -1227,11 +1253,17 @@ fn waiting_summary(st: &StateView) -> String {
     format!(" · {waiting} waiting ({})", parts.join(", "))
 }
 
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 fn tray_tooltip(snap: &Snapshot) -> String {
     match &snap.typed {
         None => format!("faber · offline ({})", snap.base_url),
         Some(st) => format!(
-            "faber · {} · {} running{} · {} · {} provisioned{}{}",
+            "faber · {} · {} running{} · {} · {} provisioned{}{}{}",
             status_word(snap),
             st.running(),
             waiting_summary(st),
@@ -1245,7 +1277,8 @@ fn tray_tooltip(snap: &Snapshot) -> String {
                     st.refused_queued.len() + st.refused_queued_overflow
                 )
             },
-            retirement_summary(&st.runner_retirements)
+            retirement_summary(&st.runner_retirements),
+            token_summary(st.credential.as_ref(), wall_clock_ms())
         ),
     }
 }
@@ -1467,6 +1500,51 @@ async fn unhold(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
     let resp = state
         .client
         .post(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        poll_once(&app).await;
+        Ok(())
+    } else {
+        Err(body_or_status(resp).await)
+    }
+}
+
+/// The body of a `POST /api/pin` request (the daemon's `web::PinUpdate`).
+/// CPU is left out: the daemon defaults it to "still learned".
+#[derive(Debug, Serialize)]
+struct PinRequest {
+    class: String,
+    runner_mib: u64,
+    dind_mib: u64,
+    pin: bool,
+}
+
+/// `POST /api/pin` — pin a class's memory cap (the learner stops sizing it) or,
+/// with `pin = false`, hand it back to the learner. The popover's OOM-held row
+/// sends this with the caps the daemon says stop the OOMs (ADR-0053). Same
+/// shape as `clear_repo_hold`.
+#[tauri::command]
+async fn set_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    class: String,
+    runner_mib: u64,
+    dind_mib: u64,
+    pin: bool,
+) -> Result<(), String> {
+    let url = format!("{}/api/pin", state.base_url);
+    let resp = state
+        .client
+        .post(&url)
+        .json(&PinRequest {
+            class,
+            runner_mib,
+            dind_mib,
+            pin,
+        })
         .timeout(Duration::from_secs(4))
         .send()
         .await
@@ -1993,6 +2071,7 @@ pub fn run() {
             hold,
             unhold,
             clear_repo_hold,
+            set_pin,
             dismiss_attention,
             restore_attention,
             ack_trust,
@@ -2459,5 +2538,45 @@ mod tests {
         }));
         assert!(st.budget.reserve.is_none());
         assert!(st.inflight[0].frozen.is_none());
+    }
+
+    fn snap_of_state(st: StateView) -> Snapshot {
+        let mut snap = Snapshot::offline("http://127.0.0.1:1".into(), None);
+        snap.online = true;
+        snap.typed = Some(st);
+        snap
+    }
+
+    #[test]
+    fn an_expiring_token_ends_the_tooltip_and_leaves_the_glyph() {
+        let at = wall_clock_ms() + 2 * DAY_MS + DAY_MS / 2;
+        let expiring = snap_of_state(state_json(serde_json::json!({
+            "credential": {"status": "expiring", "expires_at_ms": at, "reason": "x"},
+        })));
+        let tip = tray_tooltip(&expiring);
+        assert!(tip.ends_with(" · token expires in 3d"), "{tip}");
+        let plain = snap_of_state(state_json(serde_json::json!({})));
+        assert_eq!(widget_kind(&expiring), widget_kind(&plain));
+    }
+
+    #[test]
+    fn no_token_suffix_unless_expiring() {
+        let at = wall_clock_ms() + 2 * DAY_MS;
+        for extra in [
+            serde_json::json!({"credential": {"status": "stored", "expires_at_ms": at}}),
+            serde_json::json!({"credential": {"status": "missing"}}),
+            serde_json::json!({}),
+        ] {
+            let tip = tray_tooltip(&snap_of_state(state_json(extra)));
+            assert!(!tip.contains("token"), "{tip}");
+        }
+    }
+
+    #[test]
+    fn an_older_daemon_without_credential_still_parses() {
+        let st = state_json(serde_json::json!({}));
+        assert!(st.credential.is_none());
+        let st = state_json(serde_json::json!({"credential": {"status": "stored"}}));
+        assert_eq!(st.credential.unwrap()["status"], "stored");
     }
 }

@@ -3,7 +3,7 @@
 import { fmtAgo, fmtUptime, plural } from '../popover/format';
 import { gib } from '../popover/limits';
 import type { Part } from '../popover/attention';
-import type { ClassCap, DaemonState, Inflight } from '../popover/types';
+import { slotKey, type ClassCap, type DaemonState, type Inflight } from '../popover/types';
 import type { Alarm } from './alarms';
 import { verdictReason } from './activity';
 import { classDisplayName, gateName } from './memory';
@@ -103,7 +103,7 @@ export function budgetJobs(s: DaemonState): BudgetJob[] {
   for (const j of s.inflight || []) {
     if (j.admitted === false) continue;
     const mib = jobMib(j, b?.classes);
-    if (mib) jobs.push({ key: String(j.job_id), label: `${j.repo ?? '?'} ${j.job_name ?? ''}`.trim(), mib });
+    if (mib) jobs.push({ key: String(slotKey(j)), label: `${j.repo ?? '?'} ${j.job_name ?? ''}`.trim(), mib });
   }
   jobs.sort((a, z) => z.mib - a.mib);
   const rest = (b?.reserved_mib ?? 0) - jobs.reduce((n, j) => n + j.mib, 0);
@@ -147,7 +147,7 @@ export function inflightRows(s: DaemonState): InflightRow[] {
     const parked = j.admitted === false || (!j.frozen && Boolean(j.waiting));
     const tone: InflightRow['tone'] = j.frozen ? (j.frozen.thaw_failure ? 'red' : 'amber') : parked ? 'amber' : undefined;
     return {
-      key: String(j.job_id),
+      key: String(slotKey(j)),
       dot: tone ?? 'accent',
       pulse: !tone,
       repo: j.repo ?? '?',

@@ -144,8 +144,8 @@ claim that minted it:
 `org.faber.reserved-mib` is **load-bearing and not redundant**. It cannot be
 recovered by inspecting the container, because the reservation and the applied
 ceiling are deliberately different numbers: a claim is charged `own_runner +
-own_dind` (`src/limiter.rs`) while the container is *started* with the cohort
-peer-max limits (`src/limiter.rs`). Reading `--memory` back off the container
+own_dind` (`src/learner.rs`) while the container is *started* with the cohort
+peer-max limits (`src/learner.rs`). Reading `--memory` back off the container
 would over-charge the rebuilt ledger and collapse concurrency.
 
 `org.faber.serves` is the other one that had to be there. Without it an adopted
@@ -159,15 +159,18 @@ as nothing, and the parser leans on exactly that.
 Labels are immutable at `docker run`, which bounds what may live here: only
 static identity. The three mutable facts are all recoverable elsewhere — the
 resolved image is readable off the container itself, `executed_job_id` comes
-from GitHub, and `step` is re-polled live by the reconciler.
+from GitHub once the run has ended (§7), and `step` is re-polled live by the
+reconciler.
 
 Everything else in `Claim` is runtime-only (`cancel`, `admitted`) or derivable.
-`started_ms` comes from the container's `StartedAt`; `job_name` and `workflow`
-fall out of the class key (`repo::workflow_id::job_name`) and the label the
-limiter has already learned for that class. Only `pr`, `branch` and `event` are
-genuinely lost, and they are purely presentational — worth strictly less than the
-property their absence buys, which is that **adoption asks GitHub nothing at
-all**, and therefore runs before the network is known to work.
+`started_ms` comes from the container's `StartedAt`; `job_name` falls out of the
+class key (`repo::workflow_id::job_name`), and `workflow` out of the job's label
+on the `mint` line faber wrote in its own audit log when it named the runner. A
+line from before it carried the label leaves the one the limiter has already
+learned for that class. Only `pr`, `branch` and `event` are genuinely lost, and
+they are purely presentational — worth strictly less than the property their
+absence buys, which is that **adoption asks GitHub nothing at all**, and
+therefore runs before the network is known to work.
 
 ### 2. Preflight, then fast-exit
 
@@ -283,6 +286,12 @@ corpse while the peak does not:
 
 - an adopted run **may** force-bump its class cap upward on an OOM kill;
 - an adopted run **never** contributes a peak sample.
+
+The class is that of the job that *ran*. A runner is not job-pinned, so when an
+adopted run ends faber asks GitHub which job its runner took, by the same lookup
+a run it started itself uses (`src/attribution.rs`). With no answer the outcome
+names the job the runner was minted for, and no class is bumped: the guess could
+bump the wrong one.
 
 The existing convention already encodes the discipline — an `outcome` record
 carries `class` only when the sample was actually fed to the live learner, which

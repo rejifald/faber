@@ -14,9 +14,10 @@
 //!   warning worded as its fix, because on macOS the VM never gives memory back
 //!   and its size is the only memory reservation the machine has.
 //! - **Yielding to the machine's memory pressure** (§2c). Admission pauses while
-//!   macOS reports `warn` or `critical`, and while swap use has grown by 1 GiB in
-//!   the last 5 minutes. It covers macOS VM jobs as well, since their VMs take
-//!   the machine's own memory.
+//!   macOS reports `warn` or `critical`, and while swap use has grown, net, by
+//!   5% of the machine's memory (1 GiB at least) in the last 5 minutes. Either
+//!   way one job still runs while nothing else does. It covers macOS VM jobs as
+//!   well, since their VMs take the machine's own memory.
 //!
 //! - **Measuring the co-tenant reserve** (§3). Gate 1 holds back the larger of
 //!   `reserve_mib` and the 24-hour peak of what the VM uses beyond faber's own
@@ -42,23 +43,51 @@ use std::collections::VecDeque;
 use serde::Serialize;
 
 use crate::cotenant::{self, CoTenantPeak, CoTenantView};
-use crate::host::fmt_gib;
+use crate::host::{fmt_gib, fmt_gib_pair};
 
-/// How much swap growth inside [`SWAP_WINDOW_MS`] pauses admission
-/// (ADR-0032 §3): 1 GiB.
-pub const SWAP_GROWTH_MIB: u64 = 1024;
+/// The share of the machine's physical memory that swap must grow by, net,
+/// inside [`SWAP_GROWTH_WINDOW_MS`] to pause admission (ADR-0021, amendment of
+/// 2026-11-27): 5%, about 3.2 GiB on a 64 GiB machine.
+///
+/// A fixed figure fits one machine size. 1 GiB is a lot of paging for a 16 GiB
+/// machine and ordinary churn for a 64 GiB one running interactive sessions and
+/// Docker stacks beside CI.
+pub const SWAP_GROWTH_PERCENT: u64 = 5;
 
-/// The window swap growth is measured over, and how long it must then stay flat
-/// before admission resumes (ADR-0032 §3): 5 minutes.
-pub const SWAP_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// The least swap growth that pauses admission, whatever the machine's size:
+/// 1 GiB, the figure ADR-0032 §3 chose for every machine. A machine of 20 GiB or
+/// less keeps it.
+pub const SWAP_GROWTH_MIN_MIB: u64 = 1024;
 
-/// The most swap may still rise inside the window and count as flat.
+/// The window swap growth is measured over (ADR-0032 §3): 5 minutes.
+pub const SWAP_GROWTH_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+/// The window the swap-out rate is taken over: the last minute.
+pub const SWAPOUT_RATE_WINDOW_MS: u64 = 60 * 1000;
+
+/// How long swap must stay flat before admission resumes: 2 minutes. Shorter
+/// than the growth window, so a hold ends soon after the growth does, and long
+/// enough that thirty seconds of quiet between two bursts does not count.
+pub const SWAP_FLAT_WINDOW_MS: u64 = 2 * 60 * 1000;
+
+/// How much swap growth pauses admission on a machine of `mem_mib`:
+/// [`SWAP_GROWTH_PERCENT`] of it, and never less than [`SWAP_GROWTH_MIN_MIB`]. A
+/// machine not yet measured (`0`) gets the minimum.
+pub fn swap_growth_mib(mem_mib: u64) -> u64 {
+    (mem_mib.saturating_mul(SWAP_GROWTH_PERCENT) / 100).max(SWAP_GROWTH_MIN_MIB)
+}
+
+/// The most swap may still rise, net, inside [`SWAP_FLAT_WINDOW_MS`] and count
+/// as flat, for a growth threshold of `growth_mib`: an eighth of it.
 ///
 /// Swap use under memory pressure is never perfectly still: macOS pages a few
 /// megabytes in and out every tick. A threshold of zero would hold admission
-/// indefinitely on that noise, so "flat" allows a quarter of the growth that
-/// pauses — far below what a machine short of memory adds in five minutes.
-pub const SWAP_FLAT_MIB: u64 = 256;
+/// indefinitely on that noise. An eighth in two minutes is about a third of the
+/// rate that pauses, so a hold does not end while the growth that started it is
+/// merely slowing.
+pub fn swap_flat_mib(growth_mib: u64) -> u64 {
+    growth_mib / 8
+}
 
 /// How old a reading of the machine may be and still be evidence. Past this the
 /// pressure gate opens, as every other gate does on a reading that has stopped:
@@ -123,6 +152,31 @@ pub struct MachineReading {
     pub swap_total_mib: Option<u64>,
     /// `vm.compressor_bytes_used` (MiB), macOS only.
     pub compressor_mib: Option<u64>,
+    /// The cumulative swap-out counter, in pages: `vm_stat`'s *Swapouts* on macOS,
+    /// `/proc/vmstat`'s `pswpout` on Linux. Shown as a rate beside the swap gate
+    /// and recorded; nothing gates on it (ADR-0021, observe phase).
+    pub swapouts_pages: Option<u64>,
+    /// `vm_stat`'s *Anonymous pages* (`internal_page_count`), macOS only.
+    pub anon_pages: Option<u64>,
+    /// `vm.compressor_segment_pages_compressed`, macOS only: the pages the
+    /// compressor holds, swapped-out ones included.
+    pub compressed_pages: Option<u64>,
+    /// The page size the three page counts are in.
+    pub page_bytes: Option<u64>,
+}
+
+impl MachineReading {
+    /// The machine's memory demand (MiB), macOS only: anonymous plus compressed
+    /// pages, in the page size. `None` if any of the three is missing.
+    pub fn demand_mib(&self) -> Option<u64> {
+        let pages = self.anon_pages?.checked_add(self.compressed_pages?)?;
+        Some(pages.checked_mul(self.page_bytes?)? >> 20)
+    }
+
+    /// The swap-out counter in bytes. `None` without the counter or a page size.
+    fn swapout_bytes(&self) -> Option<u64> {
+        self.swapouts_pages?.checked_mul(self.page_bytes?)
+    }
 }
 
 /// The machine's size alone: what `faber check-config` and the settings save
@@ -272,35 +326,57 @@ pub fn encroachment(
     machine: MachineSize,
     share: MachineShare,
 ) -> Vec<String> {
+    encroachment_with(vm_mib, vm_ncpu, macos_mib, machine, share, false)
+}
+
+/// [`encroachment`], worded for `[host] machine_hold_light_extras`: with it on, a
+/// hold also admits up to 2 light jobs beside the one, so the text says so.
+pub fn encroachment_with(
+    vm_mib: u64,
+    vm_ncpu: u64,
+    macos_mib: u64,
+    machine: MachineSize,
+    share: MachineShare,
+    light_extras: bool,
+) -> Vec<String> {
+    let one_at_a_time = if light_extras {
+        "one Docker job at a time, plus up to 2 light ones,"
+    } else {
+        "one Docker job at a time"
+    };
     let mut out = Vec::new();
     if let (Some(left), Some(keep)) = (share.memory_left_mib(machine), share.keep_memory_gib) {
         let held = vm_mib.saturating_add(macos_mib);
         if vm_mib > 0 && held > left {
+            let (held_text, left_text) =
+                fmt_gib_pair(if macos_mib == 0 { vm_mib } else { held }, left);
             let what = if macos_mib == 0 {
-                format!("the Docker VM holds {} GiB", fmt_gib(vm_mib))
+                format!("the Docker VM holds {held_text}")
             } else {
                 format!(
-                    "faber's VMs hold {} GiB (the Linux VM's {} and up to {} for macOS VMs)",
-                    fmt_gib(held),
+                    "faber's VMs hold {held_text} (the Linux VM's {} and up to {} for macOS VMs)",
                     fmt_gib(vm_mib),
                     fmt_gib(macos_mib)
                 )
             };
             let fix = match left.checked_sub(macos_mib).filter(|fit| *fit > 0) {
-                Some(fit) => format!("set [linux_vm] memory_mib to {fit} or less"),
+                Some(fit) => format!(
+                    "set [linux_vm] memory_mib to {fit} or less, then restart the Linux VM \
+                     (drain faber, then faber engine stop as _faber), since a running VM \
+                     keeps its size"
+                ),
                 None => format!(
                     "the macOS VMs alone may take {} GiB of it, so lower host.keep_memory_gib",
                     fmt_gib(macos_mib)
                 ),
             };
             out.push(format!(
-                "{what} of this machine's {} GiB, more than the {} GiB that \
+                "{what} of this machine's {} GiB, more than the {left_text} that \
                  host.keep_memory_gib = {keep} leaves CI: {fix}. The Linux VM never gives \
                  memory back to the machine, so its size is the machine's only memory \
                  reservation, and macOS memory pressure will not clear while it is larger: \
-                 faber runs one Docker job at a time meanwhile (ADR-0021, ADR-0026)",
+                 faber runs {one_at_a_time} meanwhile (ADR-0021, ADR-0026)",
                 fmt_gib(machine.mem_mib),
-                fmt_gib(left),
             ));
         }
     }
@@ -309,7 +385,8 @@ pub fn encroachment(
             out.push(format!(
                 "the Docker VM has {vm_ncpu} of this machine's {} cores, more than the {left} \
                  that host.keep_cpus = {keep} leaves CI: set [linux_vm] cpus to {left} or \
-                 less. faber plans within {left} meanwhile (ADR-0021)",
+                 less, then restart the Linux VM (drain faber, then faber engine stop as \
+                 _faber). faber plans within {left} meanwhile (ADR-0021)",
                 machine.cpus
             ));
         }
@@ -372,8 +449,10 @@ pub fn unstated_warnings(
 pub enum MachineHold {
     /// macOS reports `warn` or `critical`.
     Pressure(PressureLevel),
-    /// Swap use rose by `rise_mib` inside the window, and has not yet been flat
-    /// for a whole one.
+    /// Swap use rose, net, by `rise_mib` inside the growth window, and has not
+    /// yet been flat for a whole flat window. Reported only while macOS's
+    /// pressure level is `normal` or unknown: under `warn` or `critical` the hold
+    /// is [`MachineHold::Pressure`], whatever swap does.
     Swap { rise_mib: u64 },
 }
 
@@ -384,16 +463,16 @@ impl MachineHold {
             MachineHold::Pressure(level) => (
                 "machine-pressure",
                 format!(
-                    "this machine's memory pressure is {} — no more than one job runs until it \
-                     is normal",
+                    "this machine's memory pressure is {} — a job starts only when none is \
+                     running, until it is normal",
                     level.as_str()
                 ),
             ),
             MachineHold::Swap { rise_mib } => (
                 "swap",
                 format!(
-                    "swap grew {} GiB in the last 5 minutes — nothing new starts until it has \
-                     been flat for 5",
+                    "swap grew {} GiB in the last 5 minutes — a job starts only when none is running, \
+                     until it has been flat for 2 minutes",
                     fmt_gib(*rise_mib)
                 ),
             ),
@@ -401,14 +480,19 @@ impl MachineHold {
     }
 }
 
-/// Swap use over the last [`SWAP_WINDOW_MS`], and whether it counts as growing
-/// (ADR-0032 §3).
+/// Swap use over the last [`SWAP_GROWTH_WINDOW_MS`], and whether it counts as
+/// growing (ADR-0032 §3, ADR-0021's amendment of 2026-11-27).
 ///
-/// Growth is the largest rise from any reading to a later one inside the window,
-/// so a dip followed by a climb counts and a steady fall does not. It starts at
-/// [`SWAP_GROWTH_MIB`] and ends below [`SWAP_FLAT_MIB`], holding in between.
-/// Because the rise that started it stays in the window for the window's length,
-/// the end comes no sooner than five flat minutes after it.
+/// Growth is net: the latest reading less the oldest one inside the window. A
+/// dip followed by a climb back counts only for what ends above where the window
+/// started, and a fall counts as nothing. It starts once the net growth over
+/// five minutes reaches the threshold ([`swap_growth_mib`]) and the last two
+/// minutes are not flat; it ends once the net rise over the last two minutes is
+/// below [`swap_flat_mib`].
+///
+/// When it ends, the readings from before the flat window are forgotten, so the
+/// growth that started the hold cannot start the next one: a new hold needs a
+/// whole threshold of growth after the old one ended.
 #[derive(Debug, Clone, Default)]
 pub struct SwapWindow {
     /// `(at_ms, used_mib)`, oldest first.
@@ -417,39 +501,97 @@ pub struct SwapWindow {
 }
 
 impl SwapWindow {
-    /// Add one reading taken at `at_ms`, forget those older than the window, and
-    /// step the hysteresis.
-    pub fn observe(&mut self, at_ms: u64, used_mib: u64) {
+    /// Add one reading taken at `at_ms`, forget those older than the growth
+    /// window, and step the hysteresis against a threshold of `growth_mib`.
+    pub fn observe(&mut self, at_ms: u64, used_mib: u64, growth_mib: u64) {
         self.samples.push_back((at_ms, used_mib));
-        while self
-            .samples
-            .front()
-            .is_some_and(|&(t, _)| at_ms.saturating_sub(t) > SWAP_WINDOW_MS)
-        {
-            self.samples.pop_front();
-        }
-        let rise = self.rise_mib();
-        if rise >= SWAP_GROWTH_MIB {
+        self.forget_before(at_ms.saturating_sub(SWAP_GROWTH_WINDOW_MS));
+        let flat_from = at_ms.saturating_sub(SWAP_FLAT_WINDOW_MS);
+        if self.rise_since(flat_from) < swap_flat_mib(growth_mib) {
+            if self.growing {
+                self.growing = false;
+                self.forget_before(flat_from);
+            }
+        } else if self.rise_mib() >= growth_mib {
             self.growing = true;
-        } else if rise < SWAP_FLAT_MIB {
-            self.growing = false;
         }
     }
 
-    /// The largest rise inside the window (MiB).
-    pub fn rise_mib(&self) -> u64 {
-        let mut low = u64::MAX;
-        let mut rise = 0;
-        for &(_, mib) in &self.samples {
-            low = low.min(mib);
-            rise = rise.max(mib - low);
+    /// Forget the readings taken before `from_ms`.
+    fn forget_before(&mut self, from_ms: u64) {
+        while self.samples.front().is_some_and(|&(t, _)| t < from_ms) {
+            self.samples.pop_front();
         }
-        rise
+    }
+
+    /// The net rise over the readings taken at or after `from_ms` (MiB): the
+    /// latest less the oldest, or `0` if it fell.
+    fn rise_since(&self, from_ms: u64) -> u64 {
+        let mut since = self.samples.iter().filter(|&&(t, _)| t >= from_ms);
+        match (since.next(), self.samples.back()) {
+            (Some(&(_, first)), Some(&(_, last))) => last.saturating_sub(first),
+            _ => 0,
+        }
+    }
+
+    /// The net rise inside the growth window (MiB).
+    pub fn rise_mib(&self) -> u64 {
+        self.rise_since(0)
     }
 
     pub fn growing(&self) -> bool {
         self.growing
     }
+}
+
+/// The swap-out counter over the last [`SWAPOUT_RATE_WINDOW_MS`], as a rate.
+///
+/// A counter that goes down (a reboot, a wrap, a probe reading something else)
+/// forgets the readings before it, so the interval across the fall gives no rate
+/// and a later one is measured from the new counter alone.
+#[derive(Debug, Clone, Default)]
+pub struct SwapoutWindow {
+    /// `(at_ms, cumulative bytes)`, oldest first.
+    samples: VecDeque<(u64, u64)>,
+}
+
+impl SwapoutWindow {
+    pub fn observe(&mut self, at_ms: u64, bytes: u64) {
+        if self.samples.back().is_some_and(|&(_, last)| bytes < last) {
+            self.samples.clear();
+        }
+        self.samples.push_back((at_ms, bytes));
+        let from = at_ms.saturating_sub(SWAPOUT_RATE_WINDOW_MS);
+        while self.samples.front().is_some_and(|&(t, _)| t < from) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// MiB written to swap per minute over the window, or `None` with fewer than
+    /// two readings in it.
+    pub fn rate_mib_per_min(&self) -> Option<u64> {
+        let (&(t0, b0), &(t1, b1)) = self.samples.front().zip(self.samples.back())?;
+        let elapsed = t1.checked_sub(t0).filter(|e| *e > 0)?;
+        let mib_per_min = (b1 - b0) as f64 / (1u64 << 20) as f64 * 60_000.0 / elapsed as f64;
+        Some(mib_per_min.round() as u64)
+    }
+}
+
+/// One change worth a `machine` audit line: the pressure level moving, or a swap
+/// hold starting or ending. Carries what the host's own log needs to choose
+/// thresholds from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineEvent {
+    /// `"pressure"` or `"swap"`.
+    pub action: &'static str,
+    /// The level entered (`"normal"`, `"warn"`, `"critical"`), or `"started"` /
+    /// `"ended"` for a swap hold.
+    pub reason: &'static str,
+    pub demand_mib: Option<u64>,
+    /// The swap-out rate now (MiB per minute).
+    pub swapout_rate_mib_per_min: Option<u64>,
+    /// The highest rate seen since the previous `machine` line.
+    pub swapout_peak_mib_per_min: Option<u64>,
 }
 
 /// The limiter's view of the machine: the share, the latest reading, and the
@@ -461,15 +603,28 @@ pub struct MachineState {
     /// nothing, so this ages out rather than vanishing.
     reading: Option<(MachineReading, u64)>,
     swap: SwapWindow,
+    swapouts: SwapoutWindow,
+    /// What `machine` audit lines have said so far, so only a change writes one,
+    /// and the highest swap-out rate since the last of them.
+    logged_pressure: Option<PressureLevel>,
+    logged_swap_hold: bool,
+    swapout_peak: Option<u64>,
     /// What the VM uses beyond faber's containers: the 24-hour peak (§3), and the
     /// latest sample with when it was taken. Sampled whether or not a share is
     /// declared, so the dashboard shows what the measurement would hold back
     /// before anyone turns it on.
     cotenant: CoTenantPeak,
     cotenant_latest: Option<(u64, u64)>,
+    /// `[host] machine_hold_light_extras`: a hold admits light extras beside its
+    /// one job. Only the wording and `MachineView::light_extras` read it here.
+    light_extras: bool,
 }
 
 impl MachineState {
+    pub fn set_light_extras(&mut self, on: bool) {
+        self.light_extras = on;
+    }
+
     pub fn set_share(&mut self, share: MachineShare) {
         self.share = share;
     }
@@ -485,9 +640,51 @@ impl MachineState {
             return;
         };
         if let Some(used) = reading.swap_used_mib {
-            self.swap.observe(at_ms, used);
+            self.swap
+                .observe(at_ms, used, swap_growth_mib(reading.mem_mib));
+        }
+        if let Some(bytes) = reading.swapout_bytes() {
+            self.swapouts.observe(at_ms, bytes);
+            self.swapout_peak = self.swapout_peak.max(self.swapouts.rate_mib_per_min());
         }
         self.reading = Some((reading, at_ms));
+    }
+
+    /// The `machine` audit lines owed at `now_ms`, given the `hold` in force: one
+    /// for a change of pressure level, one for a swap hold starting or ending.
+    /// Nothing on a tick that changed neither. Reads state only; the hold is
+    /// decided by [`Self::hold`] as ever.
+    pub fn take_events(&mut self, now_ms: u64, hold: Option<MachineHold>) -> Vec<MachineEvent> {
+        let fresh = self.fresh(now_ms).copied();
+        let mut changes: Vec<(&'static str, &'static str)> = Vec::new();
+        if let Some(level) = fresh.and_then(|r| r.pressure) {
+            if self.logged_pressure != Some(level) {
+                self.logged_pressure = Some(level);
+                changes.push(("pressure", level.as_str()));
+            }
+        }
+        let swap_held = matches!(hold, Some(MachineHold::Swap { .. }));
+        if swap_held != self.logged_swap_hold {
+            self.logged_swap_hold = swap_held;
+            changes.push(("swap", if swap_held { "started" } else { "ended" }));
+        }
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let rate = fresh
+            .filter(|r| r.swapout_bytes().is_some())
+            .and_then(|_| self.swapouts.rate_mib_per_min());
+        let peak = self.swapout_peak.take();
+        changes
+            .into_iter()
+            .map(|(action, reason)| MachineEvent {
+                action,
+                reason,
+                demand_mib: fresh.and_then(|r| r.demand_mib()),
+                swapout_rate_mib_per_min: rate,
+                swapout_peak_mib_per_min: peak,
+            })
+            .collect()
     }
 
     /// The machine's size, from the latest reading however old: memory and cores
@@ -511,17 +708,16 @@ impl MachineState {
             return None;
         }
         let reading = self.fresh(now_ms)?;
-        // Growing swap is named first: it holds even where memory pressure's
-        // floor of one job lets work through (#160), so the reason must be it.
-        if self.swap.growing() {
-            return Some(MachineHold::Swap {
-                rise_mib: self.swap.rise_mib(),
-            });
+        // Pressure is named first: under `warn` or `critical` swap growing is the
+        // same shortage seen twice, and both holds keep the same floor of one job
+        // (#160). The swap gate speaks only where it is the one signal: under
+        // `normal`, and on Linux, which reports no level.
+        if let Some(level) = reading.pressure.filter(|l| l.pauses()) {
+            return Some(MachineHold::Pressure(level));
         }
-        reading
-            .pressure
-            .filter(|l| l.pauses())
-            .map(MachineHold::Pressure)
+        self.swap.growing().then(|| MachineHold::Swap {
+            rise_mib: self.swap.rise_mib(),
+        })
     }
 
     /// Put back a window kept from before a restart (§3), so the reserve starts
@@ -587,7 +783,9 @@ impl MachineState {
     /// See [`encroachment`]. Empty until both the machine and the VM are measured.
     pub fn encroachment(&self, vm_mib: u64, vm_ncpu: u64, macos_mib: u64) -> Vec<String> {
         match self.size() {
-            Some(m) => encroachment(vm_mib, vm_ncpu, macos_mib, m, self.share),
+            Some(m) => {
+                encroachment_with(vm_mib, vm_ncpu, macos_mib, m, self.share, self.light_extras)
+            }
             None => Vec::new(),
         }
     }
@@ -623,8 +821,13 @@ impl MachineState {
             swap_total_mib: fresh.and_then(|r| r.swap_total_mib),
             swap_rise_mib: self.swap.rise_mib(),
             compressor_mib: fresh.and_then(|r| r.compressor_mib),
+            swapout_rate_mib_per_min: fresh
+                .filter(|r| r.swapout_bytes().is_some())
+                .and_then(|_| self.swapouts.rate_mib_per_min()),
+            demand_mib: fresh.and_then(|r| r.demand_mib()),
             hold: self.hold(now_ms).map(|h| h.view().0),
             encroaches: self.encroachment(vm_mib, vm_ncpu, macos_mib),
+            light_extras: self.light_extras,
         }
     }
 }
@@ -660,13 +863,21 @@ pub struct MachineView {
     pub psi_some_avg60: Option<f64>,
     pub swap_used_mib: Option<u64>,
     pub swap_total_mib: Option<u64>,
-    /// The largest rise in swap use over the last 5 minutes (MiB).
+    /// The net rise in swap use over the last 5 minutes (MiB).
     pub swap_rise_mib: u64,
     pub compressor_mib: Option<u64>,
+    /// MiB swapped out per minute over the last minute: observed and shown, not
+    /// gated on. `null` while unread, not fresh, or without two readings.
+    pub swapout_rate_mib_per_min: Option<u64>,
+    /// The machine's memory demand (MiB): anonymous plus compressed pages. macOS only.
+    pub demand_mib: Option<u64>,
     /// The gate holding admission, `"machine-pressure"` or `"swap"`, or `null`.
     pub hold: Option<&'static str>,
     /// The VM is larger than the share leaves CI: each warning, worded as its fix.
     pub encroaches: Vec<String>,
+    /// `[host] machine_hold_light_extras` is on: a hold admits up to 2 light jobs
+    /// beside its one, so the "one job at a time" copy says so.
+    pub light_extras: bool,
 }
 
 #[cfg(test)]
@@ -767,6 +978,18 @@ mod tests {
     }
 
     #[test]
+    fn an_encroaching_vm_is_not_said_to_exceed_a_share_it_prints_alike() {
+        let warnings = encroachment(16 * GIB + 40, 2, 0, mac(), share(Some(16), Some(2)));
+        assert!(
+            warnings[0].starts_with(
+                "the Docker VM holds 16424 MiB of this machine's 32 GiB, more than the 16384 MiB"
+            ),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
     fn an_encroaching_vm_is_told_the_fix_and_the_reason() {
         let warnings = encroachment(24 * GIB, 10, 0, mac(), share(Some(16), Some(2)));
         assert_eq!(
@@ -774,13 +997,15 @@ mod tests {
             [
                 "the Docker VM holds 24 GiB of this machine's 32 GiB, more than the 16 GiB that \
                  host.keep_memory_gib = 16 leaves CI: set [linux_vm] memory_mib to 16384 or \
-                 less. The Linux VM never gives memory back to the machine, so its size is the \
+                 less, then restart the Linux VM (drain faber, then faber engine stop as \
+                 _faber), since a running VM keeps its size. The Linux VM never gives memory back to the machine, so its size is the \
                  machine's only memory reservation, and macOS memory pressure will not clear \
                  while it is larger: faber runs one Docker job at a time meanwhile (ADR-0021, \
                  ADR-0026)",
                 "the Docker VM has 10 of this machine's 10 cores, more than the 8 that \
-                 host.keep_cpus = 2 leaves CI: set [linux_vm] cpus to 8 or less. faber plans \
-                 within 8 meanwhile (ADR-0021)",
+                 host.keep_cpus = 2 leaves CI: set [linux_vm] cpus to 8 or less, then \
+                 restart the Linux VM (drain faber, then faber engine stop as _faber). faber \
+                 plans within 8 meanwhile (ADR-0021)",
             ]
         );
         // A VM resized to what the share leaves, 16 GiB / 8 vCPU, fits: the guest
@@ -857,50 +1082,111 @@ mod tests {
     }
 
     #[test]
-    fn swap_growth_of_a_gib_in_five_minutes_pauses_and_five_flat_minutes_resume() {
-        let mut w = SwapWindow::default();
-        let t0 = 1_000_000;
-        // Some swap in use before a heavy job starts, then climbing.
-        w.observe(t0, 2_000);
-        w.observe(t0 + 60_000, 2_500);
-        assert!(!w.growing());
-        w.observe(t0 + 120_000, 3_100);
-        assert!(w.growing(), "1.1 GiB inside the window");
-        assert_eq!(w.rise_mib(), 1_100);
-        // Flat from here: still paused while the rise is inside the window…
-        for minute in 3..7 {
-            w.observe(t0 + minute * 60_000, 3_100);
-            assert!(w.growing(), "minute {minute}");
-        }
-        // …and resumed once five flat minutes have pushed it out.
-        w.observe(t0 + 7 * 60_000 + 1, 3_100);
-        assert!(!w.growing());
-        assert_eq!(w.rise_mib(), 0);
+    fn the_swap_threshold_scales_with_the_machine_and_keeps_a_floor() {
+        assert_eq!(swap_growth_mib(64 * GIB), 3_276, "5% of 64 GiB");
+        assert_eq!(swap_growth_mib(32 * GIB), 1_638);
+        // A small machine, and one not yet measured, keep ADR-0032's 1 GiB.
+        assert_eq!(swap_growth_mib(16 * GIB), 1_024);
+        assert_eq!(swap_growth_mib(0), 1_024);
+        assert_eq!(swap_flat_mib(1_024), 128);
     }
 
     #[test]
-    fn swap_noise_is_flat_and_a_slow_rise_holds_the_pause() {
+    fn swap_growth_of_a_gib_in_five_minutes_pauses_and_two_flat_minutes_resume() {
+        let mut w = SwapWindow::default();
+        let t0 = 1_000_000;
+        // Some swap in use before a heavy job starts, then climbing.
+        w.observe(t0, 2_000, GIB);
+        w.observe(t0 + 60_000, 2_500, GIB);
+        assert!(!w.growing());
+        w.observe(t0 + 120_000, 3_100, GIB);
+        assert!(w.growing(), "1.1 GiB inside the window");
+        assert_eq!(w.rise_mib(), 1_100);
+        // Flat from here: still paused while the last two minutes hold a rise…
+        w.observe(t0 + 180_000, 3_100, GIB);
+        assert!(w.growing());
+        // …and resumed once two flat minutes have passed, not five.
+        w.observe(t0 + 240_000, 3_100, GIB);
+        assert!(!w.growing());
+        assert_eq!(w.rise_mib(), 0, "the growth that held is forgotten");
+    }
+
+    #[test]
+    fn swap_growth_is_net_so_noise_and_a_dip_then_a_climb_do_not_count() {
         let mut w = SwapWindow::default();
         let t0 = 1_000_000;
         for (i, mib) in [4_000, 4_100, 4_050, 4_150, 4_100].iter().enumerate() {
-            w.observe(t0 + i as u64 * 60_000, *mib);
+            w.observe(t0 + i as u64 * 60_000, *mib, GIB);
         }
         assert!(!w.growing(), "a few MiB of paging is not growth");
-        // A falling reading never counts as growth.
-        w.observe(t0 + 5 * 60_000, 1_000);
+        // A falling reading never counts as growth…
+        w.observe(t0 + 5 * 60_000, 1_000, GIB);
         assert!(!w.growing());
-        // A dip then a climb does.
-        w.observe(t0 + 6 * 60_000, 2_100);
+        // …and a climb back from the dip counts only for what ends above where
+        // the window started: 1.1 GiB up from the dip, but below it net.
+        w.observe(t0 + 6 * 60_000, 2_100, GIB);
+        assert!(!w.growing());
+        assert_eq!(w.rise_mib(), 0);
+        // A climb that ends well above where the window started is growth.
+        w.observe(t0 + 7 * 60_000, 5_200, GIB);
         assert!(w.growing());
+        // A climb that falls back inside the window is not.
+        let mut back = SwapWindow::default();
+        back.observe(t0, 2_000, GIB);
+        back.observe(t0 + 60_000, 2_900, GIB);
+        back.observe(t0 + 120_000, 2_500, GIB);
+        assert!(!back.growing());
         // A rise between flat and growth holds the state it is in.
         let mut held = SwapWindow::default();
-        held.observe(t0, 0);
-        held.observe(t0 + 60_000, 1_024);
+        held.observe(t0, 0, GIB);
+        held.observe(t0 + 60_000, 1_024, GIB);
         assert!(held.growing());
         for minute in 2..=7 {
-            held.observe(t0 + minute * 60_000, 1_024 + 100 * minute);
+            held.observe(t0 + minute * 60_000, 1_024 + 100 * minute, GIB);
         }
-        assert!(held.growing(), "still rising 500 MiB per window: not flat");
+        assert!(
+            held.growing(),
+            "still rising 200 MiB per two minutes: not flat"
+        );
+    }
+
+    #[test]
+    fn a_swap_hold_does_not_flap_on_noise_or_creep_after_it_resumes() {
+        // Readings every 10 seconds, as the limiter takes them.
+        let tick = 10_000;
+        let mut w = SwapWindow::default();
+        let mut transitions = Vec::new();
+        let mut was = false;
+        let mut at = 1_000_000;
+        let mut step = |w: &mut SwapWindow, at: u64, mib: u64| {
+            w.observe(at, mib, GIB);
+            if w.growing() != was {
+                was = w.growing();
+                transitions.push((at, was));
+            }
+        };
+        // A minute flat at 2 GiB, then 1.2 GiB in a minute: one hold.
+        for _ in 0..6 {
+            step(&mut w, at, 2_048);
+            at += tick;
+        }
+        for i in 1..=6 {
+            step(&mut w, at, 2_048 + 200 * i);
+            at += tick;
+        }
+        // Then twenty minutes of noise of up to ±100 MiB and a slow creep of
+        // 50 MiB a minute: more than the flat allowance's noise, never a second
+        // gigabyte. One hold, one resume, nothing after.
+        for i in 0..120u64 {
+            let noise = [0, 100, 40, 90, 10, 60][(i % 6) as usize];
+            step(&mut w, at, 3_248 + i * 50 / 6 + noise);
+            at += tick;
+        }
+        assert_eq!(transitions.len(), 2, "{transitions:?}");
+        assert!(transitions[0].1 && !transitions[1].1);
+        // The resume came two flat minutes after the climb, not five.
+        let climbed = 1_000_000 + 11 * tick;
+        assert!(transitions[1].0 - climbed <= SWAP_FLAT_WINDOW_MS + tick);
     }
 
     #[test]
@@ -930,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn growing_swap_holds_ahead_of_pressure_and_a_stale_reading_holds_nothing() {
+    fn pressure_is_named_ahead_of_growing_swap_and_a_stale_reading_holds_nothing() {
         let t0 = 10_000_000;
         let mut m = MachineState::default();
         m.set_share(share(Some(16), Some(2)));
@@ -939,25 +1225,56 @@ mod tests {
             Some(reading(Some(PressureLevel::Normal), Some(2 * GIB))),
             t0 + 60_000,
         );
+        // 2 GiB is past 5% of the example's 32 GiB.
         assert_eq!(
             m.hold(t0 + 60_000),
             Some(MachineHold::Swap { rise_mib: 2 * GIB })
         );
-        // Swap is named first when both hold: it has no floor (#160).
+        // Under `warn` the hold is pressure, whatever swap does: it is the same
+        // shortage, and the swap gate speaks only where it is the one signal.
         m.observe(
             Some(reading(Some(PressureLevel::Warn), Some(2 * GIB))),
             t0 + 70_000,
         );
         assert_eq!(
             m.hold(t0 + 70_000),
+            Some(MachineHold::Pressure(PressureLevel::Warn))
+        );
+        // Back at `normal` with swap still inside its hold: swap again.
+        m.observe(
+            Some(reading(Some(PressureLevel::Normal), Some(2 * GIB))),
+            t0 + 80_000,
+        );
+        assert_eq!(
+            m.hold(t0 + 80_000),
             Some(MachineHold::Swap { rise_mib: 2 * GIB })
         );
         // A failed reading keeps the last; one too old to be evidence opens the gate.
-        m.observe(None, t0 + 80_000);
-        assert!(m.hold(t0 + 80_000).is_some());
-        assert_eq!(m.hold(t0 + 70_000 + MACHINE_READING_MAX_AGE_MS + 1), None);
+        m.observe(None, t0 + 90_000);
+        assert!(m.hold(t0 + 90_000).is_some());
+        assert_eq!(m.hold(t0 + 80_000 + MACHINE_READING_MAX_AGE_MS + 1), None);
         // The plan keeps the machine's size from a stale reading.
         assert_eq!(m.plan_mem_mib(24 * GIB), 16 * GIB);
+    }
+
+    #[test]
+    fn the_swap_threshold_is_the_machine_s_own() {
+        let t0 = 10_000_000;
+        let big = |swap| MachineReading {
+            mem_mib: 64 * GIB,
+            ..reading(Some(PressureLevel::Normal), Some(swap))
+        };
+        let mut m = MachineState::default();
+        m.set_share(share(Some(16), Some(2)));
+        // 2 GiB on a 64 GiB machine is under its 3.2 GiB threshold.
+        m.observe(Some(big(10 * GIB)), t0);
+        m.observe(Some(big(12 * GIB)), t0 + 60_000);
+        assert_eq!(m.hold(t0 + 60_000), None);
+        m.observe(Some(big(14 * GIB)), t0 + 120_000);
+        assert_eq!(
+            m.hold(t0 + 120_000),
+            Some(MachineHold::Swap { rise_mib: 4 * GIB })
+        );
     }
 
     #[test]
@@ -966,8 +1283,8 @@ mod tests {
             MachineHold::Pressure(PressureLevel::Warn).view(),
             (
                 "machine-pressure",
-                "this machine's memory pressure is warn — no more than one job runs until it is \
-                 normal"
+                "this machine's memory pressure is warn — a job starts only when none is \
+                 running, until it is normal"
                     .to_string()
             )
         );
@@ -975,8 +1292,8 @@ mod tests {
             MachineHold::Swap { rise_mib: 1_536 }.view(),
             (
                 "swap",
-                "swap grew 1.5 GiB in the last 5 minutes — nothing new starts until it has been \
-                 flat for 5"
+                "swap grew 1.5 GiB in the last 5 minutes — a job starts only when none is running, \
+                 until it has been flat for 2 minutes"
                     .to_string()
             )
         );
@@ -1031,6 +1348,169 @@ mod tests {
         }
     }
 
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_swapout_rate_is_mib_per_minute_over_the_last_minute() {
+        let mut w = SwapoutWindow::default();
+        let t0 = 1_000_000;
+        assert_eq!(w.rate_mib_per_min(), None, "no reading yet");
+        w.observe(t0, 100 * MIB);
+        assert_eq!(w.rate_mib_per_min(), None, "one reading is no rate");
+        // 10 s apart: 50 MiB in 10 s is 300 MiB a minute.
+        w.observe(t0 + 10_000, 150 * MIB);
+        assert_eq!(w.rate_mib_per_min(), Some(300));
+        // Quiet from here: the first reading is still inside the window at 60 s,
+        // and the burst out of it a tick later.
+        for i in 2..=6 {
+            w.observe(t0 + i * 10_000, 150 * MIB);
+        }
+        assert_eq!(w.rate_mib_per_min(), Some(50));
+        w.observe(t0 + 70_000, 150 * MIB);
+        assert_eq!(w.rate_mib_per_min(), Some(0), "the burst left the window");
+    }
+
+    #[test]
+    fn a_swapout_counter_that_falls_gives_no_rate_for_that_interval() {
+        let mut w = SwapoutWindow::default();
+        let t0 = 1_000_000;
+        w.observe(t0, 5_000 * MIB);
+        w.observe(t0 + 10_000, 5_100 * MIB);
+        assert_eq!(w.rate_mib_per_min(), Some(600));
+        // A reboot or a wrap: never a negative or a huge rate.
+        w.observe(t0 + 20_000, 3 * MIB);
+        assert_eq!(w.rate_mib_per_min(), None);
+        w.observe(t0 + 30_000, 13 * MIB);
+        assert_eq!(
+            w.rate_mib_per_min(),
+            Some(60),
+            "measured from the new counter"
+        );
+    }
+
+    #[test]
+    fn demand_is_anonymous_plus_compressed_pages_in_the_page_size() {
+        let r = MachineReading {
+            anon_pages: Some(200_000),
+            compressed_pages: Some(100_000),
+            page_bytes: Some(16_384),
+            ..reading(None, None)
+        };
+        // 300,000 pages of 16 KiB.
+        assert_eq!(r.demand_mib(), Some(4_687));
+        for missing in [
+            MachineReading {
+                anon_pages: None,
+                ..r
+            },
+            MachineReading {
+                compressed_pages: None,
+                ..r
+            },
+            MachineReading {
+                page_bytes: None,
+                ..r
+            },
+        ] {
+            assert_eq!(missing.demand_mib(), None);
+        }
+    }
+
+    fn counted(pressure: PressureLevel, swapouts_mib: u64) -> MachineReading {
+        MachineReading {
+            swapouts_pages: Some(swapouts_mib * 256),
+            anon_pages: Some(1_000),
+            compressed_pages: Some(1_000),
+            page_bytes: Some(4_096),
+            ..reading(Some(pressure), Some(0))
+        }
+    }
+
+    #[test]
+    fn the_view_carries_the_swapout_rate_and_demand_while_fresh() {
+        let t0 = 10_000_000;
+        let mut m = MachineState::default();
+        m.observe(Some(counted(PressureLevel::Normal, 0)), t0);
+        m.observe(Some(counted(PressureLevel::Normal, 10)), t0 + 10_000);
+        let now = t0 + 10_000;
+        let v = serde_json::to_value(m.view(now, 24 * GIB, 8, 0)).unwrap();
+        assert_eq!(v["swapout_rate_mib_per_min"], 60);
+        assert_eq!(v["demand_mib"], 7); // 2,000 pages of 4 KiB
+                                        // Not fresh: both are null, as compressor_mib is.
+        let late = now + MACHINE_READING_MAX_AGE_MS + 1;
+        let v = serde_json::to_value(m.view(late, 24 * GIB, 8, 0)).unwrap();
+        assert_eq!(v["swapout_rate_mib_per_min"], serde_json::Value::Null);
+        assert_eq!(v["demand_mib"], serde_json::Value::Null);
+        // Unread: null too.
+        let mut bare = MachineState::default();
+        bare.observe(Some(reading(None, None)), t0);
+        let v = serde_json::to_value(bare.view(t0, 24 * GIB, 8, 0)).unwrap();
+        assert_eq!(v["swapout_rate_mib_per_min"], serde_json::Value::Null);
+        assert_eq!(v["demand_mib"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn events_come_only_on_a_change_with_the_peak_since_the_last_line() {
+        let t0 = 10_000_000;
+        let mut m = MachineState::default();
+        m.set_share(share(Some(16), None));
+        let at = |m: &mut MachineState, i: u64, level, out: u64| {
+            let now = t0 + i * 10_000;
+            m.observe(Some(counted(level, out)), now);
+            let hold = m.hold(now);
+            m.take_events(now, hold)
+        };
+        // The first reading names the level it starts at.
+        let e = at(&mut m, 0, PressureLevel::Normal, 0);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].action, e[0].reason), ("pressure", "normal"));
+        assert_eq!(e[0].demand_mib, Some(7));
+        assert_eq!(e[0].swapout_rate_mib_per_min, None);
+        // A burst, then back to quiet: no line while the level holds.
+        assert!(at(&mut m, 1, PressureLevel::Normal, 20).is_empty());
+        assert!(at(&mut m, 2, PressureLevel::Normal, 20).is_empty());
+        // The change to warn carries the highest rate since the last line.
+        let e = at(&mut m, 3, PressureLevel::Warn, 20);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].action, e[0].reason), ("pressure", "warn"));
+        assert_eq!(e[0].swapout_peak_mib_per_min, Some(120));
+        assert_eq!(e[0].swapout_rate_mib_per_min, Some(40));
+        // The peak starts over after a line.
+        let e = at(&mut m, 4, PressureLevel::Normal, 20);
+        assert_eq!(e[0].swapout_peak_mib_per_min, Some(30));
+    }
+
+    #[test]
+    fn a_swap_hold_starting_and_ending_each_make_one_event() {
+        let t0 = 10_000_000;
+        let mut m = MachineState::default();
+        m.set_share(share(Some(16), None));
+        let step = |m: &mut MachineState, i: u64, swap_mib: u64| {
+            let now = t0 + i * 60_000;
+            m.observe(
+                Some(MachineReading {
+                    swap_used_mib: Some(swap_mib),
+                    ..counted(PressureLevel::Normal, 0)
+                }),
+                now,
+            );
+            let hold = m.hold(now);
+            (hold, m.take_events(now, hold))
+        };
+        let (_, e) = step(&mut m, 0, 0);
+        assert_eq!(e.len(), 1, "the starting level");
+        let (hold, e) = step(&mut m, 1, 2_048);
+        assert!(matches!(hold, Some(MachineHold::Swap { .. })));
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].action, e[0].reason), ("swap", "started"));
+        assert!(step(&mut m, 2, 2_048).1.is_empty(), "held, nothing new");
+        // Two flat minutes after the climb: the hold ends.
+        let (hold, e) = step(&mut m, 3, 2_048);
+        assert_eq!(hold, None);
+        assert_eq!((e[0].action, e[0].reason), ("swap", "ended"));
+        assert!(step(&mut m, 4, 2_048).1.is_empty());
+    }
+
     #[test]
     fn the_view_contract_field_names() {
         // The dashboard and the menu-bar app read these by name.
@@ -1070,5 +1550,13 @@ mod tests {
         assert_eq!(v["compressor_mib"], 3 * GIB);
         assert_eq!(v["hold"], "machine-pressure");
         assert_eq!(v["encroaches"].as_array().unwrap().len(), 1);
+        assert_eq!(v["light_extras"], false);
+        m.set_light_extras(true);
+        let v = serde_json::to_value(m.view(now, 24 * GIB, 8, 0)).unwrap();
+        assert_eq!(v["light_extras"], true);
+        assert!(v["encroaches"][0]
+            .as_str()
+            .unwrap()
+            .contains("one Docker job at a time, plus up to 2 light ones, meanwhile"));
     }
 }

@@ -16,7 +16,9 @@ func testAgent(_ t: Harness, _ scratch: Scratch) {
     testAgentCore(t)
     testAgentChannel(t)
     testAgentChannelNoJob(t)
-    testAgentViolations(t)
+    testAgentViolations(t, scratch)
+    testViolationReport(t, scratch)
+    testAgentStatusSilence(t)
     testGuestPieces(t)
     testHandoffGate(t, scratch)
 }
@@ -181,7 +183,7 @@ private func testHandoffCodec(_ t: Harness) {
 @MainActor
 private func testPhaseMachine(_ t: Harness) {
     let d = AgentDeadlines(ready: 600, reply: 1.5, started: 120)
-    let t0 = Date(timeIntervalSince1970: 1_760_700_000)
+    let t0 = MonotonicTime(uptime: 1_000)
     func machine(_ phases: [AgentPhase], probe: Bool = false, begin: Bool = false) throws -> AgentPhaseMachine {
         var m = AgentPhaseMachine(deadlines: d, since: t0)
         for p in phases { _ = try m.observe(AgentStatus(p)) }
@@ -287,10 +289,10 @@ private func testPhaseMachine(_ t: Harness) {
         t.check("probe is not allowed after begin", !begun.mayProbe)
 
         // Deadlines.
-        t.accepts("ready inside its deadline") { try fresh.checkDeadlines(now: t0.addingTimeInterval(599)) }
-        t.check("ready missed is timeout", (try? fresh.checkDeadlines(now: t0.addingTimeInterval(601))) == nil)
-        t.accepts("once ready, the ready deadline is spent") { try ready.checkDeadlines(now: t0.addingTimeInterval(10_000)) }
-        t.check("begin without running in 120 s is timeout", (try? s2.checkDeadlines(now: t0.addingTimeInterval(121))) == nil)
+        t.accepts("ready inside its deadline") { try fresh.checkDeadlines(now: t0 + 599) }
+        t.check("ready missed is timeout", (try? fresh.checkDeadlines(now: t0 + 601)) == nil)
+        t.accepts("once ready, the ready deadline is spent") { try ready.checkDeadlines(now: t0 + 10_000) }
+        t.check("begin without running in 120 s is timeout", (try? s2.checkDeadlines(now: t0 + 121)) == nil)
         let guestBegin = HandoffDeadline.untilStarted
             + Double(updatesOffWrites().count) * (UpdatePolicy.writeTimeout + Checks.readerGrace)
         t.check("the guest's hand-off counts its three launchctl runs",
@@ -298,7 +300,7 @@ private func testPhaseMachine(_ t: Harness) {
                     + HandoffDeadline.connect + HandoffDeadline.config + HandoffDeadline.started)
         t.check("the default started deadline outlasts the guest's Software Update writes and hand-off",
                 AgentDeadlines().started > guestBegin, "\(guestBegin)")
-        t.accepts("begin then running in time") { try running.checkDeadlines(now: t0.addingTimeInterval(10_000)) }
+        t.accepts("begin then running in time") { try running.checkDeadlines(now: t0 + 10_000) }
     } catch {
         t.check("phase machine fixtures", false, "\(error)")
     }
@@ -381,7 +383,7 @@ private func testStreamFrameReader(_ t: Harness) {
     }
     defer { close(a); close(b) }
     setNonBlocking(a)
-    let deadline = { Date().addingTimeInterval(2) }
+    let deadline = { MonotonicTime.now() + 2 }
     let one = line(#"{"a":1}"#), two = line(#"{"b":2}"#), three = line(#"{"c":3}"#)
     let all = one + two + three
     _ = all.withUnsafeBytes { write(b, $0.baseAddress, $0.count) }
@@ -411,6 +413,10 @@ private func testStreamFrameReader(_ t: Harness) {
 
 private let fastDeadlines = AgentDeadlines(ready: 5, reply: 0.5, started: 2, poll: 0.05, lockWait: 0.4)
 
+/// For a case that expects a violation other than `timeout`: the deadlines are far past any
+/// scheduler delay, so only the event under test can end the walk, and it ends on that event.
+private let wideDeadlines = AgentDeadlines(ready: 30, reply: 30, started: 30, poll: 0.05, lockWait: 0.4)
+
 private func socketPair() -> (Int32, Int32)? {
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return nil }
@@ -419,8 +425,8 @@ private func socketPair() -> (Int32, Int32)? {
 
 /// Poll until `ok` holds, for up to `seconds`.
 private func eventually(_ seconds: Double = 3, _ ok: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
+    let deadline = MonotonicTime.now() + seconds
+    while MonotonicTime.now() < deadline {
         if ok() { return true }
         usleep(20_000)
     }
@@ -477,6 +483,33 @@ private func testAgentChannel(_ t: Harness) {
     usleep(150_000)
     close(host)
     close(guest)
+}
+
+/// The child's violation report (rejifald/faber#83): the code and an LF, replacing whatever is at the path and
+/// never written through a symlink; nothing without a place to report to.
+@MainActor
+private func testViolationReport(_ t: Harness, _ scratch: Scratch) {
+    do {
+        let dir = try scratch.dir("violation-report")
+        let report = dir.appendingPathComponent(agentViolationFileName(slot: 3))
+        t.check("the report sits beside the slot's socket", report.lastPathComponent == "slot-3.violation")
+        ChildStatus().recordViolation(.timeout)  // no report location: nothing written, nothing thrown
+        let target = try scratch.write(dir.appendingPathComponent("target"), Data("keep".utf8))
+        guard symlink(target.path, report.path) == 0 else { throw Failure("symlink: \(errnoText(errno))") }
+        let status = ChildStatus()
+        status.reportViolations(to: report)
+        status.recordViolation(.connectionLost)
+        var st = stat()
+        t.check("a symlink at the report's path is replaced, not followed",
+                lstat(report.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG
+                    && (try? String(contentsOf: target, encoding: .utf8)) == "keep")
+        t.check("the report is the code and an LF", (try? Data(contentsOf: report)) == Data("connection_lost\n".utf8))
+        t.check("the report is this account's alone", st.st_mode & 0o777 == 0o600, String(st.st_mode & 0o777, radix: 8))
+        status.recordViolation(.timeout)
+        t.check("a later report replaces the earlier", (try? Data(contentsOf: report)) == Data("timeout\n".utf8))
+    } catch {
+        t.check("violation report fixtures", false, "\(error)")
+    }
 }
 
 /// A runner that exits without ever taking a job is not a job that finished: the channel asks
@@ -540,9 +573,98 @@ private func scripted(_ fd: Int32, hello: String? = nil, _ script: @escaping @Se
 
 private func ready(_ id: UInt32) -> [UInt8] { line(#"{"id":\#(id),"reply":{"status":{"phase":"ready"}}}"#) }
 
+private func running(_ id: UInt32) -> [UInt8] { line(#"{"id":\#(id),"reply":{"status":{"phase":"running"}}}"#) }
+private func exited(_ id: UInt32) -> [UInt8] {
+    line(#"{"id":\#(id),"reply":{"status":{"phase":"exited","exit_code":0,"job":"started"}}}"#)
+}
+
+/// Issue #83: once a job has begun, a `status` reply later than `reply` is waited for, up to
+/// `statusSilence`, and the VM is not stopped for it. An agent silent past `statusSilence` is
+/// still `timeout`, and before `begin` a late reply is `timeout` at `reply`, as it always was.
 @MainActor
-private func testAgentViolations(_ t: Harness) {
-    func run(_ name: String, want: AgentViolation, deadlines: AgentDeadlines = fastDeadlines, hello: String? = nil,
+private func testAgentStatusSilence(_ t: Harness) {
+    // reply 0.3 s, silence 1.5 s; the slow answer takes 0.8 s, past one and inside the other.
+    let d = AgentDeadlines(ready: 5, reply: 0.3, started: 5, statusSilence: 1.5, poll: 0.05, lockWait: 0.4)
+    let slow: UInt32 = 800_000
+
+    /// Walk to begin, then answer statuses by `after(nAfterBegin, id)`. Returns the channel's
+    /// violation (nil when none was reported within `wait`) and whether the job finished.
+    func walk(_ name: String, wait: Double, after: @escaping @Sendable (Int, UInt32) -> [UInt8]?) -> (AgentViolation?, Bool) {
+        guard let (host, guest) = socketPair() else {
+            t.check("\(name): socketpair", false)
+            return (nil, false)
+        }
+        let violation = Box<AgentViolation?>(nil)
+        let begun = Box(-1)
+        let status = ChildStatus()
+        _ = status.move(from: .starting, to: .booting)
+        scripted(guest) { n, f in
+            switch f.request {
+            case .probe: return line(#"{"id":\#(f.id),"reply":{"probed":{"sent":3}}}"#)
+            case .begin:
+                begun.set(n)
+                return line(#"{"id":\#(f.id),"reply":{"accepted":{}}}"#)
+            default:
+                if begun.get < 0 { return ready(f.id) }
+                return after(n - begun.get, f.id)
+            }
+        }
+        let channel = AgentChannel(status: status, probeTarget: "192.168.64.1", deadlines: d) { violation.set($0) }
+        channel.start()
+        channel.connect(fd: host, owner: nil)
+        _ = eventually { status.state == .ready }
+        t.accepts("\(name): probe") { try channel.sendProbe() }
+        _ = status.move(from: .ready, to: .probeSent)
+        t.accepts("\(name): begin") { try channel.begin(jitConfig: JitConfig(secret)) }
+        _ = status.move(from: .probeSent, to: .inService)
+        let finished = eventually(wait) { violation.get != nil || status.state == .jobFinished }
+            && status.state == .jobFinished
+        let seen = violation.get
+        status.set(.stopping)
+        usleep(150_000)
+        close(host)
+        close(guest)
+        return (seen, finished)
+    }
+
+    // Late answers mid-job, each inside the bound: the job runs to its end.
+    let (late, finished) = walk("late status in service", wait: 6) { k, id in
+        if k <= 2 { return running(id) }
+        if k <= 5 { usleep(slow); return running(id) }
+        return exited(id)
+    }
+    t.check("a status answered past reply, inside statusSilence, in service is no violation",
+            late == nil, "\(String(describing: late))")
+    t.check("the job with late answers still finishes", finished)
+
+    // An agent that falls silent mid-job is still stopped, as timeout.
+    let started = MonotonicTime.now()
+    let (silent, _) = walk("silent in service", wait: 4) { k, id in k <= 2 ? running(id) : nil }
+    t.check("an agent silent past statusSilence in service is timeout", silent == .timeout, "\(String(describing: silent))")
+    t.check("…and not before statusSilence", MonotonicTime.now().seconds(since: started) >= d.statusSilence)
+
+    // Before begin, a late status is timeout at `reply`, unchanged.
+    guard let (host, guest) = socketPair() else { return t.check("socketpair", false) }
+    let violation = Box<AgentViolation?>(nil)
+    let status = ChildStatus()
+    _ = status.move(from: .starting, to: .booting)
+    scripted(guest) { n, f in
+        if n >= 2 { usleep(slow) }
+        return ready(f.id)
+    }
+    let channel = AgentChannel(status: status, probeTarget: "192.168.64.1", deadlines: d) { violation.set($0) }
+    channel.start()
+    channel.connect(fd: host, owner: nil)
+    t.check("a status answered past reply before begin is timeout", eventually { violation.get != nil } && violation.get == .timeout,
+            "\(String(describing: violation.get))")
+    usleep(100_000)
+    close(host)
+    close(guest)
+}
+
+@MainActor
+private func testAgentViolations(_ t: Harness, _ scratch: Scratch) {
+    func run(_ name: String, want: AgentViolation, deadlines: AgentDeadlines = wideDeadlines, hello: String? = nil,
              drive: ((AgentChannel) -> Void)? = nil, closeGuest: Bool = false,
              _ script: @escaping @Sendable (Int, AgentRequestFrame) -> [UInt8]?) {
         guard let (host, guest) = socketPair() else {
@@ -553,6 +675,8 @@ private func testAgentViolations(_ t: Harness) {
         let calls = Box(0)
         let status = ChildStatus()
         _ = status.move(from: .starting, to: .booting)
+        let report = scratch.url.appendingPathComponent("violation-\(UUID().uuidString)")
+        status.reportViolations(to: report)
         scripted(guest, hello: hello, script)
         let channel = AgentChannel(status: status, probeTarget: "192.168.64.1", deadlines: deadlines) {
             violation.set($0)
@@ -561,14 +685,20 @@ private func testAgentViolations(_ t: Harness) {
         channel.start()
         channel.connect(fd: host, owner: nil)
         if closeGuest {
-            usleep(100_000)
+            // Shut the guest only once the fake has answered its first status: an event, not a sleep.
+            t.check("\(name): the channel reached ready before the close", eventually(20) { channel.status.state == .ready })
             shutdown(guest, SHUT_RDWR)
         }
         drive?(channel)
-        let seen = eventually { violation.get != nil }
+        let seen = eventually(20) { violation.get != nil }
         t.check("\(name): \(want.rawValue)", seen && violation.get == want, "\(String(describing: violation.get))")
         usleep(100_000)
         t.check("\(name): reported once, and polling stopped", calls.get == 1 && channel.hasFailed)
+        // The code the supervisor reads at the child's exit 5 (rejifald/faber#83), and takes as this one.
+        let reported = (try? Data(contentsOf: report)).map(Array.init)
+        t.check("\(name): the report the supervisor reads says \(want.rawValue)",
+                agentViolationForExit(reason: .agentError, exitCode: 5, reported: reported) == want,
+                reported.map { String(decoding: $0, as: UTF8.self).debugDescription } ?? "no report")
         close(host)
         close(guest)
     }
@@ -583,10 +713,16 @@ private func testAgentViolations(_ t: Harness) {
         n == 1 ? ready(f.id) : line(#"{"id":\#(f.id),"reply":{"status":{"phase":"waiting_console"}}}"#)
     }
     run("failed", want: .startFailed) { _, f in line(#"{"id":\#(f.id),"reply":{"status":{"phase":"failed"}}}"#) }
-    run("a silent agent", want: .timeout) { _, _ in nil }
+    run("a silent agent", want: .timeout, deadlines: fastDeadlines) { _, _ in nil }
     run("two replies to one request", want: .unasked) { _, f in ready(f.id) + ready(f.id) }
     run("a reply with a trailing byte", want: .unasked) { _, f in ready(f.id) + [0x7B] }
     run("a closed connection", want: .connectionLost, closeGuest: true) { _, f in ready(f.id) }
+    // The old flake, made deterministic: the fake answers its first status 0.8 s late, past the
+    // 0.5 s `reply` the case used to run under, and the close still reads as a lost connection.
+    run("a closed connection after a slow answer", want: .connectionLost, closeGuest: true) { n, f in
+        if n == 1 { usleep(800_000) }
+        return ready(f.id)
+    }
     run("never ready", want: .timeout, deadlines: AgentDeadlines(ready: 0.3, reply: 0.5, started: 2, poll: 0.05, lockWait: 0.4)) { _, f in
         line(#"{"id":\#(f.id),"reply":{"status":{"phase":"waiting_console"}}}"#)
     }
@@ -708,7 +844,7 @@ private func testHandoffGate(_ t: Harness, _ scratch: Scratch) {
             setNonBlocking(listener)
             let client = try connectUnix(path, timeoutSeconds: 2)
             do {
-                let conn = try acceptHandoff(listener, runnerUID: runnerUID, until: Date().addingTimeInterval(0.5))
+                let conn = try acceptHandoff(listener, runnerUID: runnerUID, until: .now() + 0.5)
                 t.check(name, admitted)
                 close(conn)
             } catch {

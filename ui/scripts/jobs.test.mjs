@@ -82,3 +82,33 @@ test('viewOf routes /jobs, and anything unknown to overview', () => {
   assert.equal(dash.viewOf('/jobs'), 'jobs');
   assert.equal(dash.viewOf('/settings'), 'overview');
 });
+
+test('a repo figure no run measured says "not measured", and a partial one says how many runs it covers', () => {
+  const none = { median: null, p90: null, runs: 0 };
+  assert.equal(j.coverage(none, 20), null, 'nothing measured has no coverage line: the figure says not measured');
+  assert.equal(j.coverage({ median: 1, p90: 2, runs: 20 }, 20), null);
+  assert.equal(j.coverage({ median: 1, p90: 2, runs: 18 }, 20), 'measured in 18 of 20 runs');
+  assert.equal(j.fmtCount(none), NM);
+  assert.equal(j.fmtCount({ median: 0, p90: 0, runs: 2 }), '0');
+  assert.equal(j.fmtSpread(none, j.fmtMs), NM);
+});
+
+test('jobsWeek has one flagged repo, a profiling one left unflagged, and a repo whose runs name no workflow run', () => {
+  const byRepo = Object.fromEntries(fx.jobsWeek.repos.map((r) => [r.repo, r]));
+  assert.deepEqual(
+    fx.jobsWeek.repos.filter((r) => r.flagged).map((r) => r.repo),
+    ['acme/api'],
+  );
+  assert.ok(byRepo['acme/api'].wait.median > byRepo['acme/api'].run_time.median);
+  const profiling = byRepo['owner/demo'];
+  assert.ok(profiling.profiling && !profiling.flagged && profiling.wait.median > profiling.run_time.median);
+  assert.equal(byRepo['acme/mobile'].jobs_per_run.median, null);
+  assert.equal(byRepo['acme/mobile'].unnamed_runs, byRepo['acme/mobile'].runs);
+  assert.deepEqual(fx.jobsEmpty.repos, []);
+});
+
+test('a repo with no named gate says "no wait" only when it did not wait, and "not measured" when it did', () => {
+  assert.equal(j.noGateText({ median: 0, p90: 0, runs: 12 }), 'no wait');
+  assert.equal(j.noGateText({ median: 60_000, p90: 420_000, runs: 31 }), NM, 'a wait with no gate named is not "no wait"');
+  assert.equal(j.noGateText({ median: null, p90: null, runs: 0 }), NM);
+});

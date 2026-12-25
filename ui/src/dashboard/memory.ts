@@ -105,6 +105,93 @@ export interface ClassView {
   note: string | null;
   /** The explanation shown in the class panel, one paragraph each. */
   explanation: string[];
+  /** What each `[autolimit] reserve` mode would debit for this class: max (the cap), p75, p90. */
+  reservations: Reservation[];
+}
+
+/** An `[autolimit] reserve` mode: `max` debits the cap, the others a percentile of the window. */
+export type ReserveMode = 'max' | 'p75' | 'p90';
+
+/** What one reserve mode would debit for a class, and how often runs outgrew it. */
+export interface Reservation {
+  mode: ReserveMode;
+  /** Runner plus dind, MiB. */
+  mib: number;
+  runnerMib: number;
+  dindMib: number;
+  /** A percentile mode whose figure is the cap: it is not a learned number, `why` says what holds it there. */
+  atCap: boolean;
+  /** Why a percentile figure equals the cap: "pinned", "an OOM in the window", "12 of 20 runs", "peaks reach it". */
+  why: string | null;
+  /** The mode admission debits now. */
+  inForce: boolean;
+  /** Runs it was judged against and how many outgrew it. For max: the runs in the window and the OOM kills at the cap. */
+  runs: number;
+  outgrew: number;
+}
+
+/**
+ * The three reservations side by side (ADR-0033, ADR-0066). A percentile figure equal to the cap
+ * says why, never reading as learned: the class is pinned, its window holds an OOM, or the window
+ * is still filling (`12 of 20 runs`; `12 runs` from a daemon that does not send its window). A
+ * mode the daemon does not send (an older one) is left out.
+ */
+function reservationsOf(c: ClassCap, inForce: string | undefined, window: number | undefined): Reservation[] {
+  const runnerWin = (c.peaks_runner_mib ?? []).length || Math.min(c.samples, window ?? c.samples);
+  const kills = (c.censored_runner ?? []).filter(Boolean).length + (c.censored_dind ?? []).filter(Boolean).length;
+  const capMib = c.runner_mib + c.dind_mib;
+  const why = (): string => {
+    if (c.pinned) return 'pinned';
+    if ((c.censored_runner ?? []).some(Boolean) || (c.censored_dind ?? []).some(Boolean)) return 'an OOM in the window';
+    if (window === undefined) return `${runnerWin} runs`;
+    if (runnerWin < window) return `${runnerWin} of ${window} runs`;
+    return 'peaks reach it';
+  };
+  const mode = inForce ?? 'max';
+  const out: Reservation[] = [
+    { mode: 'max', mib: capMib, runnerMib: c.runner_mib, dindMib: c.dind_mib, atCap: false, why: null, inForce: mode === 'max', runs: runnerWin, outgrew: kills },
+  ];
+  const pct = (m: 'p75' | 'p90', runner?: number, dind?: number, runs?: number, trips?: number) => {
+    if (runner === undefined || dind === undefined) return;
+    const atCap = runner + dind >= capMib;
+    out.push({ mode: m, mib: runner + dind, runnerMib: runner, dindMib: dind, atCap, why: atCap ? why() : null, inForce: mode === m, runs: runs ?? 0, outgrew: trips ?? 0 });
+  };
+  pct('p75', c.reserve_p75_runner_mib, c.reserve_p75_dind_mib, c.p75_runs, c.p75_trips);
+  pct('p90', c.reserve_p90_runner_mib, c.reserve_p90_dind_mib, c.p90_runs, c.p90_trips);
+  return out;
+}
+
+/** A reservation's figure as text: "1.5G", or "= cap" for a percentile the cap holds. */
+export function reservationValue(r: Reservation): string {
+  return r.atCap ? '= cap' : `${gibText(r.mib)}G`;
+}
+
+/** The reading under a reservation: how often runs outgrew it, or why it is the cap. */
+export function reservationNote(r: Reservation): string {
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  if (r.mode === 'max') {
+    if (r.runs === 0) return 'no runs yet';
+    return r.outgrew === 0 ? `no OOM kill in the last ${plural(r.runs, 'run', 'runs')}` : `${plural(r.outgrew, 'OOM kill', 'OOM kills')} in the last ${plural(r.runs, 'run', 'runs')}`;
+  }
+  if (r.atCap) {
+    if (r.why === 'peaks reach it') return 'the typical peak reaches the cap';
+    if (r.why === 'pinned' || r.why === 'an OOM in the window') return r.why;
+    return `window ${r.why}`;
+  }
+  return r.runs === 0 ? 'not outgrown yet, no runs judged' : `outgrown by ${r.outgrew} of ${plural(r.runs, 'run', 'runs')}`;
+}
+
+/**
+ * The budget-level figures for Memory's rail, beside what is debited now: what the running jobs
+ * would hold under each percentile mode that is not in force. The max total is not in
+ * `/api/state`, so a host debiting p75 shows only p90 beside it. Empty from an older daemon.
+ */
+export function reserveAlternatives(budget: Budget): Array<{ mode: 'p75' | 'p90'; mib: number }> {
+  const inForce = budget.reserve?.in_force ?? budget.reserve?.mode ?? 'max';
+  const out: Array<{ mode: 'p75' | 'p90'; mib: number }> = [];
+  if (inForce !== 'p75' && budget.reserved_p75_mib !== undefined) out.push({ mode: 'p75', mib: budget.reserved_p75_mib });
+  if (inForce !== 'p90' && budget.reserved_p90_mib !== undefined) out.push({ mode: 'p90', mib: budget.reserved_p90_mib });
+  return out;
 }
 
 /** A class key is `repo::workflow_id::job_name` (src/limiter.rs `class_key`); `|` is read too. */
@@ -203,6 +290,7 @@ export function classViews(state: DaemonState, now: number): ClassView[] {
       recentCensored: runnerCensored.slice(-RECENT_RUNS),
       note: warned ? 'Auto-learn paused, needs a pin' : bimodal ? 'Bimodal, warm and cold peaks' : learning ? 'New class, still learning' : null,
       explanation,
+      reservations: reservationsOf(c, budget.reserve?.in_force ?? budget.reserve?.mode, budget.window),
     };
   });
 }

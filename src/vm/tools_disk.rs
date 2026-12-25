@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use super::job::VmJobs;
 use super::proto::{ImageName, MAX_NAME_LEN};
 use crate::github::{Github, GithubError};
 use crate::runner::{asset_url, transport_detail, PLATFORM};
@@ -403,53 +404,17 @@ impl Download for ReqwestDownload {
     }
 }
 
-/// The production [`DiskBuilder`]: `hdiutil` on macOS.
-///
-/// `-format UDTO` writes a raw (DVD/CD-master) image, which Virtualization.framework
-/// attaches as a block device directly; the compressed and sparse formats it
-/// cannot. `hdiutil` appends `.cdr` to the name it is given, so the output is
-/// renamed onto `out` afterwards. On Linux there is no `hdiutil` and the build
+/// The production [`DiskBuilder`]: `hdiutil` on macOS, through
+/// [`super::hfs_volume::build_volume`], which writes a raw GPT/HFS+ image that
+/// Virtualization.framework attaches as a block device directly (the compressed
+/// and sparse formats it cannot). On Linux there is no `hdiutil` and the build
 /// fails at run time, which is the right answer: there are no macOS VMs there.
 pub struct Hdiutil;
 
-/// The `hdiutil` output base and the `.cdr` file it writes for `out`.
-///
-/// `out` is `<name>.img`; `hdiutil` is given `<name>` and appends `.cdr`. The
-/// name contains dots (`runner-2.330.0-agent-0.4.0-…`), so the `.cdr` path is
-/// built by appending, never with `with_extension`, which would replace the
-/// final dotted segment.
-fn hdiutil_paths(out: &Path) -> (PathBuf, PathBuf) {
-    let base = out.with_extension("");
-    let mut cdr = base.clone().into_os_string();
-    cdr.push(".cdr");
-    (base, PathBuf::from(cdr))
-}
-
 impl DiskBuilder for Hdiutil {
     async fn build(&self, src_dir: &Path, out: &Path) -> anyhow::Result<()> {
-        build_volume(src_dir, out, VOLUME_NAME).await
+        super::hfs_volume::build_volume(src_dir, out, VOLUME_NAME).await
     }
-}
-
-/// A raw HFS+ image of `src_dir`'s contents at exactly `out` (`<name>.img`), its
-/// volume named `volname`. The runner's tools disk is the one volume faber's
-/// guests mount by that name; the golden build's setup disk is another
-/// (ADR-0049). The child is killed if this future is dropped.
-pub async fn build_volume(src_dir: &Path, out: &Path, volname: &str) -> anyhow::Result<()> {
-    let (base, cdr) = hdiutil_paths(out);
-    let status = tokio::process::Command::new("/usr/bin/hdiutil")
-        .kill_on_drop(true)
-        .arg("create")
-        .arg("-quiet")
-        .arg("-srcfolder")
-        .arg(src_dir)
-        .args(["-volname", volname, "-fs", "HFS+", "-format", "UDTO", "-ov"])
-        .arg(&base)
-        .status()
-        .await?;
-    anyhow::ensure!(status.success(), "hdiutil exited with {status}");
-    tokio::fs::rename(&cdr, out).await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -584,12 +549,45 @@ fn agent_version_for_name(v: &str) -> Result<String, ToolsDiskError> {
         .collect()
 }
 
+/// The layout version of the disk this daemon builds, carried in every
+/// [`disk_name`] as its `-l{N}` suffix.
+///
+/// **Bump it whenever the build changes what the disk holds**: a file added,
+/// removed or renamed, a file's or the root's mode, or the shape of
+/// `manifest.json` ([`Manifest`]'s fields). Anything `ToolsDiskCache::build`
+/// or `guest_readable` writes differently counts. The agent's and the
+/// runner's own bytes do not: the name already follows both. A disk built to
+/// another layout then has another name, so it can never be picked by name and
+/// is simply a miss: this daemon builds its own beside it.
+///
+/// The marker deliberately does not record the layout, so its shape stays the
+/// one every older daemon wrote, and [`ToolsDiskCache::evict`] (run by the
+/// janitor through [`evict_idle`]) still reads the markers beside disks a bump
+/// orphans: they age out after the idle window like any unused disk.
+/// `the_disk_is_built_from_a_tree_runner_can_read` pins the current layout's
+/// files, modes and manifest fields to this value; when it fails, bump this
+/// and update the test, never the test alone.
+pub const TOOLS_DISK_LAYOUT: u32 = 1;
+
 /// The cache name for this pair: `runner-{rv}-agent-{av}-{8 hex of the agent's
-/// SHA-256}`. The same inputs always give the same name; a rebuilt agent under an
-/// unchanged version gives a different one, so a stale disk is never reused.
+/// SHA-256}-l{layout}`, at [`TOOLS_DISK_LAYOUT`]. The same inputs always give
+/// the same name; a rebuilt agent under an unchanged version, or a disk built to
+/// another layout, gives a different one, so a stale disk is never reused.
 pub fn disk_name(runner: &RunnerVersion, agent: &AgentInput) -> Result<ImageName, ToolsDiskError> {
+    disk_name_at(TOOLS_DISK_LAYOUT, runner, agent)
+}
+
+/// [`disk_name`] at layout version `layout`.
+fn disk_name_at(
+    layout: u32,
+    runner: &RunnerVersion,
+    agent: &AgentInput,
+) -> Result<ImageName, ToolsDiskError> {
     let av = agent_version_for_name(&agent.version)?;
-    let name = format!("runner-{runner}-agent-{av}-{}", &hex(&agent.sha256)[..8]);
+    let name = format!(
+        "runner-{runner}-agent-{av}-{}-l{layout}",
+        &hex(&agent.sha256)[..8]
+    );
     if name.len() > MAX_NAME_LEN {
         return Err(ToolsDiskError::Name(
             "the name is longer than the protocol allows",
@@ -652,16 +650,16 @@ pub fn check_not_writable_by_others(path: &Path) -> Result<(), ToolsDiskError> {
     Ok(())
 }
 
-/// Make the staged tree what `runner` in the guest can use. `hdiutil create
-/// -srcfolder`, run as `_faber`, stamps `_faber`'s uid and gid on every file and
-/// gives the volume's root the source folder's own mode, and the guest's
-/// bootstrap mounts it with owners honoured. So `runner`, another uid in another
-/// directory, gets only the "other" bits: the root must be searchable and every
-/// file readable by other, whatever the daemon's umask (027) left. Before this,
-/// the root was 0700 and the tarball and manifest 0640, so launchd could not even
-/// run `runner-exec` from the disk: the hand-off waits 60 s for it to connect,
-/// which matches the `start_failed` about a minute in that the first macOS jobs
-/// showed.
+/// Make the staged tree what `runner` in the guest can use. The build
+/// ([`super::hfs_volume`]), run as `_faber`, copies every file in as
+/// `_faber`'s, with its own mode, and gives the volume's root the source
+/// folder's mode, and the guest's bootstrap mounts it with owners honoured. So
+/// `runner`, another uid in another directory, gets only the "other" bits: the
+/// root must be searchable and every file readable by other, whatever the
+/// daemon's umask (027) left. Before this, the root was 0700 and the tarball and
+/// manifest 0640, so launchd could not even run `runner-exec` from the disk:
+/// the hand-off waits 60 s for it to connect, which matches the `start_failed`
+/// about a minute in that the first macOS jobs showed.
 /// The staging directory above `src` stays 0700 on the host.
 fn guest_readable(src: &Path, tarball: &str) -> std::io::Result<()> {
     set_mode(src, 0o755)?;
@@ -728,6 +726,9 @@ pub struct ToolsDiskCache {
     /// Serializes builds and eviction, so two jobs never build the same disk
     /// twice and eviction never removes one mid-build.
     build_lock: Mutex<()>,
+    /// The layout version this cache names its disks at: always
+    /// [`TOOLS_DISK_LAYOUT`] outside tests.
+    layout: u32,
 }
 
 impl ToolsDiskCache {
@@ -735,6 +736,16 @@ impl ToolsDiskCache {
         Self {
             root,
             build_lock: Mutex::new(()),
+            layout: TOOLS_DISK_LAYOUT,
+        }
+    }
+
+    /// A cache as a daemon at layout version `layout` would see it.
+    #[cfg(test)]
+    fn at_layout(root: PathBuf, layout: u32) -> Self {
+        Self {
+            layout,
+            ..Self::new(root)
         }
     }
 
@@ -763,7 +774,7 @@ impl ToolsDiskCache {
         runner: &RunnerVersion,
         agent: &AgentInput,
     ) -> Result<ImageName, ToolsDiskError> {
-        let name = disk_name(runner, agent)?;
+        let name = disk_name_at(self.layout, runner, agent)?;
         if let Some(hit) = self.hit(&name, runner, agent)? {
             return Ok(hit);
         }
@@ -987,6 +998,22 @@ impl ToolsDiskCache {
     }
 }
 
+/// The janitor's pass over `cache`: [`ToolsDiskCache::evict`] every disk idle for
+/// `max_idle` that no live macOS VM job in `jobs` boots with. Evicts nothing, and
+/// says so with an empty list, when `jobs` cannot name every live job's disk
+/// ([`VmJobs::tools_in_use`]): a disk a job is about to boot from must never go.
+pub async fn evict_idle(
+    cache: &ToolsDiskCache,
+    jobs: &VmJobs,
+    now: SystemTime,
+    max_idle: Duration,
+) -> Vec<ImageName> {
+    let Some(in_use) = jobs.tools_in_use() else {
+        return Vec::new();
+    };
+    cache.evict(&in_use, now, max_idle).await
+}
+
 // ---------------------------------------------------------------------------
 // One job's disk
 // ---------------------------------------------------------------------------
@@ -1079,6 +1106,8 @@ fn reap_stale_staging(staging_root: &Path, now: SystemTime) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::job::VmStep;
+    use super::super::proto::{ClaimId, Slot};
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -1418,25 +1447,43 @@ mod tests {
         assert_eq!(n, disk_name(&v("2.330.0"), &a2).unwrap());
         assert_ne!(n, disk_name(&v("2.330.0"), &b).unwrap());
         let expected = format!(
-            "runner-2.330.0-agent-0.4.0-{}",
+            "runner-2.330.0-agent-0.4.0-{}-l{TOOLS_DISK_LAYOUT}",
             &hex(&sha(b"agent one"))[..8]
         );
         assert_eq!(n.as_str(), expected);
         assert!(ImageName::try_from(n.as_str()).is_ok());
     }
 
+    /// Two builds that differ only in layout version never share a name, so a
+    /// disk built to one layout can never be picked by a daemon at another.
     #[test]
-    fn the_hdiutil_cdr_path_appends_to_the_dotted_name() {
-        let out = Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234.img");
-        let (base, cdr) = hdiutil_paths(out);
+    fn the_name_follows_the_layout_version() {
+        let tmp = TempDir::new();
+        let a = agent(tmp.path(), "0.4.0", b"agent");
+        let now = disk_name(&v("2.330.0"), &a).unwrap();
         assert_eq!(
-            base,
-            Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234")
+            now,
+            disk_name_at(TOOLS_DISK_LAYOUT, &v("2.330.0"), &a).unwrap()
         );
-        assert_eq!(
-            cdr,
-            Path::new("/var/cache/runner-2.330.0-agent-0.4.0-abcd1234.cdr")
-        );
+        let next = disk_name_at(TOOLS_DISK_LAYOUT + 1, &v("2.330.0"), &a).unwrap();
+        assert_ne!(now, next);
+        // Nor does either collide with the names daemons before layouts wrote.
+        let unversioned = format!("runner-2.330.0-agent-0.4.0-{}", &hex(&sha(b"agent"))[..8]);
+        assert_ne!(now.as_str(), unversioned);
+        assert_ne!(next.as_str(), unversioned);
+    }
+
+    /// The longest runner and agent versions the tests use still fit the
+    /// protocol's name limit with the layout suffix, at any layout a `u32` holds.
+    #[test]
+    fn the_versioned_name_fits_the_protocol() {
+        let tmp = TempDir::new();
+        let a = agent(tmp.path(), "0.4.0+gabc1234", b"a");
+        for layout in [TOOLS_DISK_LAYOUT, u32::MAX] {
+            let n = disk_name_at(layout, &v("2.330.0"), &a).unwrap();
+            assert!(n.as_str().len() <= MAX_NAME_LEN, "{n:?}");
+            assert!(n.as_str().ends_with(&format!("-l{layout}")));
+        }
     }
 
     #[test]
@@ -1521,6 +1568,70 @@ mod tests {
                 (MANIFEST_FILE.to_string(), 0o444),
             ]
         );
+        // The files and modes above, and the manifest's fields below, are layout
+        // 1. If either has to change, the build changed what the disk holds:
+        // bump TOOLS_DISK_LAYOUT with it, then update both here.
+        let manifest = serde_json::to_value(Manifest {
+            runner_version: String::new(),
+            runner_sha256: String::new(),
+            agent_version: String::new(),
+            agent_sha256: String::new(),
+        })
+        .unwrap();
+        let mut fields: Vec<_> = manifest.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "agent_sha256",
+                "agent_version",
+                "runner_sha256",
+                "runner_version"
+            ]
+        );
+        assert_eq!(
+            TOOLS_DISK_LAYOUT, 1,
+            "the layout changed: update the files, modes and fields this test pins"
+        );
+    }
+
+    /// A disk an older (or newer) daemon built to another layout is a miss: never
+    /// reused, never an error, and left for eviction to age out.
+    #[tokio::test]
+    async fn an_entry_at_another_layout_is_a_miss_not_an_error() {
+        let tmp = TempDir::new();
+        let root = tmp.path().join("tools-disks");
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let ag = agent(tmp.path(), "0.4.0", b"agent");
+        let old = ToolsDiskCache::at_layout(root.clone(), TOOLS_DISK_LAYOUT + 1)
+            .ensure(&src, &builder, &v("2.330.0"), &ag)
+            .await
+            .unwrap();
+
+        let cache = ToolsDiskCache::new(root);
+        let now = cache
+            .ensure(&src, &builder, &v("2.330.0"), &ag)
+            .await
+            .unwrap();
+        assert_ne!(now, old, "the other layout's disk is never picked");
+        assert_eq!(builder.calls.load(Ordering::Relaxed), 2, "a miss builds");
+        assert_eq!(
+            now,
+            cache
+                .ensure(&src, &builder, &v("2.330.0"), &ag)
+                .await
+                .unwrap()
+        );
+        assert_eq!(builder.calls.load(Ordering::Relaxed), 2, "and then hits");
+
+        // The orphan is still faber's to evict once idle; this layout's disk, in
+        // use, stays.
+        let in_use = HashSet::from([now.clone()]);
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        let evicted = cache.evict(&in_use, later, Duration::from_secs(60)).await;
+        assert_eq!(evicted, vec![old.clone()]);
+        assert!(cache.image_path(now.as_str()).exists());
+        assert!(!cache.image_path(old.as_str()).exists());
     }
 
     // --- one job's disk (#260) ---
@@ -1553,7 +1664,7 @@ mod tests {
         .await
         .unwrap();
         let want = format!(
-            "runner-2.330.0-agent-0.4.0.gabc1234-{}",
+            "runner-2.330.0-agent-0.4.0.gabc1234-{}-l{TOOLS_DISK_LAYOUT}",
             &hex(&sha(b"the installed agent"))[..8]
         );
         assert_eq!(name.as_str(), want, "derived, never configured");
@@ -1841,5 +1952,67 @@ mod tests {
             )
             .await;
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_janitor_pass_keeps_what_a_live_job_names_and_evicts_the_rest() {
+        let tmp = TempDir::new();
+        let cache = ToolsDiskCache::new(tmp.path().join("tools-disks"));
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let a = tmp.path();
+        let old = cache
+            .ensure(&src, &builder, &v("2.330.0"), &agent(a, "0.4.0", b"old"))
+            .await
+            .unwrap();
+        let live = cache
+            .ensure(&src, &builder, &v("2.330.0"), &agent(a, "0.4.0", b"live"))
+            .await
+            .unwrap();
+        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        let idle = Duration::from_secs(3600);
+
+        let jobs = VmJobs::default();
+        let claim = ClaimId::try_from("faber-1-2").unwrap();
+        jobs.lease_for(&claim, 0, Some(&live)).unwrap();
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![old]);
+        assert!(cache.image_path(live.as_str()).exists());
+
+        // The job ends: its disk is no longer named, so the next pass takes it.
+        jobs.settle(&claim);
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![live]);
+    }
+
+    #[tokio::test]
+    async fn the_janitor_pass_evicts_nothing_it_cannot_account_for() {
+        let tmp = TempDir::new();
+        let cache = ToolsDiskCache::new(tmp.path().join("tools-disks"));
+        let (src, builder) = (FakeSource::honest(), FakeBuilder::default());
+        let disk = cache
+            .ensure(
+                &src,
+                &builder,
+                &v("2.330.0"),
+                &agent(tmp.path(), "0.4.0", b"x"),
+            )
+            .await
+            .unwrap();
+        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        let idle = Duration::from_secs(3600);
+
+        // Adoption has not answered: the VMs it will find are unnamed.
+        let jobs = VmJobs::default();
+        jobs.hold_for_adoption();
+        assert!(evict_idle(&cache, &jobs, later, idle).await.is_empty());
+
+        // Adopted: a job faber did not start boots with a disk it cannot name.
+        jobs.adoption_settled();
+        let claim = ClaimId::try_from("faber-1-3").unwrap();
+        assert!(jobs.adopt_live(&claim, Slot::try_from(0).unwrap(), VmStep::Running));
+        assert!(evict_idle(&cache, &jobs, later, idle).await.is_empty());
+        assert!(cache.image_path(disk.as_str()).exists());
+
+        // Once it is gone the set is known again and the idle disk goes.
+        jobs.settle(&claim);
+        assert_eq!(evict_idle(&cache, &jobs, later, idle).await, vec![disk]);
     }
 }

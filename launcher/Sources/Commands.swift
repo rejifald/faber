@@ -273,6 +273,7 @@ func validateCommand(_ args: [String]) throws -> Int32 {
 
 @MainActor
 func runCommand(_ args: [String]) throws -> Never {
+    logTimestamps()  // its output is the supervisor's log; nothing reads it
     say("faber_vm=\(faberVMVersion) protocol=\(launcherProtocol)")
     let prepared = try prepare(args, forRun: true)
     say(configLine(prepared.kind, prepared.options, prepared.config))

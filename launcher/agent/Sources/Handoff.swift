@@ -123,7 +123,7 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
 
     let conn: Int32
     do {
-        conn = try acceptHandoff(listener, runnerUID: uid, until: Date().addingTimeInterval(HandoffDeadline.connect))
+        conn = try acceptHandoff(listener, runnerUID: uid, until: .now() + HandoffDeadline.connect)
     } catch {
         // launchd's own words for the service: whether it ran, and how it ended.
         let svc = run([Guest.launchctl, "print", "gui/\(uid)/\(Guest.runnerLabel)"], HandoffDeadline.launchctl)
@@ -138,7 +138,7 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
     say("connect", true, "runner-exec connected as uid \(uid)")
 
     do {
-        try writeAll(conn, encodeHandoffConfig(jit), until: Date().addingTimeInterval(HandoffDeadline.config))
+        try writeAll(conn, encodeHandoffConfig(jit), until: .now() + HandoffDeadline.config)
     } catch {
         throw stop("config", "handing runner-exec the config: \(error)")
     }
@@ -146,8 +146,20 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
     say("config", true, "handed to runner-exec")
 
     let dir = home + "/" + Guest.runnerDirName
-    var deadline = Date().addingTimeInterval(HandoffDeadline.started)
-    var startedAt: Date?
+    followHandoffReports(conn, core, sink, home: home, uid: uid, dir: dir, tarball: tarball, readTail: readTail)
+}
+
+/// Root follows runner-exec's reports on `conn` into `core`, one console line each, until
+/// run.sh ends or the connection does. Once `started` has arrived, a later step or a second
+/// `started` is ignored: job code runs as runner from then on, and must not rewrite the lines
+/// root already wrote for it. `tarball` and `dir` name the objects of runner-exec's steps;
+/// `readTail` reads the runner's tail from `home` as `uid`.
+func followHandoffReports(_ conn: Int32, _ core: AgentCore, _ sink: DiagnosticSink, home: String, uid: uid_t,
+                          dir: String, tarball: String?, readTail: (String, uid_t) -> RunnerTailFacts) {
+    func say(_ step: String, _ ok: Bool, _ why: String) { sink.emit(handoffLine(step, ok: ok, why)) }
+
+    var deadline = MonotonicTime.now() + HandoffDeadline.started
+    var startedAt: MonotonicTime?
     // runner-exec streams its reports without waiting, so two can arrive in one read.
     var frames = StreamFrameReader()
     while true {
@@ -158,7 +170,7 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
             // Lost before the runner started: it never did. After: it ran, and its end is unknown.
             if let startedAt {
                 let tail = readTail(home, uid)
-                say("run", false, "the hand-off ended \(Int(Date().timeIntervalSince(startedAt)))s after run.sh started, "
+                say("run", false, "the hand-off ended \(Int(MonotonicTime.now().seconds(since: startedAt)))s after run.sh started, "
                     + "with no exit status; job=\(jobWord(tail.job))")
                 emitTail(tail, sink)
                 core.report(.exited(exitCode: nil, signal: nil, job: tail.job))
@@ -176,10 +188,10 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
             say(r.step.rawValue, r.ok, runnerStepWhy(r, tarball: tarball ?? "the runner tarball", dir: dir))
         case .started:
             guard startedAt == nil else { continue }
-            startedAt = Date()
+            startedAt = .now()
             say("run", true, "run.sh started in \(dir)")
             core.report(.running)
-            deadline = Date().addingTimeInterval(HandoffDeadline.job)
+            deadline = .now() + HandoffDeadline.job
         case .exited(let code, let signal, let reported):
             let how = code.map { "exit \($0)" } ?? signal.map { "signal \($0)" } ?? "an unknown status"
             if let startedAt {
@@ -188,7 +200,7 @@ func runHandoff(_ jit: JitConfig, _ core: AgentCore, _ sink: DiagnosticSink, run
                 let tail = readTail(home, uid)
                 let job = reported ?? tail.job
                 say("run", code == 0 && job != .notStarted,
-                    "run.sh ended with \(how) after \(Int(Date().timeIntervalSince(startedAt)))s; job=\(jobWord(job))")
+                    "run.sh ended with \(how) after \(Int(MonotonicTime.now().seconds(since: startedAt)))s; job=\(jobWord(job))")
                 emitTail(tail, sink)
                 core.report(.exited(exitCode: code, signal: signal, job: job))
             } else {
@@ -271,7 +283,7 @@ private func listenHandoff(uid: uid_t, gid: gid_t) throws -> Int32 {
 
 /// Accept the one connection from runner's uid before `deadline`. Any other peer is closed
 /// unread, and the wait goes on.
-func acceptHandoff(_ listener: Int32, runnerUID: uid_t, until deadline: Date) throws -> Int32 {
+func acceptHandoff(_ listener: Int32, runnerUID: uid_t, until deadline: MonotonicTime) throws -> Int32 {
     while true {
         guard try waitFor(listener, Int16(POLLIN), until: deadline) else { throw Failure("runner-exec never connected") }
         let conn = accept(listener, nil, nil)
@@ -321,12 +333,12 @@ func runnerExec() -> Int32 {
     }
     defer { close(conn) }
     func report(_ r: HandoffReport) {
-        if let bytes = try? encodeHandoffReport(r) { try? writeAll(conn, bytes, until: Date().addingTimeInterval(5)) }
+        if let bytes = try? encodeHandoffReport(r) { try? writeAll(conn, bytes, until: .now() + 5) }
     }
     let jit: JitConfig
     do {
         jit = try decodeHandoffConfig(readFrame(conn, cap: maxHandoffToRunner,
-                                                until: Date().addingTimeInterval(HandoffDeadline.config)))
+                                                until: .now() + HandoffDeadline.config))
     } catch {
         agentLog("runner-exec: reading the config: \(error)")
         report(.step(HandoffStepResult(step: .configRead, ok: false)))

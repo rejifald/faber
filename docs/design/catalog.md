@@ -52,8 +52,8 @@ How many stories show each entry. Counted per story file.
 | TooltipProvider | Kit | 5 |
 | AttentionCard | Blocks | 11 |
 | AttentionRow | Blocks | 12 |
-| BudgetRail | Blocks | 4 |
-| ClassDetail | Blocks | 8 |
+| BudgetRail | Blocks | 5 |
+| ClassDetail | Blocks | 9 |
 | CodeBlock | Blocks | 2 |
 | Command | Blocks | 7 |
 | CompactGroup | Blocks | 5 |
@@ -97,14 +97,14 @@ How many stories show each entry. Counted per story file.
 | VmSection | Blocks | 5 |
 | Activity | Screens | 7 |
 | Dashboard | Screens | 10 |
-| Jobs | Screens | 7 |
+| Jobs | Screens | 10 |
 | LimitsView | Screens | 10 |
 | Maintenance | Screens | 11 |
 | Memory | Screens | 9 |
-| Overview | Screens | 7 |
-| Popover | Screens | 45 |
-| PopoverFallback | Screens | 45 |
-| Settings | Screens | 56 |
+| Overview | Screens | 12 |
+| Popover | Screens | 49 |
+| PopoverFallback | Screens | 49 |
+| Settings | Screens | 58 |
 
 ## Kit
 
@@ -799,9 +799,9 @@ One active issue in the popover's attention list: a full-bleed band tinted by se
 The memory budget as one segmented rail: a segment per job holding memory, then what is free to admit, then the reserve, with the reserved figure and a legend of the numbers in GiB. Jobs share one colour and are told apart by the legend and each segment's title. Jobs under 1 % merge into one "N more" segment.
 
 - **Use when:** the dashboard Overview shows who is using the memory budget. For the Limits strip's four-part bar use MemoryBar.
-- **States:** default, no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
+- **States:** default, with alternatives (Memory: what p75 and p90 would hold, beside the reserved figure), no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
 - **Source:** `src/blocks/BudgetRail.tsx`
-- **Stories:** 4
+- **Stories:** 5
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -811,15 +811,16 @@ The memory budget as one segmented rail: a segment per job holding memory, then 
 | `admitted` | `number` | Jobs admitted and running. |
 | `parked` | `number` | Jobs waiting for memory. Amber when above zero. |
 | `safetyMargin?` | `number` | The autolimiter's safety margin, the factor learned caps are multiplied by; shown as `margin 1.15`. |
+| `alternatives?` | `Array<{ mode: string; mib: number }>` | What the running jobs would hold under the other reserve modes, beside the reserved figure: `p75 9.5`. |
 
 ### ClassDetail
 
-Memory's side panel for the selected class: its caps and measured peak, why the cap is what it is, how its peaks spread and how the last runs went, and a form to pin its caps.
+Memory's side panel for the selected class: its caps and measured peak, why the cap is what it is, what each reserve mode would debit and how often runs outgrew it, how its peaks spread and how the last runs went, and a form to pin its caps.
 
 - **Use when:** Memory has a class selected. Not a general detail view: it reads one class's view model.
-- **States:** learned, pinned, warned, bimodal, still learning, saving a pin, pin failed
+- **States:** learned, reservations measured, pinned, warned, bimodal, still learning, saving a pin, pin failed
 - **Source:** `src/blocks/ClassDetail.tsx`
-- **Stories:** 8
+- **Stories:** 9
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1540,9 +1541,9 @@ The dashboard: the sidebar (brand, host card, the views, an update card) and the
 Jobs (/jobs, ADR-0056 § 5): one row per job class over a window, saying where its runs' time went (each phase's median, the job split into setup, steps and post steps), whether they waited or ran (the parked share and the gate that bound most often), and whether they were starved or idle (CPU used against reserved, time lost to throttling, bytes moved). A class under the profiling threshold is shown as profiling and sorts last. Anything not measured says so; it is never drawn as zero.
 
 - **Use when:** the dashboard's `/jobs` view, inside the Dashboard shell.
-- **States:** busy, loading, empty, failed, profiling class, macOS class, stale
+- **States:** busy, loading, empty, failed, profiling class, macOS class, stale, flagged repository, profiling repository, runs with no workflow run
 - **Source:** `src/screens/Jobs.tsx`
-- **Stories:** 7
+- **Stories:** 10
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1604,9 +1605,9 @@ Memory (/memory, M1): the budget, then every job class with its caps and measure
 The dashboard's home view (screens.md § 4): is the host healthy, what is it doing, what needs me. The memory budget, four since-start tiles, the jobs in flight and the latest activity, and a rail with the alarms, the host and the learned caps. Host actions (Reconcile, Pause, Hold, Drain) live in Maintenance (S13); an alarm card keeps the one fix it names.
 
 - **Use when:** the dashboard's `/` view. A pure function of the state it is handed; actions go through `run`.
-- **States:** busy, healthy, fresh host (empty panels), stale, alarm action failed, alarms dismissed, dismissed open, trust changes acknowledged
+- **States:** busy, healthy, fresh host (empty panels), stale, alarm action failed, alarms dismissed, dismissed open, trust changes acknowledged, speed-up hint
 - **Source:** `src/screens/Overview.tsx`
-- **Stories:** 7
+- **Stories:** 12
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1618,9 +1619,9 @@ The dashboard's home view (screens.md § 4): is the host healthy, what is it doi
 The tray popover (popover.md, popover/anatomy.md): does faber need me? The header and its ⋯ menu, then every active issue, the gates (bars that open in place), the job groups with their pips, the virtual machines (rows that open in place), other hosts, and Pause or Resume. While job groups show it is 620 px in two columns, gauges and hosts left and the groups right, folded at the gauges' height into compact lines; otherwise a 308 px column. Offline it collapses to the dashboard link; before the first snapshot it shows the loading frame.
 
 - **Use when:** the Tauri popover window, through `ui/popover/main.tsx`, which feeds it snapshots.
-- **States:** loading, idle, idle with a VM up, idle with a stale peer, an issue and no jobs, running, waiting, finished, busy, busy overflow, folded into compact lines, folded past the compact lines, a folded group open, folded list open, attention list open, a gate open, a gate open while jobs wait, a gate open while idle, a VM open, paused and frozen, attention rows, dismissed rows, dismissed rows open, all dismissed, trust changes acknowledged, mirror down, mirror passing through, mirror image missing, macOS jobs held, action failed, two actions in flight, VMs stale, menu open, limits view, offline
+- **States:** loading, idle, idle with a VM up, idle with a stale peer, an issue and no jobs, running, waiting, finished, busy, busy overflow, folded into compact lines, folded past the compact lines, a folded group open, folded list open, attention list open, a gate open, a gate open while jobs wait, a gate open while idle, a VM open, paused and frozen, attention rows, dismissed rows, dismissed rows open, all dismissed, trust changes acknowledged, mirror down, mirror passing through, mirror image missing, macOS jobs held, macOS VM supervisor not running, action failed, two actions in flight, VMs stale, menu open, limits view, offline
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 45
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1647,7 +1648,7 @@ What the popover shows when a snapshot it cannot draw arrives: the header, one l
 - **Use when:** only as the popover entry's error fallback (`PopoverApp`).
 - **States:** default
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 45
+- **Stories:** 49
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1660,7 +1661,7 @@ The Settings page (anatomy.md § 5, Settings): the nav, the selected section ren
 - **Use when:** the dashboard's /settings page. Its state is seeded by `initial` for stories and tests.
 - **States:** loading, loaded, saving, saved with restart pending, invalid, refused, stale, can't load, started with flags, no profiles, raw clean, raw changed, raw TOML error, raw refused, raw blocked by form changes, raw stale, session ended
 - **Source:** `src/screens/Settings.tsx`
-- **Stories:** 56
+- **Stories:** 58
 
 | Prop | Type | Description |
 | --- | --- | --- |

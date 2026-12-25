@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use crate::limiter::WaitView;
+use tracing::warn;
+
+use crate::limiter::{WaitView, PARKED_LONG_MS};
 
 /// One gate's counters since this process started, as `/api/state`'s
 /// `budget.gates.<gate>`.
@@ -104,6 +106,13 @@ pub struct Parking {
     /// The reason in force and when its gate was reached.
     current: Option<(WaitView, u64)>,
     spent: BTreeMap<String, u64>,
+    /// The repository and memory cap (MiB) of the claim, once its provision
+    /// knows them, for [`crate::limiter::Limiter::stall`] (#80).
+    claim: Option<(String, u64)>,
+    /// When the first reason was published: the start of the park.
+    first_ms: Option<u64>,
+    /// Whether the long-park `warn` line was already due, so it is one per claim.
+    long_logged: bool,
 }
 
 impl Parking {
@@ -113,7 +122,37 @@ impl Parking {
             tally,
             current: None,
             spent: BTreeMap::new(),
+            claim: None,
+            first_ms: None,
+            long_logged: false,
         }
+    }
+
+    /// Say whose claim this is and its memory cap, so a refusal can name a
+    /// wait-on cycle once it has lasted [`PARKED_LONG_MS`] (#80).
+    pub fn set_claim(&mut self, repo: &str, cap_mib: u64) {
+        self.claim = Some((repo.to_string(), cap_mib));
+    }
+
+    /// The repository and cap told with [`Self::set_claim`].
+    pub fn claim(&self) -> Option<(&str, u64)> {
+        self.claim.as_ref().map(|(r, c)| (r.as_str(), *c))
+    }
+
+    /// How long the claim has been parked as of `at_ms`: since its first reason,
+    /// across every gate. Zero before one.
+    pub fn parked_ms(&self, at_ms: u64) -> u64 {
+        self.first_ms.map_or(0, |f| at_ms.saturating_sub(f))
+    }
+
+    /// Whether the claim has now been parked for [`PARKED_LONG_MS`] and has not
+    /// been told so yet. True once per claim, however long it stays parked (#80).
+    pub fn long_log_due(&mut self, at_ms: u64) -> bool {
+        if self.long_logged || self.parked_ms(at_ms) < PARKED_LONG_MS {
+            return false;
+        }
+        self.long_logged = true;
+        true
     }
 
     /// Count into `tally` from here on. A claim's cell is made before anything
@@ -132,6 +171,15 @@ impl Parking {
     /// refreshes the line, since the detail changes on every retry while the
     /// gate does not. A new gate closes the interval at the old one.
     pub fn publish(&mut self, wait: WaitView, at_ms: u64) {
+        self.first_ms.get_or_insert(at_ms);
+        if self.long_log_due(at_ms) {
+            warn!(
+                "autolimiter: a claim has been parked for {} min at the {} gate: {}",
+                self.parked_ms(at_ms) / 60_000,
+                wait.gate,
+                crate::untrusted::for_log(&wait.detail, 300)
+            );
+        }
         if let Some((now, _)) = &mut self.current {
             if now.gate == wait.gate {
                 *now = wait;
@@ -176,6 +224,19 @@ impl Drop for Parking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claim_parked_long_is_due_one_log_line_across_gates_and_retries() {
+        let mut p = Parking::new(Arc::new(GateTally::default()));
+        assert_eq!(p.parked_ms(5), 0, "not parked yet");
+        p.publish(wait("image", "resolving"), 1_000);
+        assert!(!p.long_log_due(1_000 + PARKED_LONG_MS - 1));
+        // The park runs on across a change of gate, so the line is still due once.
+        p.publish(wait("memory", "needs 6000 MiB"), 2_000);
+        assert!(p.long_log_due(1_000 + PARKED_LONG_MS));
+        assert!(!p.long_log_due(1_000 + PARKED_LONG_MS + 1));
+        assert!(!p.long_log_due(1_000 + 5 * PARKED_LONG_MS));
+    }
 
     fn wait(gate: &str, detail: &str) -> WaitView {
         WaitView::new(gate, detail)

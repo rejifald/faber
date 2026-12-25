@@ -19,7 +19,7 @@ accepted (2026-10-17). The owner settled four questions in a design session on
 - the switch is an enum, not a free percentile;
 - a fallback re-arms itself, and its cool-off doubles each time it trips again.
 
-It amends two sections of [docs/autolimiter.md](../autolimiter.md):
+It amends two sections of [guide/autolimiter.md](../../guide/autolimiter.md):
 
 - **"Reservations are hard caps".** The container cap stays a hard cap. The amount
   the ledger debits is allowed to be smaller.
@@ -33,7 +33,7 @@ It amends two sections of [docs/autolimiter.md](../autolimiter.md):
 
 faber reserves each job class's learned cap: the rolling max of the class's last 20
 peaks × `margin` 1.4, clamped to the profiling ceiling (`cap_from`,
-`src/limiter.rs`). The same number is the container's `--memory` limit and the
+`src/learner.rs`). The same number is the container's `--memory` limit and the
 ledger's debit.
 
 On the peer host, in the seven days to 2026-10-11, one watched repo's PR workflow

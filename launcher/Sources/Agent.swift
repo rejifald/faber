@@ -4,8 +4,8 @@
 // Everything the agent sends is hostile input. A reply this side does not expect, in shape,
 // order or time, is a violation: the child logs `event=agent-error what=<code>` with one of the
 // fixed codes below, never a guest byte, and force-stops the VM with exit code 5, which the
-// supervisor reports as `agent_error`. Nothing the agent sends is forwarded; the supervisor
-// only ever sees the child's own states.
+// supervisor reports as `agent_error`, with the code (ChildStatus.recordViolation). Nothing the
+// agent sends is forwarded; the supervisor only ever sees the child's own states and codes.
 
 import Darwin
 import Foundation
@@ -54,6 +54,15 @@ struct AgentDeadlines: Sendable {
     /// on a fresh clone. faber's own bound is longer
     /// (src/vm/verify.rs, CHECK_LIMIT), so this one decides.
     var verified: TimeInterval = 360
+    /// How long a `status` reply may take once the agent is in service: after `begin` (a job)
+    /// or `verify` (the image checks). A guest saturating its vCPUs, which is exactly a long
+    /// compile, can answer later than `reply`, and one late answer among the thousands a long
+    /// job makes must not stop the VM (issue #83). The agent is still hostile input, so this is
+    /// a bound, never none: an agent silent this long is `timeout`. Nothing else waits on the
+    /// exchange lock in service, since probe, begin and verify are all behind it. Before that,
+    /// `status` keeps `reply`: probe and begin wait on the same lock inside the supervisor's
+    /// 2 s call.
+    var statusSilence: TimeInterval = 30
     /// The status poll's period.
     var poll: TimeInterval = 1
     /// How long probe and begin wait for a status exchange in flight before giving up
@@ -90,15 +99,18 @@ struct AgentPhaseMachine: Sendable {
 
     let deadlines: AgentDeadlines
     /// When the VM was seen running: the ready deadline counts from here.
-    var since: Date
+    var since: MonotonicTime
     private(set) var last: AgentPhase?
     private(set) var everReady = false
     private(set) var probed = false
-    private(set) var begunAt: Date?
-    private(set) var verifyAt: Date?
+    private(set) var begunAt: MonotonicTime?
+    private(set) var verifyAt: MonotonicTime?
+    /// Whether `begin` or `verify` was accepted: the agent is running a job or the image's
+    /// checks, and a `status` reply may take up to `statusSilence`.
+    var inService: Bool { begunAt != nil || verifyAt != nil }
     private(set) var verdict: [CheckCode]?
 
-    init(deadlines: AgentDeadlines, since: Date) {
+    init(deadlines: AgentDeadlines, since: MonotonicTime) {
         self.deadlines = deadlines
         self.since = since
     }
@@ -158,12 +170,12 @@ struct AgentPhaseMachine: Sendable {
     }
 
     /// A missed deadline at `now`: ready not reached in time, or the runner not started.
-    func checkDeadlines(now: Date) throws {
-        if !everReady, now.timeIntervalSince(since) > deadlines.ready { throw AgentViolation.timeout }
-        if let begunAt, last != .running, last != .exited, now.timeIntervalSince(begunAt) > deadlines.started {
+    func checkDeadlines(now: MonotonicTime) throws {
+        if !everReady, now.seconds(since: since) > deadlines.ready { throw AgentViolation.timeout }
+        if let begunAt, last != .running, last != .exited, now.seconds(since: begunAt) > deadlines.started {
             throw AgentViolation.timeout
         }
-        if let verifyAt, last != .verified, now.timeIntervalSince(verifyAt) > deadlines.verified {
+        if let verifyAt, last != .verified, now.seconds(since: verifyAt) > deadlines.verified {
             throw AgentViolation.timeout
         }
     }
@@ -180,12 +192,12 @@ struct AgentPhaseMachine: Sendable {
     /// begin is valid once, in `ready`, after probe.
     var mayBegin: Bool { last == .ready && probed && begunAt == nil && verifyAt == nil }
 
-    mutating func begun(at date: Date) { begunAt = date }
+    mutating func begun(at time: MonotonicTime) { begunAt = time }
 
     /// verify is valid once, in `ready`, after probe, in place of begin.
     var mayVerify: Bool { mayBegin }
 
-    mutating func verifying(at date: Date) { verifyAt = date }
+    mutating func verifying(at time: MonotonicTime) { verifyAt = time }
 }
 
 /// What an exchange's reply must be: the operation that answers the request, and nothing
@@ -230,6 +242,16 @@ struct AgentRefusal: Error, CustomStringConvertible {
     let description: String
 }
 
+/// A lock that can be waited for with a bound. `NSLock.lock(before:)` takes a `Date`, so its wait
+/// would end with a step of the wall clock; a semaphore waits on `DispatchTime`, which is uptime.
+final class TimedLock: Sendable {
+    private let free = DispatchSemaphore(value: 1)
+
+    func lock() { free.wait() }
+    func lock(within seconds: TimeInterval) -> Bool { free.wait(timeout: .now() + seconds) == .success }
+    func unlock() { free.signal() }
+}
+
 /// The launcher's guest agent over one stream connection: the vsock connection for a real VM
 /// (AgentVsock.swift), or a socketpair in the tests. It polls `status` on a thread of its own
 /// and sends `probe` and `begin` for the child server, one exchange at a time.
@@ -242,7 +264,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
     private let onNoJob: @Sendable () -> Void
 
     /// Held for a whole exchange and for the machine: lockstep, and one writer of the machine.
-    private let exchangeLock = NSLock()
+    private let exchangeLock = TimedLock()
     private var machine: AgentPhaseMachine
     private var fd: Int32 = -1
     private var nextID: UInt32 = 1
@@ -254,7 +276,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
     private var loggedExit = false
 
     /// `probeTarget` is the dotted-quad address the probe goes to: the slot's gateway.
-    init(status: ChildStatus, probeTarget: String, deadlines: AgentDeadlines = AgentDeadlines(), since: Date = Date(),
+    init(status: ChildStatus, probeTarget: String, deadlines: AgentDeadlines = AgentDeadlines(), since: MonotonicTime = .now(),
          onNoJob: @escaping @Sendable () -> Void = {},
          onViolation: @escaping @Sendable (AgentViolation) -> Void) {
         self.status = status
@@ -269,7 +291,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
 
     /// The VM is running: start the ready clock and the poll thread, which waits for
     /// `connect(fd:owner:)` until the ready deadline.
-    func start(now: Date = Date()) {
+    func start(now: MonotonicTime = .now()) {
         exchangeLock.lock()
         machine.since = now
         exchangeLock.unlock()
@@ -288,10 +310,10 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
         connected.signal()
     }
 
-    var readyDeadline: Date {
+    var readyDeadline: MonotonicTime {
         exchangeLock.lock()
         defer { exchangeLock.unlock() }
-        return machine.since.addingTimeInterval(deadlines.ready)
+        return machine.since + deadlines.ready
     }
 
     var hasFailed: Bool {
@@ -309,16 +331,19 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
         stateLock.unlock()
         guard first, status.state != .stopping else { return }
         say("event=agent-error what=\(v.rawValue)")
+        // Before the stop, so the code is there when the supervisor sees the exit (rejifald/faber#83).
+        status.recordViolation(v)
         onViolation(v)
     }
 
-    /// One request and its one reply. The caller holds exchangeLock.
-    private func exchange(_ request: AgentRequest) throws -> AgentReply {
+    /// One request and its one reply, within `within` (default `reply`). The caller holds
+    /// exchangeLock.
+    private func exchange(_ request: AgentRequest, within: TimeInterval? = nil) throws -> AgentReply {
         guard fd >= 0 else { throw AgentViolation.connectionLost }
         if let unasked = unaskedInput(fd) { throw unasked == .closed ? AgentViolation.connectionLost : AgentViolation.unasked }
         let id = nextID
         nextID = nextID == UInt32.max ? 1 : nextID + 1
-        let deadline = Date().addingTimeInterval(deadlines.reply)
+        let deadline = MonotonicTime.now() + (within ?? deadlines.reply)
         let line: [UInt8]
         do {
             try writeAll(fd, try encodeAgentRequest(AgentRequestFrame(id: id, request: request)), until: deadline)
@@ -341,8 +366,11 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
     private func pollOnce() throws -> Bool {
         exchangeLock.lock()
         defer { exchangeLock.unlock() }
-        try machine.checkDeadlines(now: Date())
-        guard case .status(let s) = try exchange(.status) else { throw AgentViolation.wrongReply }
+        try machine.checkDeadlines(now: .now())
+        // In service, a slow answer is waited for up to `statusSilence` (issue #83); before it,
+        // `reply` as for every other request.
+        let within = machine.inService ? deadlines.statusSilence : deadlines.reply
+        guard case .status(let s) = try exchange(.status, within: within) else { throw AgentViolation.wrongReply }
         switch try machine.observe(s) {
         case .none, .started:
             return false
@@ -372,7 +400,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
     }
 
     private func pollLoop() {
-        guard connected.wait(timeout: .now() + max(0, readyDeadline.timeIntervalSinceNow)) == .success else {
+        guard connected.wait(timeout: .now() + readyDeadline.secondsLeft) == .success else {
             fail(.timeout)
             return
         }
@@ -399,7 +427,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
     /// briefly for a status exchange in flight, then run `body` holding the lock.
     private func withExchange<T>(_ body: () throws -> T) throws -> T {
         guard !hasFailed else { throw AgentRefusal(description: "the guest agent has failed") }
-        guard exchangeLock.lock(before: Date().addingTimeInterval(deadlines.lockWait)) else {
+        guard exchangeLock.lock(within: deadlines.lockWait) else {
             throw AgentRefusal(description: "the guest agent is busy")
         }
         defer { exchangeLock.unlock() }
@@ -433,7 +461,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
         try withExchange {
             guard machine.mayBegin else { throw AgentRefusal(description: "begin: not after a probe in ready") }
             guard case .accepted = try exchange(.begin(jitConfig: jitConfig)) else { throw AgentViolation.wrongReply }
-            machine.begun(at: Date())
+            machine.begun(at: .now())
         }
     }
 
@@ -443,7 +471,7 @@ final class AgentChannel: GuestAgent, @unchecked Sendable {
         try withExchange {
             guard machine.mayVerify else { throw AgentRefusal(description: "verify: not after a probe in ready") }
             guard case .accepted = try exchange(.verify(expect)) else { throw AgentViolation.wrongReply }
-            machine.verifying(at: Date())
+            machine.verifying(at: .now())
         }
     }
 }

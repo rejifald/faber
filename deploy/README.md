@@ -26,6 +26,8 @@ deploy/
                                    `sudo faber setup`
   install-app.sh                  build + install the menu-bar app (no sudo)
   install-all.sh                  install.sh + install-app.sh
+  update-from-source.sh           update a set-up Mac to a build of origin/main in
+                                   one run (guide/manual-update.md)
   uninstall.sh                    wraps `sudo faber uninstall`
   keep-awake.sh                   pmset -a sleep 0 — setup does this too
   release.sh                      cut a release (the designated builder Mac only)
@@ -42,6 +44,9 @@ curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | ba
 
 ## Install
 
+On Linux, read [guide/linux-host.md](../guide/linux-host.md) first: what a Linux
+host runs today, and the isolation it does not have yet.
+
 ```sh
 ./deploy/install.sh            # build target/release/faber, then hand off
                                 # to `sudo faber setup`
@@ -54,7 +59,7 @@ whether setup from it leaves the host a runnable VM runtime (`faber setup
 --check-vm-runtime`, no sudo): the VM launcher, installed or beside the binary,
 and the Linux VM's image, current or buildable. Without one the host would run
 no jobs under `_faber`, so it stops there and prints the binary-swap recipe from
-[docs/manual-update.md](../docs/manual-update.md) instead (#223). `sudo faber
+[guide/manual-update.md](../guide/manual-update.md) instead (#223). `sudo faber
 setup` refuses the same way; `--before-vm-runtime` overrides it, for testing.
 
 The hand-off at the end runs `sudo faber setup`, which:
@@ -251,7 +256,7 @@ A "Runner retiring" warning on the dashboard or tray, or a log line naming a
 profile's actions/runner version and a cutoff date, means GitHub is about to stop
 running jobs on the runner that profile's image bakes. Rebuild the image, point
 the profile at it, then drain and restart: see
-[When GitHub retires the runner version](../docs/operating.md#when-github-retires-the-runner-version).
+[When GitHub retires the runner version](../guide/operating.md#when-github-retires-the-runner-version).
 
 ## Updating the menu-bar app
 
@@ -264,7 +269,7 @@ swaps itself in while its popover is closed, putting the old bundle back if the
 new one does not come up. `sudo faber setup` moves the app along with the daemon
 too, whenever the app archive (`faber-app-aarch64-apple-darwin.tar.gz`, a
 release's or a source build's) is beside the launcher; see
-[docs/manual-update.md](../docs/manual-update.md). `./deploy/install-app.sh`
+[guide/manual-update.md](../guide/manual-update.md). `./deploy/install-app.sh`
 builds and installs one from a local checkout.
 
 ## Graceful shutdown (drain)

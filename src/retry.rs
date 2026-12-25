@@ -26,6 +26,8 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use crate::attribution::RanJob;
+
 /// How to re-run a completed-failed run once its faber-caused deaths are known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryMode {
@@ -351,17 +353,16 @@ pub struct OutcomeFacts<'a> {
     pub oom: bool,
     /// The outcome's `end` word; `None` on a line older than the field.
     pub end: Option<&'a str>,
-    /// Whether faber learned which job the run executed (the learner `class` is
-    /// set): see below.
-    pub attributed: bool,
-    pub job_id: u64,
-    pub executed_job_id: Option<u64>,
+    /// Whether the run was learned from (the learner `class` is set), which takes
+    /// knowing which job it executed: see below.
+    pub learned: bool,
+    pub ran: &'a RanJob,
     pub at_ms: u64,
 }
 
 /// The ending an `outcome` line records, or `None` when it records none.
 ///
-/// An OOM is kept only when attributed. The retry it arms is sold on one promise:
+/// An OOM is kept only when learned from. The retry it arms is sold on one promise:
 /// the class cap is force-bumped before the re-run, so the re-run is a real
 /// second chance and not a repeat of the same kill. That bump fires only when
 /// faber learned which job the runner executed; an unattributed OOM would only
@@ -369,7 +370,7 @@ pub struct OutcomeFacts<'a> {
 /// has no word, and counts only through its OOM flag.
 pub fn outcome_ending(f: &OutcomeFacts<'_>) -> Option<Ending> {
     let kind = if f.oom {
-        if !f.attributed {
+        if !f.learned {
             return None;
         }
         EndKind::Oom
@@ -380,12 +381,10 @@ pub fn outcome_ending(f: &OutcomeFacts<'_>) -> Option<Ending> {
         runner: f.runner.to_string(),
         kind,
         at_ms: f.at_ms,
-        // Not `executed_job_id` alone: that is recorded only when the executed job
-        // *differs* from the minted-for one, so a runner that ran the job it was
-        // named for leaves it `None` — which would read as "faber never found
-        // out". `attributed` is what separates "ran the minted-for job" from
-        // "genuinely unattributable".
-        executed_job_id: f.executed_job_id.or(f.attributed.then_some(f.job_id)),
+        // Not `RanJob::job_id`: a line does not say whether GitHub confirmed the
+        // minted-for job, and one that was only assumed must read as "faber never
+        // found out". That the run was learned from is what tells the two apart.
+        executed_job_id: f.ran.other().or(f.learned.then_some(f.ran.minted_for())),
     })
 }
 
@@ -404,9 +403,8 @@ pub fn ledger_from_audit(entries: &[crate::audit::Entry], since_ms: u64) -> EndL
                     runner,
                     oom: e.oom_runner == Some(true) || e.oom_dind == Some(true),
                     end: e.end.as_deref(),
-                    attributed: e.class.is_some(),
-                    job_id: e.job_id,
-                    executed_job_id: e.executed_job_id,
+                    learned: e.class.is_some(),
+                    ran: &e.ran(),
                     at_ms: e.ts_ms,
                 }) {
                     ledger.record(ending);

@@ -92,15 +92,19 @@ list.
 
 Each step lands in one bucket:
 
-- **setup:** GitHub's own `Set up job` and `Initialize containers`; an action from a
-  fixed list (`actions/checkout`, `actions/setup-*`, `actions/cache`); and a run step
+- **setup:** GitHub's own `Set up job` and `Initialize containers`; a checkout step
+  (the name GitHub makes up for an unnamed `actions/checkout`, or a name whose first word
+  is `Checkout`, the rule of ADR-0068, shared with the git-mirror hint); the names GitHub
+  makes up for an unnamed `actions/setup-*` or `actions/cache` step; and a run step
   GitHub named from its command, when that command is on a fixed list of installs
   (`npm ci`, `pnpm install`, `yarn install`, `pip install`, `uv sync`, `cargo fetch`,
   `go mod download`, `bundle install`);
 - **teardown:** `Post …`, `Stop containers` and `Complete job`;
 - **job steps:** everything else.
 
-The third bucket is called "job steps", not "work". An install hidden inside a step named
+The third bucket is called "job steps", not "work". A setup or cache action a workflow
+gave its own name (`Setup Node`) lands there too: the step list carries names, not
+`uses:`, and the view does not guess. An install hidden inside a step named
 `test` lands there, and the view does not pretend otherwise. The lists live in one table
 in one module, with a test per entry, and grow with what the view shows.
 

@@ -13,6 +13,8 @@ let fixturesPath = CommandLine.arguments.dropFirst(2).first
 let provisionPath = entitlementsPath.map {
     URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("golden/provision.sh").path
 }
+// The script that arms a prepared bundle, beside it.
+let armPath = provisionPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("arm.sh").path }
 
 print("faber-vm-tests: macos=\(macOSVersion) vz_supported=\(VZVirtualMachine.isSupported) version=\(faberVMVersion)")
 let scratch: Scratch
@@ -22,7 +24,9 @@ do {
     print("FAIL cannot create a temporary directory: \(error)")
     exit(1)
 }
+testMonotonicTime(harness, sources: entitlementsPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })
 testSlots(harness)
+testLogTimestamps(harness)
 testSubnets(harness)
 testOptions(harness)
 testBundlesAndLocks(harness, scratch)
@@ -45,8 +49,10 @@ testAgent(harness, scratch)
 testHandoffDiagnostics(harness, scratch)
 testRunnerTail(harness, scratch)
 testVerify(harness)
+testArmFileVault(harness, arm: armPath)
 testVerifyDiagnostics(harness, scratch)
 testUpdates(harness, provision: provisionPath)
+testWallGate(harness, scratch, provision: provisionPath)
 scratch.remove()
 
 print("faber-vm-tests: \(harness.passed) passed, \(harness.failed) failed, \(harness.skipped) skipped")

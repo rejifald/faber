@@ -5,6 +5,15 @@
 # rest — so the image, not faber, owns what a job can actually run. That is the
 # seam: swap the toolchain here and faber does not change.
 #
+# Every runner also waits, at job start, for faber's verdict on the job it was
+# given (ADR-0059). faber mounts a `.js` job-started hook read-only and sets
+# ACTIONS_RUNNER_HOOK_JOB_STARTED to it. The contract that adds:
+#   - the runner honours that variable and runs a `.js` hook on its own bundled
+#     Node (the stock actions/runner below does both);
+#   - no `.env` in the runner's directory names the variable, since the runner
+#     applies its `.env` over its environment (checked at the end of the build);
+#   - `sh` and `wc`, with which faber writes the hook into its volume.
+#
 # This is a starting point, not a fixed recipe. It carries git, Node, and a
 # Docker CLI pointed at the paired dind, which is enough for most JavaScript CI.
 # Add what your jobs need (a JDK, Python, a browser set) and rebuild.
@@ -23,7 +32,7 @@
 #
 # Bump RUNNER_VERSION when GitHub deprecates the runner — it announces a minimum
 # and then refuses older ones. Releases: https://github.com/actions/runner/releases
-# faber warns per profile ahead of the cutoff; docs/operating.md, "When GitHub retires
+# faber warns per profile ahead of the cutoff; guide/operating.md, "When GitHub retires
 # the runner version", has the steps.
 ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}
@@ -31,8 +40,12 @@ FROM ubuntu:${UBUNTU_VERSION}
 ARG RUNNER_VERSION=2.335.1
 ARG NODE_VERSION=22.20.0
 ARG DOCKER_CLI_VERSION=27.5.1
-# Set by buildx; defaulted so a plain `docker build` on arm64 still works.
-ARG TARGETARCH=arm64
+# Set by BuildKit and buildx to the platform being built. The legacy builder
+# (a `docker build` with no buildx, as Debian's docker.io package ships) leaves
+# it empty, so every step below falls back to the architecture of the base
+# image it runs in, which is the host's. No fixed default: one would build the
+# wrong runner on every host of the other architecture (tests/runner_dockerfile.rs).
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -53,10 +66,11 @@ RUN apt-get update \
 
 # The GitHub Actions runner, at /runner — the conventional install dir, and where
 # faber's cache mount expects to find a sibling (`/runner/_cache`, ADR-0005).
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) RUNNER_ARCH=x64 ;; \
       arm64) RUNNER_ARCH=arm64 ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && mkdir -p /runner \
  && curl -fsSL -o /tmp/runner.tar.gz \
@@ -70,9 +84,11 @@ RUN case "${TARGETARCH}" in \
 # Node, from the official tarball rather than a distro package, so the version is
 # exactly the one pinned above. faber's on-demand image variants (ADR-0008) shell
 # out to `npx` in this image, so a base without Node cannot be varied.
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) NODE_ARCH=x64 ;; \
       arm64) NODE_ARCH=arm64 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && curl -fsSL -o /tmp/node.tar.xz \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
@@ -88,9 +104,11 @@ RUN case "${TARGETARCH}" in \
 # at all and no DOCKER_HOST, so this client fails immediately against a socket
 # that isn't there — which is the point (ADR-0013). It stays in the image so one
 # image serves both kinds of profile.
-RUN case "${TARGETARCH}" in \
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "${arch}" in \
       amd64) DOCKER_ARCH=x86_64 ;; \
       arm64) DOCKER_ARCH=aarch64 ;; \
+      *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac \
  && curl -fsSL -o /tmp/docker.tgz \
       "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" \
@@ -108,6 +126,13 @@ RUN useradd -m -u 1001 -s /bin/bash runner \
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+# The job-started hook contract (ADR-0059): a runner `.env` that named the hook
+# variable would replace faber's hook, so the build fails on one.
+RUN if grep -qs 'ACTIONS_RUNNER_HOOK_JOB_STARTED' /runner/.env; then \
+      echo "/runner/.env must not name ACTIONS_RUNNER_HOOK_JOB_STARTED (ADR-0059)" >&2; exit 1; \
+    fi \
+ && ls /runner/externals/node*/bin/node >/dev/null
 
 WORKDIR /runner
 

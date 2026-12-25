@@ -1,6 +1,6 @@
 # Mirrors: jobs fetch through a cache only faber fills
 
-[ADR-0047](adrs/0047-jobs-fetch-through-a-mirror-only-faber-fills.md) decides
+[ADR-0047](../docs/adrs/0047-jobs-fetch-through-a-mirror-only-faber-fills.md) decides
 this; this page is how to run it.
 
 Jobs download the same things again and again: LFS objects, npm packages, and
@@ -344,7 +344,8 @@ variables after the profile's own `env` (so faber's values win):
 
 | Variable | Value | Read by |
 |---|---|---|
-| `NPM_CONFIG_REGISTRY` | `http://faber-mirror:7470/npm/` | npm, pnpm, bun, yarn classic |
+| `NPM_CONFIG_REGISTRY` | `http://faber-mirror:7470/npm/` | npm, bun, yarn classic |
+| `pnpm_config_registry` | `http://faber-mirror:7470/npm/` | pnpm 11, which no longer reads `npm_config_*` for its own settings |
 | `YARN_NPM_REGISTRY_SERVER` | `http://faber-mirror:7470/npm/` | yarn berry |
 | `YARN_UNSAFE_HTTP_WHITELIST` | `faber-mirror` | yarn berry, which refuses a plain-http registry whose host it does not allow |
 
@@ -370,9 +371,9 @@ seconds after a replace, is counted as `(unattributed)`.
   **private package hosted on npmjs** gets a `404`, and one that runs **`npm
   publish`** gets a `401`. Opt such a job out. A token written for the mirror's
   own URL is sent, and the mirror forwards that request uncached.
-- **Opting a job out**: set `NPM_CONFIG_REGISTRY` (and, for yarn berry,
-  `YARN_NPM_REGISTRY_SERVER`) back to `https://registry.npmjs.org/` in its
-  `env:`.
+- **Opting a job out**: set `NPM_CONFIG_REGISTRY` (and, for pnpm 11,
+  `pnpm_config_registry`; for yarn berry,
+  `YARN_NPM_REGISTRY_SERVER`) back to `https://registry.npmjs.org/` in its `env:`.
 - Steps in a `container:` or under dind do not see the variables (ADR-0047,
   Consequences). They fetch from the registry as before.
 

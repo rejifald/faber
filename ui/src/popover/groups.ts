@@ -2,7 +2,7 @@
 // (`demo/PR-123`), or a repo and workflow when there is no PR. Live jobs come from `inflight[]`;
 // recently finished runs from `outcomes[]` join the group of the job they ran.
 import { fmtAgo, plural, spokenAgo } from './format';
-import type { DaemonState, Inflight, Outcome } from './types';
+import { slotKey, type DaemonState, type Inflight, type Outcome } from './types';
 
 /**
  * One mark per job. A finished run is `done` (faber delivered the runner and GitHub concluded
@@ -254,10 +254,13 @@ function jobLine(j: Inflight): JobLine {
   else if (!j.admitted) status = { kind: 'waiting', text: waitText(j.waiting) };
   else if (j.phase === 'starting') status = { kind: 'waiting', text: 'starting' };
   else status = { kind: 'step', text: j.step?.total && j.step.total > 1 ? `${j.step.index ?? 0}/${j.step.total}` : '' };
-  const title = [j.repo || `job ${j.job_id}`, j.workflow, j.job_name, `job ${j.job_id}`, j.profile, j.step?.name, j.waiting?.detail]
+  // The row is the job in the runner's slot; the job it was minted for, when GitHub handed it
+  // another, is the hover title's only (src/reconcile.rs InflightView).
+  const minted = j.minted_for != null && j.minted_for !== j.job_id ? `minted for job ${j.minted_for}` : null;
+  const title = [j.repo || `job ${j.job_id}`, j.workflow, j.job_name, `job ${j.job_id}`, minted, j.profile, j.step?.name, j.waiting?.detail]
     .filter(Boolean)
     .join('\n');
-  return { key: `j${j.job_id}`, name, status, age: fmtAgo(j.elapsed_s), title };
+  return { key: `j${slotKey(j)}`, name, status, age: fmtAgo(j.elapsed_s), title };
 }
 
 /** What a finished job's line says after its name. */
@@ -352,7 +355,7 @@ function finish(b: Building, now: number) {
   // Finished first, then running, frozen, waiting (anatomy § 2).
   const order: PipKind[] = ['running', 'frozen', 'waiting'];
   const livePips = [...b.live]
-    .map((j) => ({ kind: livePip(j), key: `j${j.job_id}` }))
+    .map((j) => ({ kind: livePip(j), key: `j${slotKey(j)}` }))
     .sort((a, c) => order.indexOf(a.kind) - order.indexOf(c.kind));
   const finishedPips: Pip[] = done.map(({ o, kind }) =>
     kind === 'done' ? { kind, key: outcomeKey(o), ageMs: Math.max(0, now - verdictAt(o)) } : { kind, key: outcomeKey(o) },

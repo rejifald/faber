@@ -1,7 +1,8 @@
 //! The npm adapter: a pull-through of the public registry (ADR-0047 §5).
 //!
-//! A job's npm, pnpm and bun read `NPM_CONFIG_REGISTRY`, yarn berry reads
-//! `YARN_NPM_REGISTRY_SERVER`; faber points both at
+//! A job's npm and bun read `NPM_CONFIG_REGISTRY`, pnpm 11 reads
+//! `pnpm_config_registry` (it ignores `npm_config_*` for its own settings), yarn
+//! berry reads `YARN_NPM_REGISTRY_SERVER`; faber points all three at
 //! `http://faber-mirror:7470/npm/`, so the default registry's requests arrive
 //! here. Scoped registries a project configures itself are untouched: they never
 //! reach this adapter.

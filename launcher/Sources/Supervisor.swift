@@ -65,6 +65,20 @@ func stopReasonForExit(requested: Bool, exitCode: Int32?, everBooted: Bool) -> S
     }
 }
 
+/// The agent violation a stopped VM's record carries (rejifald/faber#83), from the child's report
+/// (agentViolationFileName). Pure.
+///
+/// The child runs as the account a VM escape lands in, so its report is taken only where the
+/// supervisor can check it: with `agent_error` from this supervisor's own wait for an exit 5,
+/// and only as exactly one of AgentViolation's words and an LF. Anything else is no code, and
+/// the record says `agent_error` alone.
+func agentViolationForExit(reason: StopReason, exitCode: Int32?, reported: [UInt8]?) -> AgentViolation? {
+    guard reason == .agentError, exitCode == 5, let reported, reported.last == 0x0A else { return nil }
+    let word = reported.dropLast()
+    guard word.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x5F }) else { return nil }
+    return AgentViolation(rawValue: String(decoding: word, as: UTF8.self))
+}
+
 // MARK: - Claim marker files
 
 func markerName(slot: Int) -> String { "slot-\(slot).claim" }
@@ -150,6 +164,8 @@ final class SupervisedVM {
     /// log is deleted at teardown.
     private(set) var jobFinished = false
     var stopReason: StopReason?
+    /// How the guest agent broke its protocol, with `agent_error` only (agentViolationForExit).
+    var agentViolation: AgentViolation?
     /// The checks a verification found failed (ADR-0049 §7), taken when the child moved
     /// `verifying` → `verified` and kept from then on.
     var failed: [CheckCode]?
@@ -180,10 +196,11 @@ final class SupervisedVM {
     var isLive: Bool { state != .stopped }
 
     var record: VmRecord {
-        VmRecord(slot: marker.slot, kind: marker.kind, claim: marker.claim, state: state,
-                 stopReason: state == .stopped ? stopReason ?? .launcherExited : nil,
-                 failed: state == .verified ? failed ?? CheckCode.allCases : nil, startedUnix: marker.startedUnix,
-                 disk: marker.kind == .linux ? disk.flatMap(diskSize) : nil)
+        let reason = state == .stopped ? stopReason ?? .launcherExited : nil
+        return VmRecord(slot: marker.slot, kind: marker.kind, claim: marker.claim, state: state, stopReason: reason,
+                        agentViolation: reason == .agentError ? agentViolation : nil,
+                        failed: state == .verified ? failed ?? CheckCode.allCases : nil, startedUnix: marker.startedUnix,
+                        disk: marker.kind == .linux ? disk.flatMap(diskSize) : nil)
     }
 }
 
@@ -209,7 +226,7 @@ final class Supervisor: @unchecked Sendable {
         let fd: Int32
         var phase = Phase.greeting
         var buffer: [UInt8] = []
-        var lastActivity = Date()
+        var lastActivity = MonotonicTime.now()
         init(fd: Int32) { self.fd = fd }
     }
 
@@ -378,7 +395,7 @@ final class Supervisor: @unchecked Sendable {
             return
         }
         c.buffer.append(contentsOf: chunk[0..<n])
-        c.lastActivity = Date()
+        c.lastActivity = .now()
         guard let lf = c.buffer.firstIndex(of: 0x0A) else {
             if c.buffer.count >= maxFrame { drop(c) }  // oversized: closed without a reply
             return
@@ -656,6 +673,8 @@ final class Supervisor: @unchecked Sendable {
         }
         // A macOS child appends its console to console-slot<N>-<image>.log: start it empty.
         if s.kind == .macos { removeConsoleLogs(dirFD: stateFD, dir: stateDir, slot: s.slot) }
+        // A violation report is the child's of this start only.
+        unlinkat(stateFD, agentViolationFileName(slot: s.slot), 0)
         let docker = s.kind == .linux ? (socket: config.dockerSocketPath, peerUID: config.peerUID) : nil
         let args = childArguments(executable: config.executable, bundle: bundle, start: s, stateDir: stateDir,
                                   tools: tools, toolsOwner: config.peerUID, network: network, docker: docker)
@@ -705,6 +724,13 @@ final class Supervisor: @unchecked Sendable {
         let reason = vm.unmanaged
             ? StopReason.launcherExited
             : stopReasonForExit(requested: vm.stopRequested, exitCode: vm.exitCode, everBooted: vm.everBooted)
+        // Read before the slot can start again, and removed whatever the reason.
+        let violationFile = agentViolationFileName(slot: slot)
+        if reason == .agentError {
+            vm.agentViolation = agentViolationForExit(reason: reason, exitCode: vm.exitCode,
+                                                      reported: readMarkerFile(dirFD: stateFD, name: violationFile))
+        }
+        unlinkat(stateFD, violationFile, 0)
         if vm.marker.kind == .macos {
             switch consoleLogDisposition(verifyRan: vm.verifyRan, jobFinished: vm.jobFinished, reason: reason) {
             case .keepVerify: keepConsoleLog(.verify, dirFD: stateFD, dir: stateDir, slot: slot)
@@ -720,12 +746,12 @@ final class Supervisor: @unchecked Sendable {
         unlinkat(stateFD, markerName(slot: slot), 0)
         vm.stopReason = reason
         vm.state = .stopped
-        warn("slot \(slot): stopped reason=\(vm.stopReason?.rawValue ?? "")")
+        warn("slot \(slot): stopped reason=\(vm.stopReason?.rawValue ?? "")\(vm.agentViolation.map { " agent=\($0.rawValue)" } ?? "")")
     }
 
     private func tick() {
-        let now = Date()
-        for c in Array(connections.values) where now.timeIntervalSince(c.lastActivity) > config.idleSeconds {
+        let now = MonotonicTime.now()
+        for c in Array(connections.values) where now.seconds(since: c.lastActivity) > config.idleSeconds {
             drop(c)
         }
         for vm in Array(vms.values) where vm.isLive {
@@ -1034,8 +1060,9 @@ func keepConsoleLog(_ kind: KeptConsoleLog, dirFD: Int32, dir: URL, slot: Int) {
 /// a fresh 0700 directory and `image`/disk.raw cloned into it by clonefile(2), never a full
 /// copy, made this account's and writable by it alone (0600). One that exists is booted as it
 /// is: never recreated, replaced or deleted, since it holds the only copy of the local-only
-/// runner image (AGENTS.md). On failure only the directory made here is removed. True when it
-/// was made now.
+/// runner image (AGENTS.md). The new directory is made and written through its descriptor
+/// (NewBundleDirectory, #14): one swapped in after it was made is refused, never written into
+/// or removed. On failure only what was made here is removed. True when it was made now.
 func prepareLinuxBundle(image: URL, bundle: URL) throws -> Bool {
     var st = stat()
     if lstat(bundle.path, &st) == 0 {
@@ -1045,18 +1072,12 @@ func prepareLinuxBundle(image: URL, bundle: URL) throws -> Bool {
     }
     let source = image.appendingPathComponent("disk.raw")
     _ = try regularFile(source)
-    guard mkdir(bundle.path, 0o700) == 0 else { throw Failure("\(bundle.path): mkdir: \(errnoText(errno))") }
-    let disk = bundle.appendingPathComponent("disk.raw")
-    do {
-        guard chmod(bundle.path, 0o700) == 0 else { throw Failure("\(bundle.path): chmod: \(errnoText(errno))") }
-        // The base is root's and 0444; the clone is this account's, and the VM writes it.
-        try cloneFile(source, disk, flags: CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)
-        guard chmod(disk.path, 0o600) == 0 else { throw Failure("\(disk.path): chmod: \(errnoText(errno))") }
-    } catch {
-        unlink(disk.path)
-        rmdir(bundle.path)
-        throw error
-    }
+    let dir = try NewBundleDirectory.make(bundle)
+    var finished = false
+    defer { if !finished { dir.discard() } }
+    // The base is root's and 0444; the clone is this account's, and the VM writes it.
+    try dir.cloneWritable(source, as: "disk.raw", flags: CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)
+    finished = true
     return true
 }
 
@@ -1189,6 +1210,7 @@ func supervisorConfig(_ args: [String]) throws -> SupervisorConfig {
 }
 
 func superviseCommand(_ args: [String]) throws -> Int32 {
+    logTimestamps()  // its output, and its children's, is a log an operator dates events from
     let supervisor = try Supervisor(supervisorConfig(args))
     supervisor.run()
     return 0

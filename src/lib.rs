@@ -11,6 +11,7 @@
 //! speed, warm caches, control — not cost.
 
 pub mod attention;
+pub mod attribution;
 pub mod audit;
 pub mod auth;
 pub mod authorship;
@@ -33,10 +34,13 @@ pub mod freeze;
 pub mod gate;
 pub mod git_mirror;
 pub mod github;
+pub mod hints;
 pub mod host;
 pub mod image;
 pub mod instance;
+pub mod job_start;
 pub mod jobs_view;
+pub mod learner;
 pub mod limiter;
 pub mod lock;
 pub mod logline;

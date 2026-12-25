@@ -19,8 +19,10 @@ done_ok=0
 
 say() {
     # The launcher's serial port is a virtio console: hvc0 in the guest.
-    # The newline first: getty's login prompt shares hvc0 and ends with no
-    # newline, and root reads a result only at the start of a line.
+    # The newline first: in the build VM getty is already up on hvc0 when
+    # this script starts, and step 5's mask keeps it off later boots only,
+    # so its login prompt still shares the console here. That prompt ends
+    # with no newline, and root reads a result only at the start of a line.
     if [ -c /dev/hvc0 ]; then
         printf '\n%s\n' "$1" >/dev/hvc0 || true
     else
@@ -136,12 +138,29 @@ else
     chmod 0644 /etc/resolv.conf
 fi
 
-# 5. No way in.
+# 5. No way in: no SSH, no root password, and no login prompt on the
+#    console. The launcher attaches no reader to hvc0, so a getty there
+#    serves nobody and only writes onto the line faber reports on. Mask it,
+#    and every getty@ the image enables, then check each mask held.
 step=5
 if dpkg-query -W -f='${Status}' openssh-server 2>/dev/null | grep -q 'install ok installed'; then
     apt-get purge -y openssh-server
 fi
 passwd -l root
+gettys="serial-getty@hvc0.service"
+for wanted in /etc/systemd/system/getty.target.wants/getty@*.service; do
+    if [ -L "$wanted" ] || [ -e "$wanted" ]; then
+        gettys="$gettys ${wanted##*/}"
+    fi
+done
+# shellcheck disable=SC2086 # unit names, split on purpose
+systemctl mask $gettys
+# is-enabled exits non-zero for a masked unit: read only what it prints.
+for unit in $gettys; do
+    if [ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" != masked ]; then
+        exit 1
+    fi
+done
 
 # 6. Docker listens on no network port.
 step=6

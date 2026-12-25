@@ -19,7 +19,7 @@
 //! denied_actors  = ["dependabot[bot]"]
 //!
 //! # Autolimiter — memory-budget admission for Docker jobs (all keys optional).
-//! # See docs/autolimiter.md. Concurrency is emergent from the budget.
+//! # See guide/autolimiter.md. Concurrency is emergent from the budget.
 //! # `native_concurrency` is still accepted and shown, but limits nothing: the
 //! # native backend it counted is gone (ADR-0052).
 //! [autolimit]
@@ -104,6 +104,10 @@
 //! # "unstated": as before, warned at boot.
 //! keep_memory_gib = 16                # RAM the Docker VM and CI must leave the machine (example)
 //! keep_cpus = 2                       # cores CI must leave idle for the machine (example)
+//! # While that pressure or swap hold is on, faber still runs one job. true also
+//! # admits, beside it, up to 2 Docker jobs whose memory cap is at most 1 GiB
+//! # (ADR-0021, amendment of 2026-11-28). Absent or false: one job, as before.
+//! machine_hold_light_extras = false
 //! # recreatable_projects and recreatable_volumes (ADR-0016) are still read, so an
 //! # old config boots, but they do nothing since ADR-0026: faber no longer reclaims
 //! # from Docker Desktop. Boot and `faber check-config` warn while either is set.
@@ -144,6 +148,10 @@
 //! # that grants one (ADR-0026). Absent is "unstated": every job on a granting
 //! # profile gets a daemon, as before, warned at boot. The cut sets it true.
 //! # dind_requires_label = true
+//! # Show a neutral dashboard row when a faster way to run jobs exists on this
+//! # host and is off (a git mirror, say), with what the step it shortens costs
+//! # here. A hint changes nothing faber does. false = no hints.
+//! speed_hints = true
 //!
 //! # Registry credentials for the images a *job* pulls. HELD: a credential mounted
 //! # into a job can be read by the job's code, so faber mounts none, and
@@ -182,13 +190,13 @@
 //! AWS_SECRET_ACCESS_KEY = "{secret}"  # DOCKER_*... Buckets are the job's to create,
 //! AWS_REGION = "us-east-1"            # public ones too (ADR-0062).
 //!
-//! # The pull-through mirror jobs fetch through (docs/mirrors.md). The section is
+//! # The pull-through mirror jobs fetch through (guide/mirrors.md). The section is
 //! # the switch: absent, faber makes no Docker call for it at all. Present, faber
 //! # runs one `faber-mirror` container (image `faber-mirror:<faber version>`,
 //! # built by deploy/build-mirror-image.sh) and profiles with `mirror = true`
 //! # are pointed at it while it is healthy. Applies on restart. `[mirror.lfs]`
 //! # holds faber's GitHub token on the Docker engine, so like `git_mirror` it is
-//! # refused while a docker profile grants dind (docs/git-mirror.md).
+//! # refused while a docker profile grants dind (guide/git-mirror.md).
 //! [mirror]
 //! max_size_gib = 20                   # the cache volume's limit (default 20, > 0)
 //!
@@ -209,6 +217,9 @@
 //!                                     # account `sudo faber setup` creates
 //! memory_mib = 8192                   # what each takes of the share; no
 //!                                     # profile's VM may be larger
+//! tools_disk_idle_ttl_hours = 168     # evict a tools disk (~200 MiB, one per
+//!                                     # runner version and agent build) no job
+//!                                     # has used for this long; 0 = never
 //!
 //! # The trust boundary this host enforces (issue #42). Every key here NARROWS:
 //! # there is nothing in this section that lets faber run something it would
@@ -242,6 +253,14 @@
 //! # dispatched workflow's labels and secrets (ADR-0059). Turning it on warns at
 //! # every boot.
 //! allow_job_token_dispatches = false
+//! # Every runner faber starts waits, at job start, for faber's verdict on the
+//! # job GitHub actually gave it (ADR-0059). faber looks for that job for up to
+//! # job_start_search_secs; the runner's hook waits up to job_start_deadline_secs
+//! # and then applies the outcome decided when the runner was minted. Both must
+//! # outlast one poll interval plus a daemon restart, and the search must end
+//! # before the hook's deadline.
+//! job_start_search_secs = 120
+//! job_start_deadline_secs = 180
 //!
 //! # Each profile leads with the `faber` tag (so a job's `runs-on` self-documents
 //! # who provisions it) plus a per-executor label that routes to the backend.
@@ -277,13 +296,13 @@
 //!                             # faber writes, mount it read-only at /runner/_git
 //!                             # and export $FABER_GIT_MIRROR (ADR-0035). Default
 //!                             # false. The workflow needs one step and
-//!                             # `clean: false` on checkout: docs/git-mirror.md.
+//!                             # `clean: false` on checkout: guide/git-mirror.md.
 //!                             # Refused while any docker profile grants
 //!                             # dind: the refresh holds faber's token.
 //! mirror = true               # point jobs at the pull-through mirror while it is
 //!                             # healthy: it joins the job's network as
 //!                             # `faber-mirror`, and faber exports $FABER_MIRROR.
-//!                             # Default false; needs [mirror] (docs/mirrors.md).
+//!                             # Default false; needs [mirror] (guide/mirrors.md).
 //! drop_grants = ["192.0.2.5/32 5432/tcp"]
 //!                             # grants in /etc/faber/grants.toml this profile's
 //!                             # jobs must not have (ADR-0026). It only narrows:
@@ -333,7 +352,7 @@ const TOML_HEADER: &str = "\
 
 ";
 
-// --- autolimiter defaults (see docs/autolimiter.md) ------------------------
+// --- autolimiter defaults (see guide/autolimiter.md) ------------------------
 /// Held back from the probed VM memory as Docker-Desktop overhead + a growth
 /// cushion for co-tenant dev stacks. `budget = MemTotal − reserve`.
 pub const DEFAULT_RESERVE_MIB: u64 = 5120;
@@ -1136,13 +1155,35 @@ pub struct MacosVmFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u8>,
     /// What each takes of the machine share (ADR-0021), in MiB, 1024 to 262144.
-    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`]. Once set, no `macos-vm`
-    /// profile may give its VM more.
+    /// Absent = [`crate::vm::admit::MACOS_VM_MIB`], and each VM is charged the
+    /// larger of its profile's `memory_mib` and that figure (#21). Once set, no
+    /// `macos-vm` profile may give its VM more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
+    /// Hours a tools disk may sit unused before the janitor evicts it (it is
+    /// rebuilt on the next job that needs it). Absent =
+    /// [`DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS`]; `0` = never evict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_disk_idle_ttl_hours: Option<u64>,
 }
 
+/// The tools-disk idle window when `[macos_vm] tools_disk_idle_ttl_hours` is absent.
+pub const DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 168;
+
+/// The most `tools_disk_idle_ttl_hours` may be: ten years, well inside a `Duration`.
+const MAX_TOOLS_DISK_IDLE_TTL_HOURS: u64 = 24 * 365 * 10;
+
 impl MacosVmFile {
+    /// How long a tools disk may sit unused before eviction: `None` when
+    /// eviction is off (`0`).
+    pub fn tools_disk_idle(&self) -> Option<std::time::Duration> {
+        let hours = self
+            .tools_disk_idle_ttl_hours
+            .unwrap_or(DEFAULT_TOOLS_DISK_IDLE_TTL_HOURS)
+            .min(MAX_TOOLS_DISK_IDLE_TTL_HOURS);
+        (hours > 0).then(|| std::time::Duration::from_secs(hours * 3600))
+    }
+
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -1164,6 +1205,15 @@ impl MacosVmFile {
         {
             errs.push("macos_vm.memory_mib must be 1024 to 262144".to_string());
         }
+        if self
+            .tools_disk_idle_ttl_hours
+            .is_some_and(|h| h > MAX_TOOLS_DISK_IDLE_TTL_HOURS)
+        {
+            errs.push(format!(
+                "macos_vm.tools_disk_idle_ttl_hours must be 0 (never evict) to \
+                 {MAX_TOOLS_DISK_IDLE_TTL_HOURS}"
+            ));
+        }
         errs
     }
 
@@ -1183,7 +1233,9 @@ pub struct VmLayout {
     pub linux_vm: bool,
     /// How many macOS VMs may run at once.
     pub macos_vms: usize,
-    /// What each macOS VM takes of the machine share, MiB.
+    /// What each macOS VM takes of the machine share, MiB, at the least. An
+    /// absent key leaves this at 8 GiB, and each VM is charged the larger of its
+    /// profile's `memory_mib` and this (#21); a written key also caps profiles.
     pub macos_vm_mib: u64,
 }
 
@@ -1219,7 +1271,7 @@ impl FileConfig {
 }
 
 /// `[mirror]`: the pull-through mirror service (ADR-0047,
-/// docs/mirrors.md). The section's
+/// guide/mirrors.md). The section's
 /// presence is the switch; its keys only size it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1447,6 +1499,116 @@ pub struct GatePolicy {
     /// on, faber warns at every boot and on the dashboard.
     #[serde(default)]
     pub allow_job_token_dispatches: bool,
+    /// How long faber looks for the job a runner was handed, and judges it,
+    /// once it notices the assignment (ADR-0059 §2). It gives up before the
+    /// hook's deadline, [`Self::job_start_deadline_secs`].
+    #[serde(default = "default_job_start_search_secs")]
+    pub job_start_search_secs: u64,
+    /// How long a runner's job-started hook waits for faber's verdict before it
+    /// applies the outcome decided at mint (ADR-0059 §1).
+    #[serde(default = "default_job_start_deadline_secs")]
+    pub job_start_deadline_secs: u64,
+}
+
+/// [`GatePolicy::job_start_search_secs`] when unstated: two minutes, which
+/// outlasts the default poll interval plus a daemon restart.
+pub const DEFAULT_JOB_START_SEARCH_SECS: u64 = 120;
+/// [`GatePolicy::job_start_deadline_secs`] when unstated: a minute past the
+/// search, so a verdict faber found at the end of it still reaches the hook.
+pub const DEFAULT_JOB_START_DEADLINE_SECS: u64 = 180;
+/// What a daemon restart is allowed to take, on top of one poll interval, when
+/// the job-start deadlines are checked (ADR-0059 §2: "both outlast one poll
+/// interval plus a daemon restart").
+pub const JOB_START_RESTART_SECS: u64 = 60;
+/// How long before the hook's deadline faber's search must end, so the verdict
+/// it found last still has time to be delivered.
+pub const JOB_START_DELIVERY_SECS: u64 = 30;
+
+fn default_job_start_search_secs() -> u64 {
+    DEFAULT_JOB_START_SEARCH_SECS
+}
+
+fn default_job_start_deadline_secs() -> u64 {
+    DEFAULT_JOB_START_DEADLINE_SECS
+}
+
+/// The two job-start deadlines in force (ADR-0059 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobStartDeadlines {
+    /// How long faber searches for, and judges, the job a runner took.
+    pub search: Duration,
+    /// How long the runner's hook waits for the verdict.
+    pub hook: Duration,
+}
+
+impl Default for JobStartDeadlines {
+    fn default() -> Self {
+        Self {
+            search: Duration::from_secs(DEFAULT_JOB_START_SEARCH_SECS),
+            hook: Duration::from_secs(DEFAULT_JOB_START_DEADLINE_SECS),
+        }
+    }
+}
+
+impl GatePolicy {
+    /// What is wrong with the job-start deadlines under `poll_secs`, as
+    /// `faber check-config` and the settings save print it. Empty when nothing
+    /// is.
+    pub fn job_start_errors(&self, poll_secs: u64) -> Vec<String> {
+        let mut errs = Vec::new();
+        let floor = poll_secs.saturating_add(JOB_START_RESTART_SECS);
+        if self.job_start_search_secs < floor {
+            errs.push(format!(
+                "gate.job_start_search_secs must be at least {floor} — one poll interval \
+                 ({poll_secs} s) plus {JOB_START_RESTART_SECS} s for a daemon restart \
+                 (ADR-0059 §2)"
+            ));
+        }
+        let hook_floor = self
+            .job_start_search_secs
+            .saturating_add(JOB_START_DELIVERY_SECS);
+        if self.job_start_deadline_secs < hook_floor {
+            errs.push(format!(
+                "gate.job_start_deadline_secs must be at least {hook_floor} — \
+                 {JOB_START_DELIVERY_SECS} s past gate.job_start_search_secs, so faber gives \
+                 up its search before the runner's hook gives up waiting (ADR-0059 §2)"
+            ));
+        }
+        errs
+    }
+
+    /// The deadlines a daemon runs with under `poll_secs`. Values
+    /// [`Self::job_start_errors`] refuses are warned about and raised to the
+    /// least that satisfies it, never refused at boot (AGENTS.md).
+    pub fn job_start_deadlines(&self, poll_secs: u64) -> JobStartDeadlines {
+        for e in self.job_start_errors(poll_secs) {
+            tracing::warn!("{e}; using the least value that is");
+        }
+        let search = self
+            .job_start_search_secs
+            .max(poll_secs.saturating_add(JOB_START_RESTART_SECS));
+        let hook = self
+            .job_start_deadline_secs
+            .max(search.saturating_add(JOB_START_DELIVERY_SECS));
+        JobStartDeadlines {
+            search: Duration::from_secs(search),
+            hook: Duration::from_secs(hook),
+        }
+    }
+}
+
+/// The variables of a runner's environment that are faber's to set, never a
+/// profile's (ADR-0059 §1, #66): the JIT config the runner registers with, and
+/// the job-started hook that judges what it runs. Docker resolves a repeated
+/// `-e` to its last occurrence, so a profile `env` naming either would decide
+/// it. `faber check-config` and the settings save refuse a profile that names
+/// one; a daemon booting with one warns and leaves it out of the runner.
+pub const FABER_OWNED_ENV: [&str; 2] = ["RUNNER_JITCONFIG", "ACTIONS_RUNNER_HOOK_JOB_STARTED"];
+
+/// The faber-owned variable `name` is, if it is one. Matched after trimming, as
+/// Docker would read the name.
+pub fn faber_owned_env(name: &str) -> Option<&'static str> {
+    FABER_OWNED_ENV.into_iter().find(|n| *n == name.trim())
 }
 
 /// The boot warning and dashboard notice while `[gate]
@@ -1475,6 +1637,8 @@ impl Default for GatePolicy {
             allow_public_repos: false,
             on_bypass: crate::gate::OnBypass::default(),
             allow_job_token_dispatches: false,
+            job_start_search_secs: DEFAULT_JOB_START_SEARCH_SECS,
+            job_start_deadline_secs: DEFAULT_JOB_START_DEADLINE_SECS,
         }
     }
 }
@@ -2168,7 +2332,7 @@ impl ServiceFile {
     }
 }
 
-/// What boot says about the mirror settings it will not act on (docs/mirrors.md):
+/// What boot says about the mirror settings it will not act on (guide/mirrors.md):
 /// an invalid `[mirror]`, which keeps the mirror off; `mirror = true` on a
 /// profile that cannot use it; and `mirror = true` with no `[mirror]` to point
 /// it at. Warnings, never a refusal to boot (AGENTS.md). The last one is not a
@@ -2648,6 +2812,18 @@ pub struct HostPolicy {
     /// [`HostPolicy::keep_memory_gib`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_cpus: Option<u64>,
+    /// Whether a machine hold (ADR-0021 §2c: memory pressure or growing swap)
+    /// also admits *light extras* beside its floor of one job — ADR-0021,
+    /// amendment of 2026-11-28. With `true`, while a job that is not an extra
+    /// runs, up to [`crate::limiter::LIGHT_EXTRAS_MAX`] Docker claims whose
+    /// memory cap is at most [`crate::limiter::LIGHT_EXTRA_MAX_MIB`] are
+    /// admitted beside it; every gate after the machine hold still binds them.
+    ///
+    /// Widens admission under pressure, so it ships off: absent (and `false`)
+    /// keeps the floor at one job, exactly as before this key (AGENTS.md).
+    /// Read at boot, like the rest of `[host]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_hold_light_extras: Option<bool>,
     /// Ignored since ADR-0026 (formerly ADR-0016: compose project prefixes whose
     /// images were declared recreatable). Faber no longer reclaims from Docker
     /// Desktop. Kept so an existing config still parses; a non-empty value warns
@@ -2795,6 +2971,14 @@ pub struct HostPolicy {
     /// holding unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dind_requires_label: Option<bool>,
+    /// Show speed-up hints on the dashboard: a faster way to run jobs that this
+    /// host has and leaves off, with what the step it shortens costs here (ADR
+    /// faber-says-when-a-faster-way-to-run-jobs-is-off). On by default, and safe
+    /// to be: a hint is a neutral dashboard row that changes nothing faber does,
+    /// stops no job and can be dismissed, and a host with nothing to gain gets
+    /// none. `false` turns every hint off. Needs a restart. See [`crate::hints`].
+    #[serde(default = "default_true")]
+    pub speed_hints: bool,
 }
 
 fn default_true() -> bool {
@@ -2825,6 +3009,7 @@ impl Default for HostPolicy {
             disk_admission_floor_gib: None,
             keep_memory_gib: None,
             keep_cpus: None,
+            machine_hold_light_extras: None,
             recreatable_projects: Vec::new(),
             recreatable_volumes: Vec::new(),
             network_pool: String::new(),
@@ -2836,6 +3021,7 @@ impl Default for HostPolicy {
             prevent_sleep: None,
             prevent_sleep_while_busy: None,
             dind_requires_label: None,
+            speed_hints: default_true(),
         }
     }
 }
@@ -2894,6 +3080,12 @@ impl HostPolicy {
     /// [`HostPolicy::dind_requires_label`] resolved into its three states.
     pub fn dind_label_rule(&self) -> DindLabelRule {
         DindLabelRule::from_key(self.dind_requires_label)
+    }
+
+    /// Whether a machine hold admits light extras beside its one job
+    /// ([`HostPolicy::machine_hold_light_extras`]): only when stated `true`.
+    pub fn light_extras_under_hold(&self) -> bool {
+        self.machine_hold_light_extras == Some(true)
     }
 
     /// `keep_memory_gib` and `keep_cpus`, as the machine's share (ADR-0021 §2).
@@ -3587,6 +3779,7 @@ impl FileConfig {
         if self.poll_interval_secs == 0 {
             errs.push("poll_interval_secs must be at least 1".into());
         }
+        errs.extend(self.gate.job_start_errors(self.poll_interval_secs));
 
         // The autoupdate knobs are only checked for shapes that would make the
         // updater unable to work at all. A wrong-but-valid repo is not something
@@ -3651,7 +3844,7 @@ impl FileConfig {
             if p.mirror && p.backend != BackendKind::Docker {
                 errs.push(format!(
                     "profile '{}': mirror needs a docker backend — only a container can join \
-                     the mirror's network (docs/mirrors.md)",
+                     the mirror's network (guide/mirrors.md)",
                     p.name
                 ));
             }
@@ -3767,6 +3960,15 @@ impl FileConfig {
             }
             if p.env.keys().any(|k| k.trim().is_empty()) {
                 errs.push(format!("{who}: env names must not be blank"));
+            }
+            // ADR-0059 §1: faber sets these after a profile's `env`, but a
+            // profile naming one means the operator expects it to decide, and a
+            // future reordering would let it. Refused where a human is looking.
+            for name in p.env.keys().filter_map(|k| faber_owned_env(k)) {
+                errs.push(format!(
+                    "{who}: env must not set {name} — faber sets it on every runner it starts \
+                     (ADR-0059)"
+                ));
             }
             if matches!(p.backend, BackendKind::MacosVm) {
                 errs.extend(
@@ -4400,7 +4602,26 @@ impl FileConfig {
                         if let Some(d) = &p.dind_image {
                             cfg.dind_image = d.clone();
                         }
-                        cfg.env = p.env.clone();
+                        // ADR-0059 §1: a faber-owned name is warned about and
+                        // left out, never refused at boot (AGENTS.md).
+                        cfg.env = p
+                            .env
+                            .iter()
+                            .filter(|(k, _)| match faber_owned_env(k) {
+                                Some(name) => {
+                                    tracing::warn!(
+                                        "profile '{}': env sets {name}, which faber sets on \
+                                         every runner it starts (ADR-0059) — leaving the \
+                                         profile's value out. Run `faber check-config` to fix \
+                                         the file.",
+                                        p.name
+                                    );
+                                    false
+                                }
+                                None => true,
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
                         cfg.cache_volume = p.cache_volume;
                         cfg.git_mirror = p.git_mirror;
                         cfg.mirror = p.mirror;
@@ -4733,6 +4954,151 @@ impl Overrides {
         std::fs::rename(&tmp, path).with_context(|| format!("renaming onto {}", path.display()))?;
         Ok(())
     }
+}
+
+/// The overrides that are amounts of the VM's memory (#33): [`Overrides::reserve_mib`]
+/// and [`Overrides::headroom_mib`]. A per-user install sized them for the VM it
+/// ran on, Docker Desktop's, which is not the engine VM faber runs now
+/// (ADR-0026): a reserve larger than the whole engine VM floors the budget at
+/// 1 MiB and parks every claim. So `sudo faber setup` drops them from the
+/// `overrides.json` it migrates, and `config.toml`'s values, or the defaults,
+/// apply, as after a settings save (`drop_tuning_overrides`). The rest of the
+/// file, pins, holds and the other knobs, is the operator's and is kept.
+pub const VM_SIZED_TUNING: [&str; 2] = ["reserve_mib", "headroom_mib"];
+
+/// The hidden subcommand `sudo faber setup` runs, as `_faber`, on the
+/// `overrides.json` it migrated: root never parses what it copies.
+pub const DROP_VM_TUNING_COMMAND: &str = "drop-vm-tuning";
+
+/// The argv (after the program) of [`DROP_VM_TUNING_COMMAND`] on `overrides`.
+pub fn drop_vm_tuning_args(overrides: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        DROP_VM_TUNING_COMMAND.into(),
+        "--overrides".into(),
+        overrides.as_os_str().to_owned(),
+    ]
+}
+
+/// The temporary file [`drop_vm_sized_tuning_at`] writes beside `name` before
+/// renaming it over `name`. A fixed name, so setup can remove what a killed
+/// rewrite left behind.
+pub fn vm_tuning_tmp_name(name: &str) -> String {
+    format!("{name}.rewrite")
+}
+
+/// The [`VM_SIZED_TUNING`] knobs a rewrite dropped, each with the value it had.
+pub type DroppedKnobs = Vec<(&'static str, serde_json::Value)>;
+
+/// What [`drop_vm_sized_tuning_at`] did to an overrides file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmTuning {
+    /// Neither knob is in the file, which is left as it is.
+    Absent,
+    /// The knobs dropped, each with the value it had.
+    Dropped(DroppedKnobs),
+    /// The file does not parse as overrides. The daemon ignores such a file
+    /// whole ([`Overrides::load`]), these knobs with it, so it is left as it
+    /// is.
+    Unparsed(String),
+}
+
+impl std::fmt::Display for VmTuning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VmTuning::Absent => write!(
+                f,
+                "no {} or {} to drop; left as it is",
+                VM_SIZED_TUNING[0], VM_SIZED_TUNING[1]
+            ),
+            VmTuning::Dropped(knobs) => {
+                let list: Vec<String> = knobs.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                write!(
+                    f,
+                    "dropped {}: sized for the VM the per-user install ran on, not the engine \
+                     VM; config.toml's value applies",
+                    list.join(", ")
+                )
+            }
+            VmTuning::Unparsed(why) => write!(
+                f,
+                "does not parse as overrides ({why}); left as it is, and the daemon ignores it"
+            ),
+        }
+    }
+}
+
+/// `text` without [`VM_SIZED_TUNING`], and the values the knobs had: `Ok(None)`
+/// when neither is there. Every other key, known to this binary or not, is
+/// kept with its value. `Err` when the text is not overrides the daemon would
+/// read.
+pub fn drop_vm_sized_tuning(text: &str) -> Result<Option<(String, DroppedKnobs)>, String> {
+    serde_json::from_str::<Overrides>(text).map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "not a JSON object".to_string())?;
+    let dropped: DroppedKnobs = VM_SIZED_TUNING
+        .iter()
+        .filter_map(|&k| object.remove(k).map(|v| (k, v)))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(None);
+    }
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    Ok(Some((text, dropped)))
+}
+
+/// Drop [`VM_SIZED_TUNING`] from the overrides file at `path`, in place: the
+/// new text goes to [`vm_tuning_tmp_name`] beside it, with the file's own
+/// permissions, and is renamed over it. A failure leaves the file as it was
+/// and removes the temporary one. Run as `_faber` by setup
+/// ([`DROP_VM_TUNING_COMMAND`]).
+pub fn drop_vm_sized_tuning_at(path: &Path) -> anyhow::Result<VmTuning> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(VmTuning::Unparsed("not UTF-8".to_string()))
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let (text, dropped) = match drop_vm_sized_tuning(&text) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(VmTuning::Absent),
+        Err(why) => return Ok(VmTuning::Unparsed(why)),
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("{} has no UTF-8 file name", path.display()))?;
+    let tmp = path.with_file_name(vm_tuning_tmp_name(name));
+    let written = (|| -> anyhow::Result<()> {
+        let permissions = std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions();
+        // What a rewrite killed half-way left behind.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {}", tmp.display()))
+            }
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        file.set_permissions(permissions)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming onto {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(VmTuning::Dropped(dropped))
 }
 
 /// The permission bits `FileConfig::save_to` copies from the file it replaces
@@ -5723,6 +6089,35 @@ mod tests {
         assert!(partial.validate().is_empty(), "{:?}", partial.validate());
     }
 
+    #[test]
+    fn light_extras_under_a_hold_ship_off_and_survive_the_round_trip() {
+        // ADR-0021, amendment of 2026-11-28: absent keeps one job, and a config
+        // without the key serializes byte-identical to one written before it.
+        let unstated = with_host("keep_memory_gib = 16");
+        assert_eq!(unstated.host.machine_hold_light_extras, None);
+        assert!(!unstated.host.light_extras_under_hold());
+        let text = unstated.to_toml().unwrap();
+        assert!(!text.contains("light_extras"), "{text}");
+        let reread: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(reread.to_toml().unwrap(), text);
+
+        for (line, want, on) in [
+            ("machine_hold_light_extras = true", Some(true), true),
+            ("machine_hold_light_extras = false", Some(false), false),
+        ] {
+            let c = with_host(&format!("keep_memory_gib = 16\n{line}"));
+            assert_eq!(c.host.machine_hold_light_extras, want, "{line}");
+            assert_eq!(c.host.light_extras_under_hold(), on, "{line}");
+            // `faber check-config` judges a file by these.
+            assert!(c.validate().is_empty(), "{:?}", c.validate());
+            assert!(crate::update::config_errors(&c, false).is_empty(), "{line}");
+            let text = c.to_toml().unwrap();
+            assert!(text.contains(line), "{text}");
+            let reread: FileConfig = toml::from_str(&text).unwrap();
+            assert_eq!(reread.host.machine_hold_light_extras, want, "{line}");
+        }
+    }
+
     fn with_update(update: &str) -> FileConfig {
         toml::from_str(&format!(
             r#"
@@ -6618,6 +7013,78 @@ image = "macos-27"
         assert!(!b.allow_public_repos);
     }
 
+    /// ADR-0059 §1, #66: a profile's `env` naming a variable faber sets on
+    /// every runner is refused where a human is looking, and left out of the
+    /// runner by a daemon booting with it.
+    #[test]
+    fn a_profile_env_naming_a_faber_variable_is_refused_and_dropped_at_boot() {
+        for name in FABER_OWNED_ENV {
+            let text = format!(
+                r#"
+topic = "faber"
+[[profile]]
+name = "d"
+labels = ["faber", "docker"]
+backend = "docker"
+image = "faber-runner:local"
+dind = false
+[profile.env]
+{name} = "/elsewhere.js"
+KEPT = "1"
+"#
+            );
+            let cfg: FileConfig = toml::from_str(&text).unwrap();
+            let errs = cfg.validate_structural();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains(name) && e.contains("must not set")),
+                "{name}: {errs:?}"
+            );
+            let profiles = cfg.into_profiles("2.335.1").unwrap();
+            let Backend::Docker(d) = &profiles[0].backend else {
+                panic!("a docker profile");
+            };
+            assert!(!d.env.contains_key(name), "{name} reached the runner");
+            assert_eq!(d.env.get("KEPT").map(String::as_str), Some("1"));
+        }
+        // A name that only looks like one is not refused.
+        assert_eq!(faber_owned_env("ACTIONS_RUNNER_HOOK_JOB_COMPLETED"), None);
+        assert_eq!(
+            faber_owned_env(" RUNNER_JITCONFIG "),
+            Some("RUNNER_JITCONFIG")
+        );
+    }
+
+    /// ADR-0059 §2: both job-start deadlines come from config, outlast a poll
+    /// plus a restart, and the search ends before the hook's deadline.
+    #[test]
+    fn the_job_start_deadlines_outlast_a_poll_and_end_in_order() {
+        let gate = GatePolicy::default();
+        assert!(gate.job_start_errors(DEFAULT_POLL_SECS).is_empty());
+        assert_eq!(
+            gate.job_start_deadlines(DEFAULT_POLL_SECS),
+            JobStartDeadlines::default()
+        );
+        let cfg: FileConfig =
+            toml::from_str("[gate]\njob_start_search_secs = 90\njob_start_deadline_secs = 100\n")
+                .unwrap();
+        let errs = cfg.gate.job_start_errors(20);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("job_start_deadline_secs"));
+        assert!(cfg
+            .validate_structural()
+            .iter()
+            .any(|e| e.contains("job_start_deadline_secs")));
+        // A daemon raises what check-config refuses, never boots without it.
+        let d = cfg.gate.job_start_deadlines(20);
+        assert_eq!(d.search, Duration::from_secs(90));
+        assert_eq!(d.hook, Duration::from_secs(120));
+        // A slow poll raises the search too.
+        let d = gate.job_start_deadlines(300);
+        assert_eq!(d.search, Duration::from_secs(360));
+        assert_eq!(d.hook, Duration::from_secs(390));
+    }
+
     #[test]
     fn an_absent_on_bypass_records_and_a_stated_one_reaches_every_profile() {
         // ADR-0030: hosts rely on bypasses running today, so a config that says
@@ -7150,6 +7617,7 @@ image = "ghcr.io/owner/my-runner:latest"
         let bad = MacosVmFile {
             count: Some(3),
             memory_mib: Some(512),
+            ..Default::default()
         };
         assert_eq!(
             bad.errors(),
@@ -7250,6 +7718,34 @@ image = "ghcr.io/owner/my-runner:latest"
         );
         assert!(!linux[0].contains("sudo faber setup"), "{linux:?}");
         assert!(vm_layout_warnings(&cfg, false, true).is_empty());
+    }
+
+    #[test]
+    fn a_macos_vm_count_set_from_the_cli_needs_the_session_account() {
+        // Issue #47: `faber config set macos_vm.count 1` goes through `edit`,
+        // then the save's validation, which refuses it without the account.
+        fn absent() -> bool {
+            false
+        }
+        fn present() -> bool {
+            true
+        }
+        let facts = |probe: fn() -> bool| WallFacts {
+            is_linux: false,
+            vm_session_account: probe,
+            ..WallFacts::current()
+        };
+        let cfg = vm_profile("");
+        let on = crate::config_cli::edit(&cfg, "macos_vm.count", Some("1")).unwrap();
+        let errs = on.validate_with_facts(facts(absent));
+        assert!(
+            errs.iter().any(|e| e.contains("sudo faber setup")),
+            "{errs:?}"
+        );
+        assert!(on.validate_with_facts(facts(present)).is_empty());
+        // 0 is not a choice to turn them on: saved without the account.
+        let off = crate::config_cli::edit(&cfg, "macos_vm.count", Some("0")).unwrap();
+        assert!(off.validate_with_facts(facts(absent)).is_empty());
     }
 
     #[test]
@@ -7549,6 +8045,122 @@ image = "ghcr.io/owner/my-runner:latest"
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// An overrides file as a per-user install left it: both VM-sized knobs
+    /// (round example values), a pin, a hold, a repo hold and every other knob.
+    const MIGRATED_OVERRIDES: &str = r#"{
+        "native_concurrency": 2,
+        "reserve_mib": 40960,
+        "headroom_mib": 2048,
+        "margin": 1.25,
+        "hard_ceiling": 0,
+        "ceiling": 4,
+        "pinned_caps": {"owner/demo:build": {"runner": {"cpus": 2.0, "memory_mib": 4096}}},
+        "hold": {"reason": "maintenance", "since_ms": 1700000000000},
+        "repo_holds": [{"repo": "owner/demo", "reason": "r", "by": "gate", "since_ms": 1}]
+    }"#;
+
+    /// #33: setup's rewrite of a migrated `overrides.json` drops the two knobs
+    /// that are amounts of the old VM's memory, says what they were, and keeps
+    /// the pins, the holds and every other knob.
+    #[test]
+    fn a_migrated_overrides_file_loses_only_its_vm_sized_tuning() {
+        let (text, dropped) = drop_vm_sized_tuning(MIGRATED_OVERRIDES).unwrap().unwrap();
+        assert_eq!(
+            dropped,
+            vec![
+                ("reserve_mib", serde_json::json!(40960)),
+                ("headroom_mib", serde_json::json!(2048)),
+            ]
+        );
+        let back: Overrides = serde_json::from_str(&text).unwrap();
+        let before: Overrides = serde_json::from_str(MIGRATED_OVERRIDES).unwrap();
+        assert_eq!((back.reserve_mib, back.headroom_mib), (None, None));
+        assert_eq!(back.pinned_caps.len(), 1);
+        assert_eq!(
+            back.pinned_caps["owner/demo:build"].runner.memory_mib,
+            before.pinned_caps["owner/demo:build"].runner.memory_mib
+        );
+        assert_eq!(back.hold, before.hold);
+        assert_eq!(back.repo_holds, before.repo_holds);
+        assert_eq!(back.native_concurrency, Some(2));
+        assert_eq!(back.margin, Some(1.25));
+        assert_eq!(back.hard_ceiling, Some(0));
+        assert_eq!(back.ceiling, Some(HardCeiling::Fixed(4)));
+        // A key this binary does not know is kept too.
+        let (text, _) = drop_vm_sized_tuning(r#"{"reserve_mib": 1, "later_key": [1]}"#)
+            .unwrap()
+            .unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, serde_json::json!({"later_key": [1]}));
+    }
+
+    /// #33: a file with neither knob is not rewritten, and one the daemon
+    /// would not read is not touched either: it ignores such a file whole.
+    #[test]
+    fn overrides_without_vm_sized_tuning_are_left_as_they_are() {
+        let plain = r#"{"pinned_caps": {"k": {"runner": {"memory_mib": 4096}}}, "margin": 1.5}"#;
+        assert_eq!(drop_vm_sized_tuning(plain), Ok(None));
+        assert_eq!(drop_vm_sized_tuning("{}"), Ok(None));
+        assert!(drop_vm_sized_tuning("{ not json").is_err());
+        assert!(drop_vm_sized_tuning(r#"{"reserve_mib": "big"}"#).is_err());
+
+        let path = overrides_tmp("vm-tuning-plain");
+        std::fs::write(&path, plain).unwrap();
+        assert_eq!(drop_vm_sized_tuning_at(&path).unwrap(), VmTuning::Absent);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+        std::fs::write(&path, r#"{"reserve_mib": "big"}"#).unwrap();
+        assert!(matches!(
+            drop_vm_sized_tuning_at(&path).unwrap(),
+            VmTuning::Unparsed(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"reserve_mib": "big"}"#
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #33: the rewrite replaces the file whole, keeps its permissions and
+    /// clears what a killed rewrite left beside it; a failed one leaves the
+    /// file as it was and no temporary file.
+    #[test]
+    fn the_vm_tuning_rewrite_is_atomic() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = overrides_tmp("vm-tuning-file");
+        let dir = path.parent().unwrap().to_path_buf();
+        let tmp = dir.join(vm_tuning_tmp_name("overrides.json"));
+        std::fs::write(&path, MIGRATED_OVERRIDES).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(&tmp, "half a fi").unwrap();
+        let done = drop_vm_sized_tuning_at(&path).unwrap();
+        assert!(
+            done.to_string()
+                .starts_with("dropped reserve_mib = 40960, headroom_mib = 2048"),
+            "{done}"
+        );
+        let back: Overrides =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.reserve_mib, None);
+        assert_eq!(back.pinned_caps.len(), 1);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!tmp.exists());
+
+        // A directory that cannot take the temporary file: nothing changes.
+        std::fs::write(&path, MIGRATED_OVERRIDES).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes there anyway; the check needs an account that cannot.
+        let as_root = std::fs::write(dir.join("probe"), b"").is_ok();
+        let failed = drop_vm_sized_tuning_at(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !as_root {
+            assert!(failed.is_err(), "{failed:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), MIGRATED_OVERRIDES);
+            assert!(!tmp.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn repo_config_cannot_widen_trust() {
         // The whole safety argument: a PR-reachable `.faber/config.toml` is
@@ -7583,6 +8195,8 @@ allowed_events = ["pull_request_target"]"#,
             // be asking for its own pushed code to run.
             "[gate]\nallow_job_token_dispatches = true",
             "allow_job_token_dispatches = true",
+            "[gate]\njob_start_deadline_secs = 1",
+            "job_start_search_secs = 1",
         ] {
             assert!(
                 toml::from_str::<RepoConfig>(forbidden).is_err(),
@@ -7651,6 +8265,31 @@ allowed_events = ["pull_request_target"]"#,
         assert_eq!(cfg.runner_image.idle_ttl_hours, 168);
         assert_eq!(cfg.runner_image.build_timeout_secs, 1200);
         assert!(cfg.runner_image.dockerfile.is_none());
+    }
+
+    #[test]
+    fn tools_disk_idle_ttl_defaults_on_and_zero_turns_it_off() {
+        let h = |t: &str| {
+            FileConfig::load_from_str(t, "test")
+                .unwrap()
+                .macos_vm
+                .tools_disk_idle()
+        };
+        let hours = |n: u64| Some(std::time::Duration::from_secs(n * 3600));
+        assert_eq!(h(""), hours(168), "absent = 168 h");
+        assert_eq!(h("[macos_vm]\ncount = 1"), hours(168));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 24"), hours(24));
+        assert_eq!(h("[macos_vm]\ntools_disk_idle_ttl_hours = 0"), None);
+        let bad =
+            FileConfig::load_from_str("[macos_vm]\ntools_disk_idle_ttl_hours = 999999999", "test")
+                .unwrap();
+        assert!(
+            bad.macos_vm
+                .errors()
+                .iter()
+                .any(|e| e.contains("tools_disk_idle_ttl_hours")),
+            "check-config refuses an absurd window"
+        );
     }
 
     #[test]

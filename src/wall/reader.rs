@@ -164,10 +164,19 @@ pub fn now_unix_nanos() -> u64 {
 /// The time now on the host's monotonic clock (`CLOCK_MONOTONIC`), in
 /// nanoseconds; 0 if it cannot be read, which no probe proof accepts.
 ///
-/// One clock for every process on the host: the root checker stamps its
+/// One clock for the root checker and `_faber`: the checker stamps its
 /// counter reads with it and `_faber` compares its own readings against them
 /// ([`crate::vm::wall_proof`]). Unlike the wall clock it never steps, so a
 /// reading the checker took before a probe can never look newer than it.
+///
+/// That holds only while both processes share one time namespace. On Linux,
+/// `CLOCK_MONOTONIC` is offset per time namespace, and stamps taken in two
+/// of them do not compare: an offset could put a reading from before the
+/// probe after it. Nothing checks this at run time. It holds today because
+/// both run on the host itself, in its initial namespace, and the wall is pf,
+/// which is macOS only, where there are no time namespaces. Running either
+/// one in another time namespace (a container can be given one) would break
+/// the proof's ordering.
 pub fn now_monotonic_nanos() -> u64 {
     use std::os::raw::{c_int, c_long};
 

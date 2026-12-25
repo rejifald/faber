@@ -447,6 +447,12 @@ pub fn dry_run_report(status: u16, body: &str) -> anyhow::Result<DryRun> {
     Ok(DryRun { widened, base })
 }
 
+/// What a save of a Linux VM size answers: a running VM keeps its size through a
+/// daemon restart, so restarting faber does not apply it (#81).
+const LINUX_VM_SIZE_SAVED: &str = "saved; applies when the Linux VM next starts, and restarting \
+faber does not apply it: run faber drain, then faber engine stop as _faber (guide/manual-update.md, \
+--restart-vm)";
+
 /// What a save's answer means, as lines to print (`Ok`) or the refusal to
 /// exit with (`Err`). `key` is the one key changed (`None`: a whole file),
 /// `root` whether this ran as root. Every string from the daemon is
@@ -482,6 +488,9 @@ pub fn save_report(
             let pending = strings(&json["settings"]["pending_restart"]);
             out.push(match key {
                 Some(k) if crate::settings::is_live_key(k) => "applied live".to_string(),
+                Some(k) if crate::settings::is_linux_vm_size_key(k) => {
+                    LINUX_VM_SIZE_SAVED.to_string()
+                }
                 Some(k) => {
                     let waiting: Vec<&String> = pending
                         .iter()
@@ -799,6 +808,52 @@ mod tests {
         only_changed(&c, &e, &["profile", "0", "labels"]);
     }
 
+    /// `[macos_vm]` is skipped while empty, so `only_changed` has no table to
+    /// point into: compare everything else instead.
+    fn only_macos_vm_changed(before: &FileConfig, after: &FileConfig) {
+        let strip = |c: &FileConfig| {
+            let mut v = serde_json::to_value(c).unwrap();
+            v.as_object_mut().unwrap().remove("macos_vm");
+            v
+        };
+        assert_eq!(strip(before), strip(after));
+    }
+
+    #[test]
+    fn the_vm_layout_keys_are_set_unset_and_read_back() {
+        // Issue #47: the three keys reach `config set` through the form schema.
+        let c = cfg();
+        let e = edit(&c, "macos_vm.count", Some("0")).unwrap();
+        assert_eq!(e.macos_vm.count, Some(0));
+        only_macos_vm_changed(&c, &e);
+        let e = edit(&c, "macos_vm.memory_mib", Some("12288")).unwrap();
+        assert_eq!(e.macos_vm.memory_mib, Some(12288));
+        only_macos_vm_changed(&c, &e);
+        let e = edit(&c, "linux_vm.enabled", Some("false")).unwrap();
+        assert_eq!(e.linux_vm.enabled, Some(false));
+        only_changed(&c, &e, &["linux_vm", "enabled"]);
+
+        let mut set = c.clone();
+        set.macos_vm.count = Some(1);
+        set.macos_vm.memory_mib = Some(8192);
+        set.linux_vm.enabled = Some(true);
+        let e = edit(&set, "macos_vm.count", None).unwrap();
+        assert_eq!(e.macos_vm.count, None);
+        let e = edit(&set, "macos_vm.memory_mib", Some("")).unwrap();
+        assert_eq!(e.macos_vm.memory_mib, None);
+        let e = edit(&set, "linux_vm.enabled", None).unwrap();
+        assert_eq!(e.linux_vm.enabled, None);
+        // The read back is what `config get` prints: the saved value.
+        let text = edit(&c, "macos_vm.count", Some("0"))
+            .unwrap()
+            .to_toml()
+            .unwrap();
+        assert!(
+            text.contains("[macos_vm]") && text.contains("count = 0"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn unset_clears_optional_fields_and_empties_lists() {
         let mut c = cfg();
@@ -928,6 +983,26 @@ mod tests {
             save_report(200, &none, None, false).unwrap(),
             "saved and applied live"
         );
+    }
+
+    #[test]
+    fn a_linux_vm_size_says_it_applies_when_the_vm_next_starts() {
+        let ok = body(serde_json::json!({
+            "saved": true, "errors": [],
+            "settings": {"pending_restart": ["linux_vm"]},
+        }));
+        for key in ["linux_vm.memory_mib", "linux_vm.cpus"] {
+            let out = save_report(200, &ok, Some(key), false).unwrap();
+            assert!(
+                out.contains("applies when the Linux VM next starts"),
+                "{out}"
+            );
+            assert!(out.contains("faber engine stop"), "{out}");
+            assert!(!out.contains("restart faber to apply"), "{out}");
+        }
+        assert!(save_report(200, &ok, Some("linux_vm.enabled"), false)
+            .unwrap()
+            .contains("restart faber to apply: linux_vm"));
     }
 
     #[test]

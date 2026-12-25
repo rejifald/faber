@@ -2,6 +2,9 @@
 
 Instructions for coding agents. Read this before changing anything here.
 
+Installing or adopting faber for someone, rather than changing it? Follow
+[guide/install.md](guide/install.md) and its section for AI agents instead.
+
 ## Everything you write here is public
 
 Treat this repository as public. Whatever you push here is published, and git history
@@ -61,6 +64,9 @@ when you turn a real failure into a test fixture, an ADR or a bug report especia
   `cargo run --example privacy_scan -- <file>...`.
 - If you need real details to debug, keep them in local, untracked files or in the
   conversation, never in the tree or on GitHub.
+- Render a tracked screenshot from fixtures with placeholder names, never from a live
+  host, and read it yourself before it merges: the gate scans a binary's text, not its
+  pixels.
 - If something private is already published, stop and tell the owner. Don't try to
   rewrite history or delete it quietly yourself; the owner decides on rotation and
   clean-up.
@@ -242,9 +248,10 @@ is published. Consequences:
   **this** Mac only. A fix reaches the fleet only through a release (ADR-0031): Actions
   → Release, run on `main`; review the draft it leaves; Publish. `deploy/release.sh`
   can start the run, but only the owner's Publish click releases. A follower then waits
-  out `[update] maturity_secs` (24 hours unless set) before installing. Until the
-  ADR-0031 cut no release can install, so hosts are updated by hand: see
-  [docs/manual-update.md](docs/manual-update.md).
+  out `[update] maturity_secs` (24 hours unless set) before installing. A build of
+  `main` put on a host between releases ([guide/manual-update.md](guide/manual-update.md))
+  must carry the last release's version stamp, or a follower's own updater
+  replaces it with that release.
 - A follower does not hammer a release it cannot install. A refused release is held for
   one poll interval, and one GitHub could not answer about backs off from 60 s up to the
   poll interval. A new tag ends the hold, and so does a restart; *Check now* does not.

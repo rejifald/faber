@@ -52,8 +52,9 @@ use tracing::{debug, info, warn};
 
 use crate::cache;
 use crate::docker::{
-    docker_lines, docker_rm, docker_stdout, live_status_filters, CLI_TIMEOUT, KIND_DIND, KIND_NET,
-    KIND_REGISTRY_AUTH, KIND_RUNNER, KIND_VOL, LABEL_ID, LABEL_KIND, LABEL_OWNED, TEARDOWN_TIMEOUT,
+    docker_lines, docker_rm, docker_stdout, live_status_filters, CLI_TIMEOUT, KIND_DIND, KIND_HOOK,
+    KIND_NET, KIND_REGISTRY_AUTH, KIND_RUNNER, KIND_VOL, LABEL_ID, LABEL_KIND, LABEL_OWNED,
+    TEARDOWN_TIMEOUT,
 };
 use crate::host;
 use crate::image::EvictTier;
@@ -64,7 +65,11 @@ use crate::untrusted;
 
 /// Sweep once immediately, then every `interval`, forever. Spawned by the
 /// daemon alongside the reconcile loop when a Docker profile is configured.
-pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
+pub async fn run_loop(
+    orch: Arc<Orchestrator>,
+    interval: Duration,
+    tools_disk_idle: Option<Duration>,
+) {
     let tick = janitor_tick(interval);
     info!(
         "janitor: checking disk every {tick:?}, sweeping leaked docker resources \
@@ -90,12 +95,10 @@ pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
              (ADR-0055)"
         );
     }
-    if !cache::operator_set(cache_age, policy.cache_max_gib) {
-        info!(
-            "janitor: no cache limit set — cache entries are freed, least recently used \
-             first, only when the disk falls below its floor (ADR-0055)"
-        );
-    }
+    info!(
+        "janitor: {}",
+        cache::pressure_boot_line(cache_age, policy.cache_max_gib)
+    );
     // Start with a full interval of credit so the first pass sweeps immediately:
     // a previous process — or a Docker restart — may have leaked, and reclaiming
     // that is exactly what a startup sweep is for.
@@ -123,6 +126,9 @@ pub async fn run_loop(orch: Arc<Orchestrator>, interval: Duration) {
             sweep_cache_volumes(&orch).await;
             tend_git_mirrors(&orch).await;
             evict_cold_variants(&orch).await;
+            if let Some(idle) = tools_disk_idle {
+                evict_idle_tools_disks(idle).await;
+            }
             since_sweep = Duration::ZERO;
         }
         tokio::time::sleep(tick).await;
@@ -603,11 +609,14 @@ fn cache_needed_mib(floor_gib: u64, free_mib: Option<u64>) -> u64 {
 /// pressure.
 ///
 /// A size-driven delete picks entries by recency alone, so it runs with admission
-/// paused and after the settle wait, as the pressure pass does: no job can mount
-/// the volume between the mount check and the delete. The scans and age-only
-/// deletes take no pause. This is the only entry point that pauses; the pressure pass
-/// already holds the pause and calls [`trim_cache_volumes`] directly, so the two
-/// never double-pause.
+/// paused and after the settle wait, as the pressure pass does (ADR-0055 §3). The
+/// scans, their mount checks and age-only deletes take no pause: [`cache::trim_plan`]
+/// already dropped the size-driven entries of a volume a running container mounts,
+/// so a volume a long-lived runner always mounts costs no pause and no settle wait.
+/// The pause keeps new claims out but cannot hold that check true, so
+/// [`cache::trim_execute`] asks again before every delete batch. This is the only
+/// entry point that pauses; the pressure pass already holds the pause and calls
+/// [`trim_cache_volumes`] directly, so the two never double-pause.
 async fn sweep_cache_volumes(orch: &Orchestrator) {
     let policy = orch.host_policy();
     let limits = cache::Limits::from_config(policy.cache_max_age_days, policy.cache_max_gib);
@@ -616,7 +625,8 @@ async fn sweep_cache_volumes(orch: &Orchestrator) {
     }
     let served = served_for_cache(orch).await;
     // The scans can take minutes on a big volume and change nothing, so they run
-    // with admission open; only a plan holding a size-driven delete pauses it.
+    // with admission open, and so do the mount checks; only a plan that still
+    // holds a size-driven delete after them pauses it.
     let plans = cache::trim_plan(limits, orch.probe_image(), &served).await;
     if plans.is_empty() {
         return;
@@ -731,6 +741,43 @@ async fn evict_cold_variants(orch: &Arc<Orchestrator>) {
     }
 }
 
+/// Evict the macOS VM tools disks no job has used for `idle` and none boots
+/// with. A disk is built from the runner release and the installed agent, so
+/// the next job that wants it rebuilds it; nothing here is irreplaceable. One
+/// info line, only when something went.
+async fn evict_idle_tools_disks(idle: Duration) {
+    let Some(cache) = crate::vm::tools_disk::process_cache() else {
+        return;
+    };
+    let gone = crate::vm::tools_disk::evict_idle(
+        cache,
+        crate::vm::job::global(),
+        std::time::SystemTime::now(),
+        idle,
+    )
+    .await;
+    if !gone.is_empty() {
+        let names: Vec<&str> = gone.iter().map(|n| n.as_str()).collect();
+        info!(
+            "janitor: evicted idle macOS VM tools disks — {}",
+            names.join(", ")
+        );
+    }
+}
+
+/// The tools-disk eviction on its own loop: once at start, then every
+/// [`janitor_tick`] of `interval`. It exists because [`run_loop`], which
+/// evicts them otherwise, is spawned only where a Docker profile exists, so a
+/// host that runs macOS VM jobs and nothing else would never evict. The daemon
+/// spawns exactly one of the two.
+pub async fn tools_disk_loop(interval: Duration, idle: Duration) {
+    let tick = janitor_tick(interval);
+    loop {
+        evict_idle_tools_disks(idle).await;
+        tokio::time::sleep(tick).await;
+    }
+}
+
 /// How long to let an in-flight provisioning ramp finish after admission is shut
 /// before deleting anything.
 ///
@@ -815,6 +862,10 @@ async fn sweep(orch: &Orchestrator) {
     // listing because repeated `label=` filters are ANDed (see
     // [`container_ps_args`]).
     volumes.extend(list(&credential_volume_ls_args()).await);
+    // The job-started hook volumes (ADR-0059 §1), labelled from their first
+    // moment like the credential volumes, and listed on their own for the same
+    // reason.
+    volumes.extend(list(&kind_volume_ls_args(KIND_HOOK)).await);
     // A dind's `dockerd` never exits on its own, so a dind orphaned by a crash /
     // forced shutdown / skipped teardown is invisible to the exited-only
     // `containers` listing above and would leak forever (its memory and its
@@ -1186,16 +1237,21 @@ fn services_to_reap(
 /// but one an earlier release or a crash left behind is reaped like the dind
 /// volume, once its claim is no longer in flight.
 ///
+/// [`KIND_HOOK`] is per-job too: the read-only volume holding a runner's
+/// job-started hook (ADR-0059 §1), and the container that filled it. Teardown
+/// removes both; one a crash left is reaped once its claim is out of flight.
+///
 /// [`KIND_SERVICE`] is a per-job service container (ADR-0046 §3), torn down with
 /// its runner. [`crate::services::KIND_SERVICE_SERVER`] is deliberately absent:
 /// the shared server, its volume and its home network carry no job id, outlive
 /// every job, and are retired by idle stop, never by the janitor (§7).
-const REAPABLE_KINDS: [&str; 6] = [
+const REAPABLE_KINDS: [&str; 7] = [
     KIND_RUNNER,
     KIND_DIND,
     KIND_NET,
     KIND_VOL,
     KIND_REGISTRY_AUTH,
+    KIND_HOOK,
     KIND_SERVICE,
 ];
 
@@ -1333,11 +1389,16 @@ fn volume_ls_args() -> Vec<String> {
 /// `org.faber.id` is out of flight, and the daemon's `in use` refusal shields one
 /// a runner still mounts.
 fn credential_volume_ls_args() -> Vec<String> {
+    kind_volume_ls_args(KIND_REGISTRY_AUTH)
+}
+
+/// The `docker volume ls` argv for one per-job volume `kind`, by its label.
+fn kind_volume_ls_args(kind: &str) -> Vec<String> {
     vec![
         "volume".into(),
         "ls".into(),
         "--filter".into(),
-        format!("label={LABEL_KIND}={KIND_REGISTRY_AUTH}"),
+        format!("label={LABEL_KIND}={kind}"),
         "--format".into(),
         candidate_format(".Name"),
     ]
@@ -1852,6 +1913,7 @@ mod tests {
             KIND_NET,
             KIND_VOL,
             KIND_REGISTRY_AUTH,
+            KIND_HOOK,
         ] {
             assert!(REAPABLE_KINDS.contains(&kind), "{kind}");
         }
@@ -1985,7 +2047,7 @@ mod tests {
 
     #[test]
     fn orphans_shields_the_mirror_container_and_its_cache_volume() {
-        // The pull-through mirror (docs/mirrors.md) is faber's, outlives every job
+        // The pull-through mirror (guide/mirrors.md) is faber's, outlives every job
         // and carries no claim. Shielded on its label, and by name too when a
         // listing turns it up unmarked: neither name has a per-job prefix.
         let active = HashSet::new();

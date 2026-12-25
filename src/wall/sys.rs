@@ -690,16 +690,7 @@ mod mac {
         fn read_stored(&self, path: &Path) -> anyhow::Result<StoredWall> {
             let shown = path.display();
             root_owned(path).with_context(|| format!("refusing the stored wall {shown}"))?;
-            let mut f = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOFOLLOW)
-                .open(path)
-                .with_context(|| format!("opening {shown}"))?;
-            // Judged again by the descriptor read from, not only by the name.
-            let meta = f.metadata()?;
-            if !meta.file_type().is_file() {
-                anyhow::bail!("{shown} is not a regular file");
-            }
+            let (mut f, meta) = open_regular(path)?;
             root_only(&[crate::setup::exe::PathFacts {
                 path: path.to_path_buf(),
                 uid: meta.uid(),
@@ -747,6 +738,26 @@ mod mac {
 
     /// macOS's `O_NOFOLLOW`: an open of a symlink fails instead of following it.
     const O_NOFOLLOW: i32 = 0x0100;
+
+    /// Opens `path` for reading as root does a file it trusts by its name:
+    /// never through a symlink, and never blocking, so a FIFO at the path
+    /// cannot stall the checker's tick ([`crate::setup::fsx::READ_NOFOLLOW`],
+    /// as [`crate::wall::reader::read_evidence`] opens). Then judged again by
+    /// the descriptor read from, not only by the name: anything but a regular
+    /// file is refused.
+    fn open_regular(path: &Path) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+        let shown = path.display();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::setup::fsx::READ_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("opening {shown}"))?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() {
+            anyhow::bail!("{shown} is not a regular file");
+        }
+        Ok((f, meta))
+    }
 
     /// `Ok` when `path` is absolute, names itself with no symlink anywhere
     /// along it, and root alone could have written it and every directory
@@ -862,6 +873,50 @@ mod mac {
                 .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
             assert!(!dir.join("verdict.json").exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A FIFO at the stored-wall path: the open returns at once, with no
+        /// writer at the other end, and the FIFO is refused as not a regular
+        /// file. Without `O_NONBLOCK` this open would block forever.
+        #[test]
+        fn a_fifo_at_the_stored_wall_path_never_blocks_the_open() {
+            let dir = std::env::temp_dir().join(format!("faber-wall-fifo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let fifo = dir.join("wall.json");
+            assert!(std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    open_regular(&path)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}")),
+                );
+            });
+            let opened = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("opening a FIFO blocked");
+            let e = opened.unwrap_err();
+            assert!(e.contains("not a regular file"), "{e}");
+
+            // A regular file opens and reads as before; a symlink is never
+            // followed.
+            let file = dir.join("plain.json");
+            std::fs::write(&file, b"{}").unwrap();
+            let (mut f, meta) = open_regular(&file).unwrap();
+            assert!(meta.file_type().is_file());
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"{}");
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(open_regular(&link).is_err());
             std::fs::remove_dir_all(&dir).unwrap();
         }
 

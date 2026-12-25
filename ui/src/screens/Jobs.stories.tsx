@@ -39,5 +39,14 @@ export const ProfilingClass: Story = { args: { load: async () => ({ ...jobsWeek,
 /** A macOS class: phases and steps, its resources not measured. */
 export const MacosClass: Story = { args: { load: async () => ({ ...jobsWeek, classes: jobsWeek.classes.slice(2, 3) }) } };
 
+/** The Repositories table, one repo flagged: its median wait is more than its median run time. */
+export const FlaggedRepository: Story = { args: { load: async () => ({ ...jobsWeek, repos: jobsWeek.repos.slice(0, 2) }) } };
+
+/** A repository under 20 runs shows its numbers, badged, and is not flagged even though it waits longer than it runs. */
+export const ProfilingRepository: Story = { args: { load: async () => ({ ...jobsWeek, repos: jobsWeek.repos.slice(3) }) } };
+
+/** Runs that name no workflow run are counted, and jobs per run reads not measured. */
+export const RunsWithNoWorkflowRun: Story = { args: { load: async () => ({ ...jobsWeek, repos: jobsWeek.repos.slice(2, 3) }) } };
+
 /** The last state poll is old: the header says Stale. */
 export const Stale: Story = { args: { stale: true } };

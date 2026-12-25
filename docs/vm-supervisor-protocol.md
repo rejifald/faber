@@ -4,8 +4,10 @@ The wire between faber, running as `_faber`, and the VM supervisor, the launcher
 running as `_faber_vm` (ADR-0025, ADR-0026). faber asks; the supervisor starts,
 watches and stops VMs, one launcher process per VM.
 
-**Protocol version: 4.** Version 4 added `start`'s optional `disk_bytes` and
-the Linux record's `disk_bytes` and `disk_allocated_bytes` (ADR-0061 §4).
+**Protocol version: 5.** Version 5 added the record's `agent_violation`, the
+code an `agent_error` stop carries (rejifald/faber#83). Version 4 added `start`'s optional
+`disk_bytes` and the Linux record's `disk_bytes` and `disk_allocated_bytes`
+(ADR-0061 §4).
 Version 3 added the stop reason `runner_exited_without_job` (#392). Version 2 added `verify`, the states
 `verifying` and `verified`, and the record's `failed` (ADR-0049 §7).
 
@@ -30,6 +32,9 @@ guest's bytes.**
 - **A verification's result is codes, never words.** `failed` lists check codes
   from a closed set (below); the launcher decodes the guest agent's report into
   them or stops the VM.
+- **So is an agent error's.** `agent_violation` is one of the launcher's own
+  codes for how the agent broke its protocol (below), never a word of the
+  guest's.
 - **No free text crosses the wire toward faber.** An error is a code, never a
   message. A guest's console output, its agent's words and a job's exit status
   stay on the supervisor's side. The supervisor turns what the guest agent says
@@ -163,19 +168,19 @@ A response:
 The client's first request:
 
 ```json
-{"id":1,"request":{"hello":{"protocol":4}}}
+{"id":1,"request":{"hello":{"protocol":5}}}
 ```
 
 The supervisor answers with its own version only if it is exactly the one asked:
 
 ```json
-{"id":1,"reply":{"hello":{"protocol":4,"supervisor_version":"0.4.0"}}}
+{"id":1,"reply":{"hello":{"protocol":5,"supervisor_version":"0.4.0"}}}
 ```
 
 On any other version it answers:
 
 ```json
-{"id":1,"reply":{"error":{"code":"version_mismatch","protocol":4}}}
+{"id":1,"reply":{"error":{"code":"version_mismatch","protocol":5}}}
 ```
 
 where `protocol` is the one version the supervisor speaks.
@@ -370,11 +375,16 @@ other code.
 ```json
 {"slot":0,"kind":"macos","claim":"123456789-1760700000","state":"stopped","stop_reason":"requested","started_unix":1760700000}
 {"slot":0,"kind":"macos","claim":"0-1760700000000-a1b2c3d4","state":"verified","failed":["filevault"],"started_unix":1760700000}
+{"slot":0,"kind":"macos","claim":"123456789-1760700000","state":"stopped","stop_reason":"agent_error","agent_violation":"timeout","started_unix":1760700000}
 ```
 
 - `slot`, `kind` and `claim` are the ones `start` gave.
 - `state` is one of the states below.
 - `stop_reason` is **present when `state` is `stopped` and absent otherwise.**
+- `agent_violation` is **present only with `stop_reason` `agent_error`**, and
+  optional even then: how the guest agent broke its protocol, one of the
+  [violation codes](#agent-violation-codes). It is absent when the launcher child
+  could not say. It follows `stop_reason`.
 - `failed` is **present when `state` is `verified` and absent otherwise,** and
   only on a macOS VM. Empty is a pass. It is written after `stop_reason`'s place
   and before `started_unix`.
@@ -423,9 +433,26 @@ and an exit status from the guest is a guest's byte.
 | `guest_shutdown` | The guest shut itself down. |
 | `start_failed` | The VM never reached `booting`: the wall check, the framework or the clone failed. |
 | `wall_violation` | The launcher found the running VM's devices or files changed after the wall check, and force-stopped it (exit 4 in the launcher core). |
-| `agent_error` | The guest agent broke its own protocol ([vm-agent-protocol.md](vm-agent-protocol.md)), or missed a deadline the launcher holds it to, and the launcher force-stopped the VM (exit 5 in the launcher core). |
+| `agent_error` | The guest agent broke its own protocol ([vm-agent-protocol.md](vm-agent-protocol.md)), or missed a deadline the launcher holds it to, and the launcher force-stopped the VM (exit 5 in the launcher core). The record says how in `agent_violation`, when the child said. |
 | `launcher_exited` | The launcher child exited without reporting why. |
 | `runner_exited_without_job` | The JIT runner exited without ever being handed a job, by the guest agent's closed word ([vm-agent-protocol.md](vm-agent-protocol.md#the-runners-exit)), and the launcher stopped the VM (exit 6 in the launcher core). Not a finished job: the VM never reported `job_finished`. |
+
+### Agent violation codes
+
+The closed set `agent_violation` carries: the launcher's own words for how the
+guest agent broke [its protocol](vm-agent-protocol.md) (`AgentViolation` in
+`launcher/Sources/Agent.swift`), never the guest's. `connection_lost`,
+`version_mismatch`, `bad_reply`, `wrong_reply`, `error_reply`, `unasked`,
+`bad_phase`, `start_failed`, `probe_failed`, `timeout`. A new code is a new
+protocol version.
+
+The launcher child leaves its code in `slot-<N>.violation` in the supervisor's
+state directory just before it stops the VM and exits 5, since it exits before
+the supervisor would ask it again. The child runs as the account a VM escape
+lands in, so the supervisor takes the code only with an exit 5 it waited for
+itself, and only when the file holds exactly one of these words and an LF.
+Anything else gives `agent_error` with no code. The file is removed at every
+teardown and before every start.
 
 ### Check codes
 

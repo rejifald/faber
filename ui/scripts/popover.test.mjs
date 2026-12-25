@@ -47,6 +47,20 @@ test('pips are ordered finished, running, frozen, waiting', () => {
   );
 });
 
+// A JIT runner is not pinned: GitHub hands it a sibling, and the daemon's row then names the job in
+// the slot, with the job it was minted for in `minted_for`. Two rows can show one job (the sibling in
+// one slot, the claim minted for it still starting in another), so a row is keyed by its claim.
+test('a row whose runner took a sibling is keyed by its claim and says what it was minted for', () => {
+  const crossed = fx.job({ job_id: 9, minted_for: 10, job_name: 'unit' });
+  const waiting = fx.job({ job_id: 9, minted_for: null, job_name: 'unit', phase: 'starting', step: null });
+  const g = byName(build({ state: { inflight: [crossed, waiting] } }), 'demo/PR-2741');
+  assert.deepEqual(g.pips.map((p) => p.key).sort(), ['j10', 'j9']);
+  assert.deepEqual(g.jobs.map((j) => j.key).sort(), ['j10', 'j9']);
+  const titles = Object.fromEntries(g.jobs.map((j) => [j.key, j.title]));
+  assert.match(titles.j10, /minted for job 10/);
+  assert.doesNotMatch(titles.j9, /minted for/);
+});
+
 test('more than six jobs keep one pip each, for the overflow bar to draw', () => {
   const g = byName(build(fx.busyOverflow), 'demo/PR-2750');
   assert.equal(g.pips.length, 9);
@@ -294,6 +308,12 @@ test('no row or group text joins facts with a middle dot', () => {
   }
   const dotted = texts.filter((t) => t.includes('·'));
   assert.deepEqual(dotted, []);
+});
+
+test('the machine-hold row says light jobs may join only when the daemon says the key is on', () => {
+  const text = (snap) => attention.daemonRows(snap.state, fx.NOW).find((r) => r.key === 'machine').parts.map((p) => (typeof p === 'string' ? p : p.strong)).join('');
+  assert.match(text(fx.machineHeld), /a job starts only when none is running, until it eases\.$/);
+  assert.match(text(fx.machineHeldLight), /a job starts only when none is running \(light jobs may join it\), until it eases\.$/);
 });
 
 test('an older or partial daemon state draws without throwing', () => {
@@ -733,6 +753,31 @@ test('macOS refusals and golden images block only while jobs wait; a retired run
   const retire = (d) => attention.daemonRows({ runner_retirements: [{ profile: 'linux', days_remaining: d, urgent: true }] }, fx.NOW)[0];
   assert.equal(retire(-1).blocking, true);
   assert.equal(retire(2).blocking, false);
+});
+
+test('an expiring token is one dismissable warn row; no other credential state adds one', () => {
+  const rows = (credential) => attention.daemonRows({ credential }, fx.NOW).filter((r) => r.key === 'credential-expiring');
+  const reason = 'Expires in 5 days, on 2026-10-23.';
+  const day = 86_400_000;
+  const [row, ...rest] = rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 5 * day });
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.deepEqual(row.parts, [
+    { strong: 'GitHub token expires in 5 days' },
+    ' — use “Regenerate token” on its page on GitHub, then run ',
+    { mono: 'sudo faber auth set' },
+    '.',
+  ]);
+  assert.equal(attention.rowIdent(row), attention.rowIdent(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 4 * day })[0]));
+  assert.equal(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW + 1000 })[0].parts[0].strong, 'GitHub token expires in 1 day');
+  assert.equal(rows({ status: 'expiring', reason, expires_at_ms: fx.NOW - day })[0].parts[0].strong, 'GitHub token expired');
+  // Without a date the daemon's reason is all there is.
+  assert.ok(rows({ status: 'expiring', reason })[0].parts.includes(` — ${reason}`));
+  for (const status of ['stored', 'missing', 'invalid']) assert.deepEqual(rows({ status, reason }), [], status);
+  assert.deepEqual(rows(undefined), []);
+  assert.equal(fx.tokenExpiring.state.credential.status, 'expiring');
+  assert.equal(attention.daemonRows(fx.tokenExpiring.state, fx.NOW).filter((r) => r.key === 'credential-expiring').length, 1);
 });
 
 test('a dismissal follows the row identity: moving figures keep it hidden, new words show it', () => {

@@ -12,6 +12,7 @@ func testHandoffDiagnostics(_ t: Harness, _ scratch: Scratch) {
     testHandoffLines(t)
     testToolsReach(t)
     testHandoffOnThisHost(t)
+    testReportsAfterStarted(t)
     testFailedJobLogs(t, scratch)
 }
 
@@ -137,6 +138,46 @@ private func testHandoffOnThisHost(_ t: Harness) {
             !all.isEmpty && all.allSatisfy { $0.hasPrefix("FABER-AGENT handoff step=") && $0.utf8.count <= Diagnostics.maxLine })
     t.check("no line carries the config", !all.contains { $0.contains("eyJydW5u") })
     t.check("nothing is bootstrapped", !ran.all.contains { $0.contains("bootstrap") }, "\(ran.all)")
+}
+
+/// Root's side of the report stream, over a socketpair: once `started` has arrived, a later
+/// step report or a second `started` comes from code running as runner, and root writes no
+/// line for it. Only the end of the run is still read.
+@MainActor
+private func testReportsAfterStarted(_ t: Harness) {
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+        return t.check("socketpair", false, errnoText(errno))
+    }
+    let (root, runner) = (pair[0], pair[1])
+    defer { close(root) }
+    let reports: [HandoffReport] = [
+        .started,
+        .step(HandoffStepResult(step: .extract, ok: false, exitCode: 2)),
+        .started,
+        .exited(exitCode: 0, signal: nil, job: .started),
+    ]
+    do {
+        for r in reports { try writeAll(runner, encodeHandoffReport(r)) }
+    } catch {
+        close(runner)
+        return t.check("writing the reports", false, "\(error)")
+    }
+    close(runner)
+
+    let lines = LinesBox()
+    let core = AgentCore(consoleIsRunner: { false }, probe: { _, _, c in c }, startRunner: { _, _ in })
+    let none = Failure("no tail in this test")
+    followHandoffReports(root, core, DiagnosticSink(write: { lines.add($0) }), home: "/Users/runner", uid: 502,
+                         dir: "/Users/runner/faber-runner", tarball: "/private/var/faber/tools/t.tar.gz",
+                         readTail: { _, _ in RunnerTailFacts(output: .failure(none), diag: .failure(none)) })
+    let handoff = lines.all.filter { $0.hasPrefix("FABER-AGENT handoff ") }
+    t.check("one run line says run.sh started, however often runner says so",
+            handoff.filter { $0.contains("step=run ") && $0.contains("why=run.sh started") }
+                == ["FABER-AGENT handoff step=run ok=true why=run.sh started in /Users/runner/faber-runner"], "\(handoff)")
+    t.check("a step reported after started writes no line", !handoff.contains { $0.contains("step=extract") }, "\(handoff)")
+    t.check("the run's end is still read after the ignored reports",
+            handoff.count == 2 && handoff.last?.contains("step=run ok=true why=run.sh ended with exit 0") == true, "\(handoff)")
 }
 
 private final class LinesBox: @unchecked Sendable {

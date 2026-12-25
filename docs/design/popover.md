@@ -136,16 +136,17 @@ acknowledged", which opens to list them. The dashboard's alarm cards and the Mem
 warning cards do the same, from the daemon's one list.
 
 The sources are the thirteen banners the old popover chose between, the
-pull-through mirror's three rows ([mirrors](../mirrors.md)), plus the
+pull-through mirror's three rows ([mirrors](../../guide/mirrors.md)), plus the
 update notices that need the operator:
 
 | Severity | Row | Action |
 |---|---|---|
 | bad | Profile image missing (#63) | — |
-| bad | Mirror image missing, with the image and its build command in mono ([mirrors](../mirrors.md)) | — |
-| bad | Mirror down, with how many jobs it affected ("Mirror down, 3 jobs affected"), since-when and the last error in mono. The runner names are the dashboard's, never the popover's ([mirrors](../mirrors.md)) | — |
-| warn | Mirror passing through, with the reason ([mirrors](../mirrors.md)) | — |
+| bad | Mirror image missing, with the image and its build command in mono ([mirrors](../../guide/mirrors.md)) | — |
+| bad | Mirror down, with how many jobs it affected ("Mirror down, 3 jobs affected"), since-when and the last error in mono. The runner names are the dashboard's, never the popover's ([mirrors](../../guide/mirrors.md)) | — |
+| warn | Mirror passing through, with the reason ([mirrors](../../guide/mirrors.md)) | — |
 | bad | Runner retiring, 3 days or fewer (#64) | — |
+| warn | GitHub token expires in N days (ADR-0027), worded from `expires_at_ms` with the command in mono (the daemon's reason only when the date is missing); the token still claims, so it is not blocking and carries Dismiss. The tooltip gains ` · token expires in Nd`; the glyph does not change | **Dismiss** |
 | bad | Can't reach GitHub | — |
 | warn | Paused (ADR-0023) | Resume, in the actions row |
 | warn | Docker admission held (#66) | **Release** |
@@ -172,6 +173,10 @@ Each VM's state (`starting` … `stopped`, from the supervisor's fixed set) is o
 quiet `VMs:` line under the attention list, shown beside the peer rows; the
 panel shows the same states. A wall that has never been read is not a row: a
 host without the wall has nothing to report.
+
+Speed-up hints ([the speed-up hints ADR](../adrs/0068-faber-says-when-a-faster-way-to-run-jobs-is-off.md)) are
+not in the popover. They are the dashboard's: a hint is not something that needs the
+operator now, and a healthy popover is calm.
 
 Update notices join the list only when they need an action or report trouble.
 Checking, downloading, a plain "available", deferred and failed phases are not
@@ -239,20 +244,27 @@ line, "3 jobs wait for memory". "Room for" is left out then, since it would
 contradict the wait. In two columns an open gate makes the left column taller,
 so the jobs column folds later (§ Two columns).
 
-`budget.headroom` is computed by the daemon (`LimiterView::headroom` in
-`src/limiter.rs`). The JS cannot compute it honestly, because it needs the
-learned per-class sizes, the hard ceiling, the CPU mode and the disk floor
-together:
+`budget.headroom` is computed by the daemon (`forecast` in
+`src/limiter/admission.rs`). The JS cannot compute it honestly, because it needs
+the learned per-class sizes and every gate admission checks, together:
 
 - The typical job is the median of the learned classes' reservations, or what
   an unknown dind class would reserve when nothing is learned yet.
-- When admission is shut outright, `jobs` is 0 and `binds` names why, in admission order: `held`, `paused`, the machine hold's gate,
-  `docker`, `disk` (closed), `adoption`, `vm-memory` (frozen) or
-  `cpu-pressure`.
-- Otherwise each gate in force counts how many such jobs it would still admit:
-  `ceiling`, `memory`, `vm-memory`, `cpu` (only when `cpu = "auto"`), and
-  `disk` (only when the gate is on and its reading is fresh). The smallest
-  count wins; on a tie, the gate admission checks first wins.
+- The daemon asks admission itself, the same function a real claim goes
+  through: would it take one typical job now, another after that, and so on, as
+  if no claim were waiting. `jobs` is how many it takes, counted up to 1000, and
+  `binds` is the gate that refuses the next, by the key a parked claim shows
+  (`waiting.gate`). So `jobs` is 0 exactly when admission would refuse a typical
+  job now: `held` covers the operator's hold and a grow of the Linux VM's disk,
+  and `wall` a wall that Docker needs and that is not green.
+- Two gates let one job in while nothing is running, and `jobs` is then 1, not 0:
+  a machine hold (`machine-pressure`, `swap`), and `cpu` when the typical job
+  wants more CPU than the whole budget. Once a job runs, both read 0, except that
+  a machine hold still counts the light extras `machine_hold_light_extras` allows.
+- Each job counted takes its reservation off the ledgers, its largest size (the
+  cap, also under `p75`) off the VM's free memory, and a light job's 3 GiB off
+  the free disk.
+- A gate with no gauge marks none.
 - The field is `null` while the memory budget is not measured yet.
 
 ### Limits view

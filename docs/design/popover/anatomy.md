@@ -194,7 +194,7 @@ runners" · age, amber when stale, with no pips or bar; the rest of this block i
   runner container**, not CI (see `result_of`, ~6682). An ephemeral runner exits 0 even
   when CI was red, so `success` does **not** mean passed. Only `conclusion` (new) may
   drive the green and red pips. `result` drives the red ring.
-- `OutcomeEvent.job_id` is the **executed** job (`run.executed_job_id.unwrap_or(run.job_id)`).
+- `OutcomeEvent.job_id` is the **executed** job (`run.ran.job_id()`, `0` when unknown).
   Under demand provisioning a runner can run a different job than it was minted for.
   The group identity must describe the executed job, not the claim's minted job (§5).
 - `recent_outcomes` is in memory and empty after a daemon restart. Lingering pips do not

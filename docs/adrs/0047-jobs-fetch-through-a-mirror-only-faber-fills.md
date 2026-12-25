@@ -22,7 +22,7 @@ faber's one fine-grained token, which carries Administration: write on every
 watched repo ([ADR-0027](0027-github-access-is-an-explicit-fine-grained-grant.md)),
 and with `[mirror.lfs]` on it sits on the Docker engine that runs jobs, where a dind
 job is root. Until a broker on the host keeps it out of every VM, `[mirror.lfs]` is
-refused beside dind ([docs/git-mirror.md](../git-mirror.md#not-beside-dind)). §4 and
+refused beside dind ([guide/git-mirror.md](../../guide/git-mirror.md#not-beside-dind)). §4 and
 *Consequences* say so below.
 
 Amends:
@@ -171,8 +171,8 @@ than reshaping the request path.
 ### 5. npm: a pull-through of the public registry
 
 - **Upstream is `registry.npmjs.org` only.** faber injects
-  `NPM_CONFIG_REGISTRY` and `YARN_NPM_REGISTRY_SERVER` pointing at the mirror.
-  pnpm and bun read the npm variable. npm's default `replace-registry-host=npmjs`
+  `NPM_CONFIG_REGISTRY`, `pnpm_config_registry` and `YARN_NPM_REGISTRY_SERVER` pointing at the mirror.
+  npm and bun read the npm variable; pnpm 11 reads only its own. npm's default `replace-registry-host=npmjs`
   rewrites the lockfile's `resolved` URLs to the configured registry, so existing
   lockfiles go through the mirror too.
 - **Anything authenticated passes through uncached.** A request carrying
@@ -307,7 +307,7 @@ Measured with [`scripts/mirror-impact.py`](../../scripts/mirror-impact.py)
   mirror runs. LFS writes keep the job's own token. A dind job is root on that
   engine (ADR-0026), so `[mirror.lfs]` is refused beside dind until a host-side
   broker keeps the token out of every VM
-  ([docs/git-mirror.md](../git-mirror.md#not-beside-dind)).
+  ([guide/git-mirror.md](../../guide/git-mirror.md#not-beside-dind)).
 - **One more faber-owned container and volume per host.** The container is a new
   long-lived process in the VM, with its own memory, which the machine share
   (ADR-0021) has to account for.

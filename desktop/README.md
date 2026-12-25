@@ -89,7 +89,7 @@ service — see the root [README](../README.md) and
 ## Install (launch at login)
 
 `sudo faber setup` installs it: it takes `faber-app-aarch64-apple-darwin.tar.gz` (a
-release's asset, or a source build's per [docs/manual-update.md](../docs/manual-update.md))
+release's asset, or a source build's per [guide/manual-update.md](../guide/manual-update.md))
 from the directory the launcher and guest agent are in, puts it at `/Applications/faber.app`
 as yours, and opens it. Every later setup run replaces an app whose `FaberBuild` stamp is not
 its own binary's, so the app moves with the daemon; between runs it updates itself from

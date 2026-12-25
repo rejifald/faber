@@ -3,7 +3,7 @@
 //! Replaces the old fixed-`concurrency` semaphore for Docker jobs. Concurrency is
 //! emergent: a job is admitted only if it fits a memory budget — and, once
 //! `autolimit.cpu = "auto"`, a CPU budget too (ADR-0019). See
-//! `docs/autolimiter.md` for the full design; the short version:
+//! `guide/autolimiter.md` for the full design; the short version:
 //!
 //! - **Gate 1** (feed-forward, faber-internal): `Σ reservations + next ≤ budget`,
 //!   debited at admission so a batch is counted before it ramps.
@@ -31,7 +31,8 @@
 //!   (raise-fast via the max, lower-slow as highs age out); an OOM force-bumps; an
 //!   unlearned class profiles at a bounded ceiling; a cap over a budget fraction
 //!   escalates to a warning instead of auto-applying. CPU shares learn by the same
-//!   rule, with a throttled run standing in for an OOM.
+//!   rule, with a throttled run standing in for an OOM. All of it lives in
+//!   [`crate::learner`]; this module asks it what a class reserves.
 //! - **Free disk** gates it too, once `[host] disk_admission_floor_gib` is set
 //!   (ADR-0024): the Docker volume is measured every few seconds apart from any
 //!   Docker call, and a job is admitted only if free space stays at or above the
@@ -41,9 +42,9 @@
 //!   profile grants dind is charged 10 GiB, any other 3 GiB.
 //! - **The machine** has a share too, once `[host] keep_memory_gib` / `keep_cpus`
 //!   are stated (ADR-0021): Gate 1 and the CPU budget plan within what the share
-//!   leaves CI of the machine, and admission pauses — macOS VM jobs included —
-//!   while the machine reports memory pressure or its swap is growing
-//!   (ADR-0032 §3). See [`crate::machine`].
+//!   leaves CI of the machine, and admission pauses — macOS VM jobs included,
+//!   and down to one job, never zero — while the machine reports memory
+//!   pressure or its swap is growing (ADR-0032 §3). See [`crate::machine`].
 //! - With that share declared, Gate 1's reserve is **measured** too (ADR-0021
 //!   §3): the larger of `reserve_mib` and the 24-hour peak of what the VM uses
 //!   beyond faber's own containers, sampled once a minute. See
@@ -60,6 +61,9 @@
 //! said no, which a parked claim carries to the dashboard, and which a per-gate
 //! tally counts for `/api/state` (issue #85, [`crate::parking`]).
 
+mod admission;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -73,8 +77,9 @@ use tracing::{debug, info, warn};
 use crate::audit::now_ms;
 use crate::config::{AutoLimitConfig, CpuConfig, DiskAdmission, HardCeiling, Hold};
 use crate::cotenant::{self, CoTenantPeak, CoTenantView};
-use crate::docker::{self, CpuUsage, Limits, ResourceLimits, RunReport};
+use crate::docker::{self, CpuUsage, Limits, RunReport};
 use crate::host::{self, DiskReading, ShortOfRoom};
+use crate::learner::{ClassViews, Learner, Outcome, Rules, Warning};
 use crate::machine::{
     MachineHold, MachineReading, MachineShare, MachineSize, MachineState, MachineView,
     PressureLevel,
@@ -88,6 +93,11 @@ use crate::vm::admit::{
 use crate::vm::proto::{StopReason, VmKind, VmRecord, VmState};
 use crate::vm::verify::{Standing, Summary};
 use crate::wall::report::Judgement;
+use admission::{decide, Decision, DiskGate, Facts, SetAside};
+
+pub use crate::learner::{
+    learnable_under, replayed_sample, CapStatus, ClassCapView, OomHeldView, Sizing,
+};
 
 /// A per-class key: `repo::workflow_id::job_name`. Stable across runs (matrix
 /// cells stay distinct via `job_name`), immutable across renames (`workflow_id`).
@@ -109,38 +119,17 @@ const AVAILABLE_UNKNOWN: u64 = u64::MAX;
 const ENCROACHMENT_KEY: &str = "machine:encroachment";
 /// The [`crate::logline::Repeats`] key of the failing VM-pressure probe.
 const PRESSURE_PROBE_KEY: &str = "autolimiter:pressure-probe";
-/// Consecutive failed availability probes before faber calls Docker *unreachable*
-/// and stops admitting (Gate 0).
+/// Consecutive failed availability probes before Gate 0 stops admitting.
 ///
-/// The probe runs a throwaway container, so a single failure is ambiguous — a
-/// missing image or a momentary blip reads the same as a dead daemon. Requiring a
-/// run of them keeps a transient miss from stalling CI, while a real outage still
-/// closes the gate in `UNHEALTHY_AFTER × MEM_TICK` (~24s). One success clears it.
+/// The probe runs a throwaway container, so a failure alone does not say Docker is
+/// down: a missing image fails it too. So after each failure faber asks the daemon
+/// itself ([`docker::daemon_answers`]). Only a run of failures with no answer makes
+/// Docker *unreachable* ([`Limiter::docker_reachable`]), the one state that can end
+/// in a restart (ADR-0007). A run in which Docker answered is the probe's own fault
+/// ([`Limiter::probe_fault`]): admission is refused all the same, for that reason.
+///
+/// Requiring a run keeps a transient miss from stalling CI. One success clears it.
 const UNHEALTHY_AFTER: u32 = 3;
-/// Floor on any single container cap, so a trivially-small learned value can't
-/// OOM the job on ordinary startup overhead.
-const MIN_CAP_MIB: u64 = 256;
-/// Multiplier applied to a container's cap when it OOMs (a censored sample).
-const OOM_BUMP: f64 = 1.5;
-/// How many of a class's most recent runs an OOM must be among for its hold at
-/// the escalation threshold to be put to the owner (ADR-0053): an OOM still in
-/// the window but older than this is history, not a job failing now.
-const RECENT_OOM_RUNS: usize = 5;
-/// Floor on a runner's CPU share (millicores). The share is also the runner's
-/// `--cpus` quota, and below one core a job's own toolchain start-up is throttled
-/// into the very timeouts ADR-0019 exists to prevent.
-const MIN_RUNNER_MCPU: u64 = 1000;
-/// Floor on dind's CPU share (millicores). Reserved only — never a quota.
-const MIN_DIND_MCPU: u64 = 100;
-/// dind's CPU share while its class has no CPU sample yet.
-const PROFILING_DIND_MCPU: u64 = 1000;
-/// A container that ran under a quota and was throttled in at least this share of
-/// its CFS periods hit that quota: its measured peak is only "at least this much",
-/// the CPU analogue of an OOM kill.
-const THROTTLE_CENSOR: f64 = 0.10;
-/// Multiplier applied to the quota a throttled container ran under (a censored
-/// sample), as [`OOM_BUMP`] is to a memory cap.
-const CPU_BUMP: f64 = 1.5;
 /// `cpu_pressure` sentinel for "no PSI reading" — CPU Gate 2 then fails open.
 const PRESSURE_UNKNOWN: u64 = u64::MAX;
 /// How often the memory-tick re-probes availability and re-checks waiters.
@@ -221,6 +210,9 @@ pub struct Reservation {
     /// Equal to `mib` wherever no p75 figure exists (an adoption, a profiling
     /// class).
     pub shadow_mib: u64,
+    /// The same for ADR-0066's p90 reservation, `min(cap, p90 × 1.1)`: measured,
+    /// never debited, equal to `mib` wherever no p90 figure exists.
+    pub shadow_p90_mib: u64,
 }
 
 /// A memory-only reservation — the shape every admission had before ADR-0019, so
@@ -235,139 +227,7 @@ impl From<u64> for Reservation {
             mcpu: 0,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib: mib,
-        }
-    }
-}
-
-/// The learning + enforcement state for one job class.
-#[derive(Debug, Clone)]
-pub struct ClassCap {
-    /// Human label for the panel: `repo · workflow · job`.
-    pub label: String,
-    pub runner_mib: u64,
-    pub dind_mib: u64,
-    pub status: CapStatus,
-    pub pinned: bool,
-    /// CPU shares in millicores (ADR-0019): what admission reserves for the runner
-    /// and dind containers. The runner's is also its `--cpus` quota; dind's is
-    /// reserved only.
-    pub runner_mcpu: u64,
-    pub dind_mcpu: u64,
-    /// Where the CPU shares came from. Independent of `status`: a class can have a
-    /// learned memory cap and still be profiling CPU, or the reverse.
-    pub cpu_status: CapStatus,
-    /// Operator-pinned CPU shares the learner won't touch. Independent of
-    /// `pinned`, because every pin written before ADR-0019 pins memory alone.
-    pub cpu_pinned: bool,
-    peaks_runner: VecDeque<u64>,
-    peaks_dind: VecDeque<u64>,
-    cpu_peaks_runner: VecDeque<u64>,
-    cpu_peaks_dind: VecDeque<u64>,
-    /// Parallel to `peaks_runner` / `peaks_dind`: whether each sample was censored
-    /// (an OOM stood in for the peak). ADR-0033 §1: a window holding one is not a
-    /// distribution yet.
-    censored_runner: VecDeque<bool>,
-    censored_dind: VecDeque<bool>,
-    /// The would-be p75 reservation of each container (ADR-0033 §1), in MiB:
-    /// `min(cap, p75(window) × margin)`, equal to the cap while the window is not
-    /// full, holds a censored sample, or the class is pinned. Measured only —
-    /// admission debits the cap.
-    shadow_runner_mib: u64,
-    shadow_dind_mib: u64,
-    /// Finished runs judged against the p75 reservation (those where it was below
-    /// the cap for at least one container), and how many of them peaked above it.
-    /// Rebuilt by the startup replay, so they need no storage of their own.
-    p75_runs: u64,
-    p75_trips: u64,
-    /// ADR-0053: the class was OOM-killed and wants more than the escalation
-    /// threshold, so an OOMing container is held there. Set by [`apply_want`].
-    oom_held: bool,
-    /// While `oom_held`: the caps a pin needs to stop the OOMs — each proven
-    /// container at its want, the other at its cap. Set by [`apply_want`].
-    held_pin: (u64, u64),
-}
-
-impl ClassCap {
-    /// A class nothing has been learned about yet: every cap and share at its
-    /// profiling default.
-    fn profiling(label: &str, defaults: Shares) -> Self {
-        Self {
-            label: label.to_string(),
-            runner_mib: defaults.runner_mib,
-            dind_mib: defaults.dind_mib,
-            status: CapStatus::Profiling,
-            pinned: false,
-            runner_mcpu: defaults.runner_mcpu,
-            dind_mcpu: defaults.dind_mcpu,
-            cpu_status: CapStatus::Profiling,
-            cpu_pinned: false,
-            peaks_runner: VecDeque::new(),
-            peaks_dind: VecDeque::new(),
-            cpu_peaks_runner: VecDeque::new(),
-            cpu_peaks_dind: VecDeque::new(),
-            censored_runner: VecDeque::new(),
-            censored_dind: VecDeque::new(),
-            shadow_runner_mib: defaults.runner_mib,
-            shadow_dind_mib: defaults.dind_mib,
-            p75_runs: 0,
-            p75_trips: 0,
-            oom_held: false,
-            held_pin: (0, 0),
-        }
-    }
-}
-
-/// One class's caps and CPU shares — stored, or the profiling defaults a class
-/// that has never run would launch at.
-#[derive(Debug, Clone, Copy)]
-struct Shares {
-    runner_mib: u64,
-    dind_mib: u64,
-    /// The would-be p75 reservations (ADR-0033), never debited.
-    shadow_runner_mib: u64,
-    shadow_dind_mib: u64,
-    runner_mcpu: u64,
-    dind_mcpu: u64,
-}
-
-impl Shares {
-    /// The profiling defaults: the memory ceiling for both containers, the CPU
-    /// ceiling for the runner, [`PROFILING_DIND_MCPU`] for dind.
-    fn profiling(cfg: &AutoLimitConfig) -> Self {
-        Self {
-            runner_mib: cfg.profiling_cap_mib,
-            dind_mib: cfg.profiling_cap_mib,
-            shadow_runner_mib: cfg.profiling_cap_mib,
-            shadow_dind_mib: cfg.profiling_cap_mib,
-            runner_mcpu: cpu_ceiling(&cfg.cpu),
-            dind_mcpu: PROFILING_DIND_MCPU,
-        }
-    }
-
-    /// `key`'s stored caps, or `defaults` for a class never seen.
-    fn of(classes: &HashMap<String, ClassCap>, key: &str, defaults: Shares) -> Self {
-        match classes.get(key) {
-            Some(c) => Self {
-                runner_mib: c.runner_mib,
-                dind_mib: c.dind_mib,
-                shadow_runner_mib: c.shadow_runner_mib,
-                shadow_dind_mib: c.shadow_dind_mib,
-                runner_mcpu: c.runner_mcpu,
-                dind_mcpu: c.dind_mcpu,
-            },
-            None => defaults,
-        }
-    }
-
-    /// What admitting a job of this class debits. A class served by a profile that
-    /// was granted no daemon pays for one container, in both units (issue #43),
-    /// and is charged a light job's disk (ADR-0032 §1).
-    fn reservation(self, dind: bool) -> Reservation {
-        Reservation {
-            mib: self.runner_mib + if dind { self.dind_mib } else { 0 },
-            mcpu: self.runner_mcpu + if dind { self.dind_mcpu } else { 0 },
-            disk_mib: disk_charge_mib(dind),
-            shadow_mib: self.shadow_runner_mib + if dind { self.shadow_dind_mib } else { 0 },
+            shadow_p90_mib: mib,
         }
     }
 }
@@ -376,43 +236,12 @@ impl Shares {
 /// when its profile grants a daemon, which pulls and builds images into a volume
 /// of its own. The grant is the profile's, so every class in one sizing cohort is
 /// charged alike, whichever of them GitHub hands the runner.
-fn disk_charge_mib(dind: bool) -> u64 {
+pub(crate) fn disk_charge_mib(dind: bool) -> u64 {
     if dind {
         DISK_CHARGE_DIND_MIB
     } else {
         DISK_CHARGE_MIB
     }
-}
-
-/// How one about-to-be-minted runner should be sized: what its two containers are
-/// capped at, and what the ledger debits for it. The two are deliberately
-/// different — see [`Limiter::sizing_for`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sizing {
-    /// Docker `--memory` for the runner and dind containers, and the runner's
-    /// `--cpus` quota: the worst case over every class this runner could be handed.
-    pub limits: Limits,
-    /// What admission debits — the minted-for class's own reservation.
-    pub reservation: Reservation,
-    /// The minted-for class has never run: this is its profiling run.
-    pub profiling: bool,
-    /// Set when a *peer* class in the cohort, not the minted-for one, set the
-    /// ceiling. Carries that class's label for the provisioning log line.
-    pub raised_by: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CapStatus {
-    /// No samples yet — runs at the bounded profiling ceiling.
-    Profiling,
-    /// Cap derived from observed peaks.
-    Learned,
-    /// Learned cap exceeded the escalation threshold; held at the ceiling pending
-    /// operator confirmation.
-    Warned,
-    /// Operator-pinned; the learner won't touch it.
-    Pinned,
 }
 
 /// Which learner a panel warning came from. A class can be held on memory and
@@ -425,6 +254,9 @@ enum WarnKind {
 
 /// A panel warning's identity: the class key and the learner that held it.
 type WarnKey = (String, WarnKind);
+
+/// The panel's warnings, the newest last.
+type Warnings = VecDeque<(WarnKey, String)>;
 
 /// A panel warning as the snapshot serves it: `key` is `memory:<class>` or
 /// `cpu:<class>`, stable across restarts; `text` is the message.
@@ -439,6 +271,31 @@ fn hold_key(class: &str, kind: WarnKind) -> String {
     format!("class-hold:{kind:?}:{class}")
 }
 
+/// Log a warning and keep it for the panel, replacing the class's earlier
+/// warning of the same kind: a class held run after run is one warning, not
+/// a list that buries every other class. The log gets it once per hold, and
+/// hourly while it stands, not once per run: its figures move with every run,
+/// so only a change in its wording (a learned hold turning into an OOM one)
+/// logs it again, and the panel carries the current text.
+fn push_warning(w: &mut Warnings, class: &str, kind: WarnKind, msg: String) {
+    let wording = crate::logline::wording(&msg);
+    if crate::logline::repeats().fresh(&hold_key(class, kind), &wording, std::time::Instant::now())
+    {
+        warn!("{msg}");
+    }
+    w.retain(|((c, k), _)| !(c == class && *k == kind));
+    w.push_back(((class.to_string(), kind), msg));
+    while w.len() > WARN_CAP {
+        w.pop_front();
+    }
+}
+
+/// Drop a class's warning of this kind: the learner or a pin no longer holds it.
+fn clear_warning(w: &mut Warnings, class: &str, kind: WarnKind) {
+    crate::logline::repeats().cleared(&hold_key(class, kind));
+    w.retain(|((c, k), _)| !(c == class && *k == kind));
+}
+
 #[derive(Default)]
 struct Inner {
     /// Sum of reservations of admitted-and-running Docker jobs.
@@ -446,10 +303,22 @@ struct Inner {
     /// What the same jobs would hold under ADR-0033's p75 reservation. Measured
     /// beside the ledger, read by nothing that admits.
     shadow_reserved_mib: u64,
+    /// The same for ADR-0066's p90 reservation.
+    shadow_reserved_p90_mib: u64,
     /// The CPU half of the same sum, in millicores. Tracked in every CPU mode.
     reserved_mcpu: u64,
     /// Count of admitted-and-running Docker jobs (for the hard ceiling + readout).
     docker_inflight: usize,
+    /// How many of `docker_inflight` were admitted as light extras beside a
+    /// machine hold's one job (ADR-0021, amendment of 2026-11-28). Under this
+    /// lock, beside the floor's count, so two claims arriving at once cannot
+    /// both take the last place.
+    light_extras: usize,
+    /// How many of the jobs holding a slot (Docker and macOS VM) are known to
+    /// belong to each repository, lowercased (#80). A job whose repository was
+    /// never told (an adoption) is absent, so a count short of the running total
+    /// reads as "not all of one repository".
+    repo_running: BTreeMap<String, usize>,
     /// Gate 2 freeze hysteresis: once available < headroom, stay frozen until it
     /// climbs back above headroom + band.
     frozen: bool,
@@ -481,6 +350,54 @@ struct Inner {
     vm: VmLedger,
 }
 
+impl Inner {
+    /// The fairness set-aside against the claim holding `ticket`: unless it *is*
+    /// the longest-waiting caller, the head's reservation is off-limits, so freed
+    /// memory accumulates toward it instead of being taken by whoever happens to
+    /// fit. Only the head is protected, so smaller jobs still fill whatever room is
+    /// left beyond it.
+    ///
+    /// A head that cannot fit the whole budget is unsatisfiable and is *not* set
+    /// aside — protecting it would wedge the pool for everyone, forever. That
+    /// goes for its CPU too: it is never admitted, so CPU held for it is idle.
+    ///
+    /// The head's CPU is set aside clamped to the CPU budget, exactly as CPU Gate
+    /// 1 clamps its need — so a CPU-heavy head is protected until the ledger has
+    /// drained enough for it to run, alone if it must, and never wedges.
+    ///
+    /// The head is the oldest waiter of the highest tier (ADR-0036): the oldest
+    /// priority claim if any is parked, else the oldest claim not demoted as
+    /// likely wasted, else the oldest demoted one (ADR-0063 §5). With no
+    /// priority repos declared and nothing demoted that is the first entry,
+    /// exactly as before.
+    fn set_aside(&self, ticket: u64, p75: bool, budget_mib: u64, cpu_budget: u64) -> SetAside {
+        let head = self
+            .priority_tickets
+            .iter()
+            .next()
+            .and_then(|t| self.waiters.get_key_value(t))
+            .or_else(|| {
+                self.waiters
+                    .iter()
+                    .find(|(t, _)| !self.waste_tickets.contains(t))
+            })
+            .or_else(|| self.waiters.iter().next());
+        let head_is_priority = head.is_some_and(|(h, _)| self.priority_tickets.contains(h));
+        let priority = head_is_priority && !self.priority_tickets.contains(&ticket);
+        let (mib, mcpu) = match head {
+            Some((&head, res)) if head != ticket && debit_mib(res, p75) <= budget_mib => {
+                (debit_mib(res, p75), res.mcpu.min(cpu_budget))
+            }
+            _ => (0, 0),
+        };
+        SetAside {
+            mib,
+            mcpu,
+            priority,
+        }
+    }
+}
+
 /// The VM half of admission (ADR-0026): the wall's verdict, whether Docker is
 /// behind it, and what macOS VM jobs and the Linux VM hold.
 #[derive(Default)]
@@ -504,6 +421,14 @@ struct VmLedger {
     wall_required: bool,
     /// macOS VM jobs holding a slot ([`VmRun`]).
     macos_running: usize,
+    /// What those jobs are charged against the share, MiB: the sum of each
+    /// [`VmRun`]'s own charge ([`admit::vm_charge_mib`]), not a count times one
+    /// figure (#21).
+    macos_charged_mib: u64,
+    /// The largest `macos-vm` profile's memory, MiB, read from the config at
+    /// boot; zero when there is none. Sizes the macOS allowance of the
+    /// encroachment warning.
+    largest_macos_profile_mib: u64,
     /// The long-lived Linux VM's memory, MiB, reserved inside the machine share.
     linux_vm_mib: u64,
     /// Whether a `macos-vm` profile is configured, so a macOS VM can start here
@@ -550,9 +475,19 @@ pub struct VmRun {
     /// This admission's entry in the disk ledger. `None` for an adopted VM, which
     /// is not an admission and adds nothing to the ramp (ADR-0024 §1).
     ramp: Option<u64>,
+    /// What this VM is charged against the share, MiB (#21); returned on drop.
+    charge_mib: u64,
+    /// The repository told with [`Self::for_repo`] (#80).
+    repo: Option<String>,
 }
 
 impl VmRun {
+    /// Say which repository this job serves ([`AdmissionGuard::for_repo`]).
+    pub fn for_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(self.limiter.count_repo(repo));
+        self
+    }
+
     /// The macOS VM supervisor this admission was let through to did not answer
     /// when its VM was to start, `why` (#393). Where the "no VM session" gate is
     /// in force (ADR-0051) it closes at once, so the claims behind this one wait
@@ -562,7 +497,8 @@ impl VmRun {
     pub fn session_lost(&self, why: String) -> bool {
         let gated = self.limiter.inner.lock().unwrap().vm.session != VmSession::NotRequired;
         if gated {
-            self.limiter.observe_vm_session(Err(why));
+            self.limiter
+                .set_vm_session_from(|mode, before| admit::session_lost(before, mode, why));
         }
         gated
     }
@@ -573,6 +509,10 @@ impl Drop for VmRun {
         {
             let mut inner = self.limiter.inner.lock().unwrap();
             inner.vm.macos_running = inner.vm.macos_running.saturating_sub(1);
+            inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_sub(self.charge_mib);
+            if let Some(repo) = &self.repo {
+                uncount_repo(&mut inner.repo_running, repo);
+            }
             if let Some(ramp) = self.ramp {
                 inner.disk.release(ramp);
             }
@@ -581,10 +521,20 @@ impl Drop for VmRun {
     }
 }
 
+/// Take one job off `repo`'s count in [`Inner::repo_running`].
+fn uncount_repo(counts: &mut BTreeMap<String, usize>, repo: &str) {
+    if let Some(n) = counts.get_mut(repo) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            counts.remove(repo);
+        }
+    }
+}
+
 /// What the disk gate reads (ADR-0024 §1): the operator's floor, the latest
 /// measurement of the Docker volume, and the recent admissions still counted as
 /// writing their first gigabytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DiskLedger {
     admission: DiskAdmission,
     /// The latest *successful* reading of the host volume. A failed one replaces
@@ -788,36 +738,54 @@ pub struct MemReading {
     pub at_ms: u64,
 }
 
-/// The ADR-0033 §5 learner rule under `"p75"`: the report as the learner should
-/// see it, or `None` to keep the run out of the learner altogether.
-///
-/// Under `"max"` the report is learned exactly as it always was. Under `"p75"` a
-/// container whose latched hierarchical `memory.events` shows a host OOM
-/// (`oom_kill` rose, `oom` did not) is not a class sample: its OOM flag is dropped
-/// and its truncated peak with it. A raised `oom` — the runner's own, or dind's
-/// local one — stays a class sample, censored and bumped as today. A run whose only
-/// OOM signal was a host OOM is kept out entirely, like an idle reclaim or an infra
-/// failure. A runner with no `memory.events` reading at all is never called a host
-/// OOM, so an `OOMKilled` there stays a class OOM, which errs safe.
-pub fn learnable_under(mode: ReserveMode, report: &RunReport) -> Option<RunReport> {
-    if mode != ReserveMode::P75 {
-        return Some(report.clone());
-    }
-    let runner_host = report.host_oom_runner();
-    // dind's flag is its *local* `oom`: raised, it is a breach of dind's own cap.
-    let dind_host = report.host_oom_dind() && !report.oom_dind;
-    if !runner_host && !dind_host {
-        return Some(report.clone());
-    }
-    let mut learned = report.clone();
-    if runner_host {
-        learned.oom_runner = false;
-        learned.runner_peak_mib = None;
-    }
-    if dind_host {
-        learned.dind_peak_mib = None;
-    }
-    (learned.oom_runner || learned.oom_dind).then_some(learned)
+/// The most memory, MiB, a light extra's cap may set its container to: the
+/// claims a machine hold may admit beside its one job (ADR-0021, amendment of
+/// 2026-11-28). A constant, not a key, as that ADR's figures are.
+pub const LIGHT_EXTRA_MAX_MIB: u64 = 1024;
+
+/// How long a claim parks before faber says so out loud (#80): one `warn` line
+/// for any gate, and, at a machine hold with only its own repository's jobs
+/// holding the floor, the possible wait-on cycle in `waiting.detail`. A
+/// constant, as [`LIGHT_EXTRA_MAX_MIB`] is.
+pub const PARKED_LONG_MS: u64 = 10 * 60 * 1000;
+
+/// How many light extras may run at once beside a machine hold's one job
+/// (ADR-0021, amendment of 2026-11-28).
+pub const LIGHT_EXTRAS_MAX: usize = 2;
+
+/// Whether a claim capped at `mib` may run as a light extra while a machine
+/// hold has `running` jobs in (Docker and macOS VM), `extras` of them extras
+/// already. It must be light, there must be a place left, and a job that is
+/// not an extra must still run: once only extras are left, the next claim
+/// waits for them and then takes the floor, so a heavy claim waits at most as
+/// long as the extras already running, never behind a stream of new ones.
+fn light_extra_fits(mib: u64, running: usize, extras: usize) -> bool {
+    mib <= LIGHT_EXTRA_MAX_MIB && extras < LIGHT_EXTRAS_MAX && running > extras
+}
+
+/// What [`Limiter::try_admit_charged`] hands back on a pass.
+struct Admitted {
+    /// The admission's entry in the disk ledger, which its guard gives back
+    /// when its job ends (#89, #161).
+    ramp: u64,
+    /// The reservation as debited: its `mib` is the p75 reservation while
+    /// `"p75"` is in force (ADR-0033 §1), the cap otherwise.
+    reservation: Reservation,
+    /// Admitted as a light extra beside a machine hold's one job.
+    extra: bool,
+}
+
+/// The part of admission's [`Facts`] that is read before `inner` is taken
+/// ([`Limiter::preset`]).
+struct Preset {
+    p75: bool,
+    held: Option<String>,
+    paused: Option<Pause>,
+    grow_hold: bool,
+    headroom_mib: u64,
+    band_mib: u64,
+    ceiling: Option<usize>,
+    cpu: CpuConfig,
 }
 
 /// What the ledger debits for `res` (ADR-0033 §1): its cap, or its p75 shadow
@@ -875,12 +843,16 @@ pub struct Limiter {
     /// it, as it does the hold.
     pause: watch::Sender<Option<Pause>>,
     /// The machine faber runs on and the share declared for it (ADR-0021).
-    /// Locked on its own, never while `inner` is held.
+    /// Locked last: [`Self::facts`] reads it while `inner` is held, so nothing may
+    /// take `inner` or `cfg` while it holds this.
     machine: Mutex<MachineState>,
     /// Why the machine is holding admission, if it is: its memory pressure or
     /// growing swap. A channel rather than a flag so that a wait can hear the
     /// hold lift ([`Limiter::machine_signal`]).
     machine_hold: watch::Sender<Option<MachineHold>>,
+    /// `[host] machine_hold_light_extras`: whether a machine hold admits light
+    /// extras beside its one job ([`light_extra_fits`]). Off unless stated.
+    light_extras_on: AtomicBool,
     /// Where the co-tenant window is kept across restarts (ADR-0021 §3). `None`
     /// until [`Limiter::restore_cotenant`] names it, which only `main`'s path
     /// does: a test never writes the operator's file.
@@ -892,19 +864,26 @@ pub struct Limiter {
     gates: Arc<GateTally>,
     /// Last probed `MemAvailable` (MiB), or [`AVAILABLE_UNKNOWN`].
     available_mib: AtomicU64,
-    /// Consecutive availability-probe failures; at [`UNHEALTHY_AFTER`] Gate 0
-    /// treats Docker as unreachable and refuses admission.
+    /// Consecutive availability-probe failures in which Docker itself did not
+    /// answer either; at [`UNHEALTHY_AFTER`] Gate 0 treats Docker as unreachable
+    /// and refuses admission.
     probe_misses: AtomicU32,
+    /// The run of failed probes, whoever was at fault ([`Limiter::probe_fault`]).
+    /// Never held while another lock is taken.
+    probe_failures: Mutex<ProbeFailures>,
     /// Why faber's Linux VM is not serving Docker (ADR-0026), from the engine
     /// driver ([`crate::vm::engine`]); `None` while it is in service, and always on
     /// a host without one. Gate 0 refuses while it is set.
     engine_fault: Mutex<Option<String>>,
     inner: Mutex<Inner>,
-    classes: Mutex<HashMap<String, ClassCap>>,
+    /// What is known per job class. It has a lock of its own, always the last taken.
+    learner: Learner,
     /// The panel's warnings, keyed by class and kind: a class that warns again
     /// replaces its entry rather than adding one, and loses it once the learner
-    /// or a pin no longer holds it.
-    warnings: Mutex<VecDeque<(WarnKey, String)>>,
+    /// or a pin no longer holds it. Held across a call into the learner that can
+    /// raise or clear one, so that two runs of a class cannot apply theirs out of
+    /// the order they were learned in.
+    warnings: Mutex<Warnings>,
     wake: tokio::sync::Notify,
     /// The p75 fallback (ADR-0033 §4). Locked on its own, never while `inner` is
     /// held.
@@ -912,6 +891,9 @@ pub struct Limiter {
     /// Fallback trips and re-arms the probe loop saw, waiting for the memory
     /// freeze loop to audit them.
     reserve_events: Mutex<Vec<reserve::Event>>,
+    /// Changes of the machine's pressure level and swap holds, waiting to be
+    /// audited as `machine` lines.
+    machine_events: Mutex<Vec<crate::machine::MachineEvent>>,
     /// Every memory-tick reading, for the memory freeze to decide on (§3).
     readings: watch::Sender<MemReading>,
 }
@@ -957,9 +939,23 @@ pub struct AdmissionGuard {
     /// The ticket this admission queued on. `None` for an adoption, which never
     /// queued.
     ticket: Option<u64>,
+    /// Admitted as a light extra beside a machine hold's one job, so it leaves
+    /// [`Inner::light_extras`] as well as the inflight count. Never for an
+    /// adoption, which counts as a job of its own.
+    extra: bool,
+    /// The repository told with [`Self::for_repo`], counted in
+    /// [`Inner::repo_running`] until the guard drops.
+    repo: Option<String>,
 }
 
 impl AdmissionGuard {
+    /// Say which repository this job serves, so a claim parked at a machine hold
+    /// can tell that every job holding the floor is its own (#80).
+    pub fn for_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(self.limiter.count_repo(repo));
+        self
+    }
+
     /// The ticket this admission queued on, which a demote keeps (ADR-0063 §5).
     pub fn ticket(&self) -> Option<u64> {
         self.ticket
@@ -981,8 +977,17 @@ impl Drop for AdmissionGuard {
             inner.shadow_reserved_mib = inner
                 .shadow_reserved_mib
                 .saturating_sub(self.reservation.shadow_mib);
+            inner.shadow_reserved_p90_mib = inner
+                .shadow_reserved_p90_mib
+                .saturating_sub(self.reservation.shadow_p90_mib);
             inner.reserved_mcpu = inner.reserved_mcpu.saturating_sub(self.reservation.mcpu);
             inner.docker_inflight = inner.docker_inflight.saturating_sub(1);
+            if self.extra {
+                inner.light_extras = inner.light_extras.saturating_sub(1);
+            }
+            if let Some(repo) = &self.repo {
+                uncount_repo(&mut inner.repo_running, repo);
+            }
             if let Some(id) = self.ramp {
                 inner.disk.release(id);
             }
@@ -1029,18 +1034,7 @@ impl Drop for WaiterTicket {
 
 impl Limiter {
     pub fn new(cfg: AutoLimitConfig, pinned: &HashMap<String, Limits>) -> Arc<Self> {
-        let defaults = Shares::profiling(&cfg);
-        let mut classes = HashMap::new();
-        for (key, limits) in pinned {
-            let mut cap = ClassCap::profiling(key, defaults);
-            cap.runner_mib = limits.runner.memory_mib;
-            cap.dind_mib = limits.dind.memory_mib;
-            cap.status = CapStatus::Pinned;
-            cap.pinned = true;
-            pin_cpu(&mut cap, limits);
-            refresh_shadow(&mut cap, cfg.margin, cfg.window);
-            classes.insert(key.clone(), cap);
-        }
+        let learner = Learner::new(&Rules::of(&cfg), pinned);
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             budget_mib: AtomicU64::new(0),
@@ -1054,18 +1048,21 @@ impl Limiter {
             pause: watch::Sender::new(None),
             machine: Mutex::new(MachineState::default()),
             machine_hold: watch::Sender::new(None),
+            light_extras_on: AtomicBool::new(false),
             cotenant_path: Mutex::new(None),
             reserve_logged: AtomicU64::new(0),
             gates: Arc::default(),
             available_mib: AtomicU64::new(AVAILABLE_UNKNOWN),
             probe_misses: AtomicU32::new(0),
+            probe_failures: Mutex::default(),
             engine_fault: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
-            classes: Mutex::new(classes),
+            learner,
             warnings: Mutex::new(VecDeque::new()),
             wake: tokio::sync::Notify::new(),
             fallback: Mutex::new(Fallback::default()),
             reserve_events: Mutex::new(Vec::new()),
+            machine_events: Mutex::new(Vec::new()),
             readings: watch::Sender::new(MemReading::default()),
         })
     }
@@ -1126,6 +1123,12 @@ impl Limiter {
         std::mem::take(&mut *self.reserve_events.lock().unwrap())
     }
 
+    /// The `machine` events the machine loop saw since the last call, for the
+    /// caller to audit.
+    pub fn take_machine_events(&self) -> Vec<crate::machine::MachineEvent> {
+        std::mem::take(&mut *self.machine_events.lock().unwrap())
+    }
+
     /// Every memory reading as it is taken, for the memory freeze.
     pub fn memory_readings(&self) -> watch::Receiver<MemReading> {
         self.readings.subscribe()
@@ -1174,139 +1177,35 @@ impl Limiter {
         learnable_under(self.reserve_mode(), report)
     }
 
-    /// The per-container caps (and whether this is a profiling run) to launch a
-    /// class's next job with. An unknown class profiles at the bounded ceiling.
-    /// With CPU admission on, the runner also gets its class's CPU share as a
-    /// `--cpus` quota (see [`Limiter::sizing_for`] for the cohort version).
-    ///
-    /// `dind` is the profile's daemon grant. A class served by a profile that was
-    /// granted none is sized — and charged — for one container, because that is
-    /// how many will exist. Without this the ledger would hold the whole profiling
-    /// ceiling (gigabytes) against a container faber never starts, and, since no
-    /// dind sample is ever taken for such a class, would keep holding it forever:
-    /// the learner only lowers a cap on evidence, and there is none coming.
-    ///
-    /// Tests only: production sizes a container for its whole queued cohort
-    /// ([`Limiter::sizing_for`]), which this is the one-class case of.
-    #[cfg(test)]
-    pub fn limits_for(&self, class: &str, dind: bool) -> (Limits, bool) {
-        let cfg = self.cfg.read().unwrap();
-        let classes = self.classes.lock().unwrap();
-        let own = Shares::of(&classes, class, Shares::profiling(&cfg));
-        let limits = container_limits(
-            own.runner_mib,
-            own.dind_mib,
-            self.runner_quota(&cfg.cpu, own.runner_mcpu),
-        );
-        (without_dind(limits, dind), !classes.contains_key(class))
+    /// The settings a class is learned under, as configured now.
+    fn rules(&self) -> Rules {
+        Rules::of(&self.cfg.read().unwrap())
     }
 
-    /// What a class's next job will reserve: runner + dind cap, and runner + dind
-    /// CPU share.
+    /// See [`Learner::limits_for`].
+    #[cfg(test)]
+    pub fn limits_for(&self, class: &str, dind: bool) -> (Limits, bool) {
+        let ncpu = self.ncpu.load(Ordering::SeqCst);
+        self.learner.limits_for(class, dind, &self.rules(), ncpu)
+    }
+
+    /// What a class's next job will reserve: see [`Learner::reservation_for`].
     pub fn reservation_for(&self, class: &str, dind: bool) -> Reservation {
-        let cfg = self.cfg.read().unwrap();
-        let classes = self.classes.lock().unwrap();
-        Shares::of(&classes, class, Shares::profiling(&cfg)).reservation(dind)
+        self.learner.reservation_for(class, dind, &self.rules())
     }
 
     /// The CPU to charge for an adopted container that carries no
-    /// `org.faber.reserved-mcpu` label — one a binary from before ADR-0019 minted:
-    /// its class's current share, or nothing for a class this process knows
-    /// nothing about. Unlike memory, a guess here cannot hurt the host: CPU is
-    /// compressible, and the pressure gate sees what the ledger misses.
+    /// `org.faber.reserved-mcpu` label: see [`Learner::known_mcpu_for`].
     pub fn known_mcpu_for(&self, class: &str, dind: bool) -> u64 {
-        let classes = self.classes.lock().unwrap();
-        classes
-            .get(class)
-            .map_or(0, |c| c.runner_mcpu + if dind { c.dind_mcpu } else { 0 })
+        self.learner.known_mcpu_for(class, dind)
     }
 
     /// Size a runner for **every job it could be handed**, not just the one it was
-    /// minted for.
-    ///
-    /// A JIT runner is not job-pinned: faber mints it for one queued job, but
-    /// GitHub dispatches whichever queued job it likes to the freshly-registered
-    /// runner, and the two come apart routinely (a few percent of mints across a
-    /// long live log; every mint in some short windows). Sizing the containers
-    /// for the minted-for class alone therefore runs job B under the cgroup limit
-    /// computed for job A — and when B is the heavier of the two, the kernel kills
-    /// it mid-step. The same commit then passes or fails run to run depending on a
-    /// pairing nothing in the workflow controls.
-    ///
-    /// So the **container ceiling** is the per-container max over `cohort` — the
-    /// classes of every job currently queued that this runner's labels can serve.
-    /// Whichever of them GitHub picks, the container is already big enough, so the
-    /// OOM is structurally impossible rather than merely unlikely. The runner's
-    /// `--cpus` quota (ADR-0019, only with CPU admission on) is the same max over
-    /// the cohort's runner CPU shares, for the same reason: a quota sized for a
-    /// light class would throttle the heavy job GitHub hands it into its timeouts.
-    ///
-    /// The **reservation** stays the minted-for class's own, deliberately decoupled
-    /// from the ceiling. The ledger's job is to bound the *aggregate* footprint, and
-    /// dispatch is a permutation: every cohort job runs exactly once, so the total
-    /// memory the cohort consumes is the same whichever runner takes which job.
-    /// Reserving the ceiling for every runner would instead count the single
-    /// heaviest job once per runner — one 10 GiB class in a cohort of six would
-    /// demand 60 GiB of an 18 GiB budget and collapse concurrency to one runner —
-    /// while buying no protection for the one container that will actually hold it.
-    /// What that leaves exposed is only an *ordering* effect (light-minted runners
-    /// admitted first, then handed the heavy job), which is what Gate 2's live
-    /// `MemAvailable` check, `headroom_mib` and `reserve_mib` are there to absorb.
-    ///
-    /// The ceiling maxes over each class's **stored** cap — already clamped by
-    /// [`apply_want`] — never over a raw `want`, so a cohort can never grant a class
-    /// more than the escalation guard would.
+    /// minted for: see [`Learner::sizing_for`].
     pub fn sizing_for(&self, class: &str, cohort: &[String], dind: bool) -> Sizing {
-        let cfg = self.cfg.read().unwrap();
-        let classes = self.classes.lock().unwrap();
-        // An unknown class would profile at the bounded ceiling, so a runner that
-        // could be handed it must be able to hold that much too.
-        let defaults = Shares::profiling(&cfg);
-        let label_of = |key: &str| {
-            classes
-                .get(key)
-                .map_or_else(|| key.to_string(), |c| c.label.clone())
-        };
-        let own = Shares::of(&classes, class, defaults);
-        let profiling = !classes.contains_key(class);
-
-        let mut runner_mib = own.runner_mib;
-        let mut dind_mib = own.dind_mib;
-        let mut runner_mcpu = own.runner_mcpu;
-        // The peer that pushed the ceiling furthest above our own, for the log line.
-        let mut raised_by: Option<(u64, String)> = None;
-        // The peer holding the largest runner CPU share, if it beat our own.
-        let mut quota_raised_by: Option<String> = None;
-        for peer in cohort.iter().filter(|p| p.as_str() != class) {
-            let s = Shares::of(&classes, peer, defaults);
-            if s.runner_mib > runner_mib || s.dind_mib > dind_mib {
-                let (r, d) = (s.runner_mib, s.dind_mib);
-                if raised_by.as_ref().is_none_or(|(w, _)| r + d > *w) {
-                    raised_by = Some((r + d, label_of(peer)));
-                }
-                runner_mib = runner_mib.max(r);
-                dind_mib = dind_mib.max(d);
-            }
-            if s.runner_mcpu > runner_mcpu {
-                runner_mcpu = s.runner_mcpu;
-                quota_raised_by = Some(label_of(peer));
-            }
-        }
-        let quota = self.runner_quota(&cfg.cpu, runner_mcpu);
-        // A peer that raised only the quota still sized this runner; name it when
-        // no memory peer did, and only when a quota is actually applied.
-        let raised_by = raised_by
-            .map(|(_, label)| label)
-            .or(quota_raised_by.filter(|_| quota > 0.0));
-        // Both numbers lose their dind half together when the profile was granted
-        // no daemon — the cohort is one profile's queue, so every class in it is
-        // served by the same grant and there is no peer whose dind could raise it.
-        Sizing {
-            limits: without_dind(container_limits(runner_mib, dind_mib, quota), dind),
-            reservation: own.reservation(dind),
-            profiling,
-            raised_by,
-        }
+        let ncpu = self.ncpu.load(Ordering::SeqCst);
+        self.learner
+            .sizing_for(class, cohort, dind, &self.rules(), ncpu)
     }
 
     /// Wait until `reservation` fits every gate, then admit. The returned guard
@@ -1362,12 +1261,14 @@ impl Limiter {
         let ticket = self.take_ticket_ranked(reservation, rank);
         loop {
             match self.try_admit_charged(ticket.id, reservation) {
-                Ok((ramp, debited)) => {
+                Ok(admitted) => {
                     return AdmissionGuard {
                         limiter: self.clone(),
-                        reservation: debited,
-                        ramp: Some(ramp),
+                        reservation: admitted.reservation,
+                        ramp: Some(admitted.ramp),
                         ticket: Some(ticket.id),
+                        extra: admitted.extra,
+                        repo: None,
                     }
                 }
                 Err(wait) => on_wait(&wait),
@@ -1490,18 +1391,10 @@ impl Limiter {
         self.adoption_pending.load(Ordering::SeqCst)
     }
 
-    /// The human label already learned for `class`, if any.
-    ///
-    /// An adopted run has a class key but no workflow *name* (that never reached
-    /// a container label, and the key carries only the workflow id). Reusing what
-    /// the class already answers to is what stops an adoption from renaming a
-    /// class in the dashboard to a degraded form of its own name.
+    /// The human label already learned for `class`, if any: see
+    /// [`Learner::label_for`].
     pub fn label_for(&self, class: &str) -> Option<String> {
-        self.classes
-            .lock()
-            .unwrap()
-            .get(class)
-            .map(|c| c.label.clone())
+        self.learner.label_for(class)
     }
 
     /// Charge a reservation for a container that is **already running** — a claim
@@ -1521,6 +1414,7 @@ impl Limiter {
             let mut inner = self.inner.lock().unwrap();
             inner.reserved_mib += reservation.mib;
             inner.shadow_reserved_mib += reservation.shadow_mib;
+            inner.shadow_reserved_p90_mib += reservation.shadow_p90_mib;
             inner.reserved_mcpu += reservation.mcpu;
             inner.docker_inflight += 1;
         }
@@ -1529,6 +1423,8 @@ impl Limiter {
             reservation,
             ramp: None,
             ticket: None,
+            extra: false,
+            repo: None,
         }
     }
 
@@ -1655,13 +1551,30 @@ impl Limiter {
 
     /// Whether the Docker daemon is answering, per the availability probe's recent
     /// record. `false` only after [`UNHEALTHY_AFTER`] consecutive misses, so a
-    /// one-off failure doesn't read as an outage.
+    /// one-off failure doesn't read as an outage, and a probe that fails while the
+    /// daemon answers is not a miss at all ([`Self::probe_fault`]).
     ///
     /// Also `false` while faber's Linux VM is not in service ([`Self::engine_fault`]):
     /// the Docker it serves is unreachable then whatever a probe says, and the fault
     /// says why.
     pub fn docker_reachable(&self) -> bool {
         self.probe_misses.load(Ordering::SeqCst) < UNHEALTHY_AFTER && self.engine_fault().is_none()
+    }
+
+    /// Why the memory probe has failed [`UNHEALTHY_AFTER`] times in a row although
+    /// Docker answers: a missing or broken `probe_image`, say. Gate 0 refuses while
+    /// it is set, because nothing then reads the VM's memory, and nothing restarts
+    /// Docker for it. `None` while Docker is unreachable, which is its own fault.
+    pub fn probe_fault(&self) -> Option<String> {
+        if !self.docker_reachable() {
+            return None;
+        }
+        let failures = self.probe_failures.lock().unwrap();
+        // A run this long always has a reason while Docker is reachable: without
+        // one, every failure in it was a miss.
+        (failures.run >= UNHEALTHY_AFTER)
+            .then(|| failures.answered.clone())
+            .flatten()
     }
 
     /// Why faber's Linux VM is not serving Docker, while it is not (ADR-0026).
@@ -1689,6 +1602,15 @@ impl Limiter {
     pub fn set_machine_share(&self, share: MachineShare) {
         self.machine.lock().unwrap().set_share(share);
         self.recompute_budget();
+        self.wake.notify_waiters();
+    }
+
+    /// Whether a machine hold admits light extras beside its one job, from
+    /// `[host] machine_hold_light_extras` (ADR-0021, amendment of 2026-11-28).
+    /// Called once at startup, beside [`Self::set_machine_share`].
+    pub fn set_light_extras(&self, on: bool) {
+        self.light_extras_on.store(on, Ordering::SeqCst);
+        self.machine.lock().unwrap().set_light_extras(on);
         self.wake.notify_waiters();
     }
 
@@ -1744,6 +1666,18 @@ impl Limiter {
         });
     }
 
+    /// Record a probe of the session supervisor with what the probe saw of the
+    /// session account (#95): a failure while it is logged in is its agent's,
+    /// and is told apart from a missing session ([`admit::session_state`]).
+    pub fn observe_vm_session_probe(
+        &self,
+        probe: Result<(), admit::ProbeFailure>,
+        presence: admit::Presence,
+        uid: u32,
+    ) {
+        self.set_vm_session(|mode| admit::session_state(mode, probe, presence, uid));
+    }
+
     /// Record that the record's session account is not this host's
     /// `_faber_mac` (`why` says how), so faber does not connect to it.
     pub fn observe_no_session_account(&self, why: String) {
@@ -1751,12 +1685,17 @@ impl Limiter {
     }
 
     fn set_vm_session(&self, next: impl FnOnce(SessionMode) -> VmSession) {
+        self.set_vm_session_from(|mode, _| next(mode));
+    }
+
+    /// [`Self::set_vm_session`], given the session as it stands too.
+    fn set_vm_session_from(&self, next: impl FnOnce(SessionMode, &VmSession) -> VmSession) {
         let (before, after) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.vm.session == VmSession::NotRequired {
                 return;
             }
-            let next = next(inner.vm.session_mode);
+            let next = next(inner.vm.session_mode, &inner.vm.session);
             let before = std::mem::replace(&mut inner.vm.session, next.clone());
             (before, next)
         };
@@ -1768,6 +1707,10 @@ impl Limiter {
                 VmSession::Down { mode, why } => warn!(
                     "autolimiter: no macOS VM session ({why}) — starting no macOS VM job: {}",
                     mode.action()
+                ),
+                VmSession::AgentDown { uid, probe } => warn!(
+                    "autolimiter: {} — starting no macOS VM job",
+                    admit::agent_down_detail(*uid, probe)
                 ),
                 VmSession::NoAccount(why) => {
                     warn!("autolimiter: {why} — starting no macOS VM job")
@@ -1952,10 +1895,25 @@ impl Limiter {
         self.wake.notify_waiters();
     }
 
+    /// What the share charges for the Linux VM: the larger of the size the engine
+    /// reports (the configured one) and the `MemTotal` the running VM reads, since
+    /// a VM takes a new `[linux_vm] memory_mib` only when it next starts (#81).
+    /// Zero while no VM is held; the configured size while `MemTotal` is unread.
+    fn linux_charge_mib(&self, configured_mib: u64) -> u64 {
+        admit::linux_vm_charge_mib(configured_mib, self.mem_total_mib.load(Ordering::SeqCst))
+    }
+
     /// Record whether a `macos-vm` profile is configured, read from the config at
     /// boot. Unset, the share counts no macOS VMs beside the Linux VM.
     pub fn set_runs_macos_vms(&self, runs: bool) {
         self.inner.lock().unwrap().vm.runs_macos_vms = runs;
+    }
+
+    /// Record the largest `macos-vm` profile's memory (MiB), read from the config
+    /// at boot, so the share's allowance for macOS VMs charges the VM it may be
+    /// asked to start, not only the layout's figure (#21).
+    pub fn set_largest_macos_profile_mib(&self, mib: u64) {
+        self.inner.lock().unwrap().vm.largest_macos_profile_mib = mib;
     }
 
     /// What a switched-off Linux VM still waits for, as the notice to show, or
@@ -1988,15 +1946,48 @@ impl Limiter {
     /// run, which takes a macOS place like a job but is how an image becomes
     /// verified.
     pub fn vm_begin(self: &Arc<Self>, image: Option<&str>) -> Result<VmRun, Wait> {
-        self.vm_begin_with_held(crate::vm::job::global().quarantined().len(), image)
+        self.vm_begin_sized(image, None)
     }
 
-    /// [`Self::vm_begin`] given the VMs faber holds without running a job in
-    /// them ([`MacosInput::macos_held`]).
-    fn vm_begin_with_held(
+    /// [`Self::vm_begin`] for a VM of `profile_mib` MiB (the profile's
+    /// `memory_mib`), charged the larger of that and the layout's figure
+    /// ([`admit::vm_charge_mib`]); `None` is charged the layout's figure.
+    pub fn vm_begin_sized(
         self: &Arc<Self>,
-        macos_held: usize,
         image: Option<&str>,
+        profile_mib: Option<u64>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(
+            || crate::vm::job::global().quarantined().len(),
+            image,
+            profile_mib,
+        )
+    }
+
+    /// [`Self::vm_begin`] given how to count the VMs faber holds without running
+    /// a job in them ([`MacosInput::macos_held`]). `held` is called with `inner`
+    /// taken, so it and `macos_running` are one snapshot (#20): a VM is
+    /// quarantined before its [`VmRun`] drops, so one read after the lock sees it
+    /// in the quarantine or still running, never in neither.
+    ///
+    /// Lock order is `inner` then the quarantine's own mutex. No `VmJobs` method
+    /// takes the limiter's lock, and no `VmRun` drops inside one, so the reverse
+    /// order never happens.
+    #[cfg(test)]
+    fn vm_begin_reading(
+        self: &Arc<Self>,
+        held: impl FnOnce() -> usize,
+        image: Option<&str>,
+    ) -> Result<VmRun, Wait> {
+        self.vm_begin_charging(held, image, None)
+    }
+
+    /// [`Self::vm_begin_reading`] for a VM of `profile_mib` (#21).
+    fn vm_begin_charging(
+        self: &Arc<Self>,
+        held: impl FnOnce() -> usize,
+        image: Option<&str>,
+        profile_mib: Option<u64>,
     ) -> Result<VmRun, Wait> {
         if let Some(reason) = self.current_hold() {
             return Err(Wait::Held {
@@ -2019,8 +2010,7 @@ impl Limiter {
         let machine_hold = self.current_machine_hold();
         let mut inner = self.inner.lock().unwrap();
         if let Some(hold) = machine_hold {
-            let floor = matches!(hold, MachineHold::Pressure(_))
-                && inner.docker_inflight + inner.vm.macos_running == 0;
+            let floor = inner.docker_inflight + inner.vm.macos_running == 0;
             if !floor {
                 return Err(self.machine_wait(hold));
             }
@@ -2033,6 +2023,8 @@ impl Limiter {
             ramp_held.saturating_add(MACOS_VM_DISK_CHARGE_MIB),
             now,
         );
+        let macos_held = held();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
         let unknown = Standing::Unknown;
         let gated = image
             .filter(|_| inner.vm.golden_required)
@@ -2046,16 +2038,21 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
-            vm_mib: inner.vm.layout.macos_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
+            vm_mib: charge_mib,
         })
         .map_err(Wait::Vm)?;
         inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         let baseline = inner.disk.reading;
         let ramp = inner.disk.admitted(now, MACOS_VM_DISK_CHARGE_MIB, baseline);
         Ok(VmRun {
             limiter: self.clone(),
             ramp: Some(ramp),
+            charge_mib,
+            repo: None,
         })
     }
 
@@ -2068,13 +2065,14 @@ impl Limiter {
     pub async fn vm_admit(
         self: &Arc<Self>,
         image: Option<&str>,
+        profile_mib: Option<u64>,
         mut on_wait: impl FnMut(&Wait),
     ) -> VmRun {
         loop {
             // Taken before the check, so a release between the check and the
             // wait still wakes this claim.
             let woken = self.wake.notified();
-            match self.vm_begin(image) {
+            match self.vm_begin_sized(image, profile_mib) {
                 Ok(run) => return run,
                 Err(wait) => on_wait(&wait),
             }
@@ -2087,17 +2085,34 @@ impl Limiter {
     /// the ledger says and refusing here would free nothing. No disk charge: an
     /// adoption is not an admission. Released when the guard drops.
     pub fn vm_adopt(self: &Arc<Self>) -> VmRun {
-        self.inner.lock().unwrap().vm.macos_running += 1;
+        self.vm_adopt_sized(None)
+    }
+
+    /// [`Self::vm_adopt`] charging the adopted VM its profile's figure,
+    /// `profile_mib`, when the profile is known, and the layout's when it is not
+    /// (#21).
+    pub fn vm_adopt_sized(self: &Arc<Self>, profile_mib: Option<u64>) -> VmRun {
+        let mut inner = self.inner.lock().unwrap();
+        let charge_mib = admit::vm_charge_mib(inner.vm.layout.macos_vm_mib, profile_mib);
+        inner.vm.macos_running += 1;
+        inner.vm.macos_charged_mib = inner.vm.macos_charged_mib.saturating_add(charge_mib);
         VmRun {
             limiter: self.clone(),
             ramp: None,
+            charge_mib,
+            repo: None,
         }
     }
 
     /// The VM half of `/api/state`: the wall as its own state, apart from the
     /// holds a Docker claim parks behind, and the macOS class.
     fn vm_view(&self) -> VmView {
-        let macos_held = crate::vm::job::global().quarantined().len();
+        self.vm_view_reading(|| crate::vm::job::global().quarantined().len())
+    }
+
+    /// [`Self::vm_view`] counting the held VMs with `held`, read under `inner`
+    /// as admission reads it (#20), so the refusal shown is the one given.
+    fn vm_view_reading(&self, held: impl FnOnce() -> usize) -> VmView {
         let share_left = {
             let machine = self.machine.lock().unwrap();
             machine
@@ -2105,6 +2120,7 @@ impl Limiter {
                 .and_then(|size| machine.share().memory_left_mib(size))
         };
         let inner = self.inner.lock().unwrap();
+        let macos_held = held();
         let now = now_ms();
         let (_, ramp_held) = inner.disk.held_against(now, inner.disk.reading);
         let disk = host::short_of_room(
@@ -2123,7 +2139,9 @@ impl Limiter {
             macos_held,
             macos_cap: inner.vm.layout.macos_vms,
             share_left_mib: share_left,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
+            linux_vm_configured_mib: inner.vm.linux_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
             vm_mib: inner.vm.layout.macos_vm_mib,
         })
         .err();
@@ -2132,21 +2150,27 @@ impl Limiter {
             wall_detail: wall.detail(),
             wall_required: inner.vm.wall_required,
             session: inner.vm.session.as_str(),
-            session_detail: match &inner.vm.session {
-                VmSession::NoAccount(why) => Some(why.clone()),
-                VmSession::Unprobed(mode) => Some(format!("not probed yet: {}", mode.action())),
-                VmSession::Down { mode, why } => Some(format!("{}: {why}", mode.action())),
-                VmSession::NotRequired | VmSession::Up => None,
-            },
+            session_detail: inner.vm.session.detail(),
             macos_running: inner.vm.macos_running,
             macos_cap: inner.vm.layout.macos_vms,
             macos_vm_mib: inner.vm.layout.macos_vm_mib,
-            linux_vm_mib: inner.vm.linux_vm_mib,
+            macos_charged_mib: inner.vm.macos_charged_mib,
+            linux_vm_mib: self.linux_charge_mib(inner.vm.linux_vm_mib),
             refusal: refusal.map(|r| {
                 let (gate, detail) = r.describe();
                 WaitView::new(gate, detail)
             }),
-            vms: inner.vm.vms.clone(),
+            vms: {
+                // The Linux VM's row shows the figure the share charges (#81).
+                let mut rows = inner.vm.vms.clone();
+                let charged = self.linux_charge_mib(inner.vm.linux_vm_mib);
+                for row in rows.iter_mut().filter(|r| r.kind == VmKind::Linux) {
+                    if let Some(m) = row.memory_mib.as_mut() {
+                        *m = (*m).max(u32::try_from(charged).unwrap_or(u32::MAX));
+                    }
+                }
+                rows
+            },
             // The OLDEST kind that has listed: any stale supervisor dims the section.
             listed_age_s: inner
                 .vm
@@ -2170,6 +2194,53 @@ impl Limiter {
         }
     }
 
+    /// Count a running job under `repo` (lowercased, as it is keyed) and hand
+    /// back the key to uncount on drop.
+    fn count_repo(&self, repo: &str) -> String {
+        let key = repo.trim().to_ascii_lowercase();
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .repo_running
+            .entry(key.clone())
+            .or_default() += 1;
+        key
+    }
+
+    /// `wait`, said as a claim of `repo` capped at `cap_mib` that has been parked
+    /// for `parked_ms` should say it (#80). A machine hold that has lasted
+    /// [`PARKED_LONG_MS`], with every job holding the floor known to be of `repo`
+    /// itself, becomes [`Wait::Stalled`]: a running job of that repository may be
+    /// waiting on this claim, and the fix is named. Anything else comes back
+    /// unchanged. Admission is neither consulted nor changed.
+    pub fn stall(&self, wait: &Wait, repo: &str, cap_mib: u64, parked_ms: u64) -> Wait {
+        let machine = matches!(wait, Wait::Machine(_) | Wait::MachineVm { .. });
+        if !machine || parked_ms < PARKED_LONG_MS {
+            return wait.clone();
+        }
+        let all_own = {
+            let inner = self.inner.lock().unwrap();
+            let running = inner.docker_inflight + inner.vm.macos_running;
+            let own = inner
+                .repo_running
+                .get(&repo.trim().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0);
+            running > 0 && own == running
+        };
+        if !all_own {
+            return wait.clone();
+        }
+        let key_would_help =
+            cap_mib <= LIGHT_EXTRA_MAX_MIB && !self.light_extras_on.load(Ordering::SeqCst);
+        Wait::Stalled {
+            inner: Box::new(wait.clone()),
+            parked_min: parked_ms / 60_000,
+            key_would_help,
+        }
+    }
+
     /// The refusal for a machine hold on Docker admission: [`Wait::MachineVm`]
     /// when a memory-pressure hold meets a VM larger than the share leaves CI
     /// (#160), which says the VM is the fix, and [`Wait::Machine`] otherwise.
@@ -2185,6 +2256,7 @@ impl Limiter {
                     level,
                     vm_mib,
                     left_mib,
+                    light_extras: self.light_extras_on.load(Ordering::SeqCst),
                 };
             }
         }
@@ -2239,7 +2311,11 @@ impl Limiter {
     fn macos_allowance_mib(&self) -> u64 {
         let vm = &self.inner.lock().unwrap().vm;
         if vm.linux_vm_mib > 0 && vm.runs_macos_vms {
-            vm.layout.macos_vms as u64 * vm.layout.macos_vm_mib
+            let per_vm = admit::vm_charge_mib(
+                vm.layout.macos_vm_mib,
+                Some(vm.largest_macos_profile_mib).filter(|m| *m > 0),
+            );
+            vm.layout.macos_vms as u64 * per_vm
         } else {
             0
         }
@@ -2250,11 +2326,15 @@ impl Limiter {
     /// change of gate is logged, so a swap figure that moves every tick does not
     /// repeat itself.
     fn observe_machine(&self, reading: Option<MachineReading>, at_ms: u64) {
-        let hold = {
+        let (hold, events) = {
             let mut machine = self.machine.lock().unwrap();
             machine.observe(reading, at_ms);
-            machine.hold(at_ms)
+            let hold = machine.hold(at_ms);
+            (hold, machine.take_events(at_ms, hold))
         };
+        if !events.is_empty() {
+            self.machine_events.lock().unwrap().extend(events);
+        }
         let was = self.current_machine_hold();
         self.machine_hold.send_if_modified(|h| {
             let changed = *h != hold;
@@ -2265,7 +2345,7 @@ impl Limiter {
         if gate(was) != gate(hold) {
             match hold {
                 Some(h) => warn!(
-                    "machine: {} (ADR-0021; memory pressure still lets one Docker job run)",
+                    "machine: {} (ADR-0021; one job still runs while nothing else does)",
                     h.view().1
                 ),
                 None => info!("machine: memory pressure normal and swap flat — resuming admission"),
@@ -2318,7 +2398,11 @@ impl Limiter {
         };
         self.reserve_logged.store(reserve, Ordering::SeqCst);
         if reserve > floor {
-            warn!("autolimiter: {}", reserve_line(reserve, floor));
+            if reserve_is_worth_a_warning(reserve, floor) {
+                warn!("autolimiter: {}", reserve_line(reserve, floor));
+            } else {
+                info!("autolimiter: {}", reserve_line(reserve, floor));
+            }
         }
         self.recompute_budget();
     }
@@ -2531,249 +2615,142 @@ impl Limiter {
         self.try_admit_charged(ticket, reservation).map(|_| ())
     }
 
-    /// The serialized admission critical section: check every gate and, on pass,
-    /// debit the ledger. Sync (no await while the lock is held) so it can't race.
+    /// [`Self::try_admit_charged`] with the guard [`Self::admit`] would hand
+    /// out, for a test that must end the job it admitted.
+    #[cfg(test)]
+    fn try_admit_guard(
+        self: &Arc<Self>,
+        reservation: impl Into<Reservation>,
+    ) -> Result<AdmissionGuard, Wait> {
+        self.try_admit_charged(NO_TICKET, reservation)
+            .map(|admitted| AdmissionGuard {
+                limiter: self.clone(),
+                reservation: admitted.reservation,
+                ramp: Some(admitted.ramp),
+                ticket: None,
+                extra: admitted.extra,
+                repo: None,
+            })
+    }
+
+    /// What admission reads before it takes `inner`: the operator's word and the
+    /// settings. Each lock is taken alone and let go. `cfg` has to be, because
+    /// [`Self::snapshot`] holds it while it takes `inner`; so a caller calls this
+    /// before it takes either.
+    fn preset(&self) -> Preset {
+        let p75 = self.reserving_p75(now_ms());
+        let held = self.hold.lock().unwrap().as_ref().map(|h| h.reason.clone());
+        let paused = self.current_pause();
+        let grow_hold = self.grow_hold.load(Ordering::SeqCst);
+        let cfg = self.cfg.read().unwrap();
+        Preset {
+            p75,
+            held,
+            paused,
+            grow_hold,
+            headroom_mib: cfg.headroom_mib,
+            band_mib: cfg.band_mib,
+            ceiling: cfg.hard_ceiling.limit(),
+            cpu: cfg.cpu,
+        }
+    }
+
+    /// Everything [`decide`] judges a Docker job on, with nothing set aside for an
+    /// older claim. Read under `inner`, which the caller holds, so the machine
+    /// gate's floor and the ledgers are the counts an admission then adds to: two
+    /// callers cannot both see an empty host. The clock is read here too, never
+    /// before: a wall judged or a disk read later than `now_ms` would look dated in
+    /// the future.
+    fn facts<'a>(&self, preset: Preset, inner: &'a Inner) -> Facts<'a> {
+        let now = now_ms();
+        let available = self.available_mib.load(Ordering::SeqCst);
+        Facts {
+            now_ms: now,
+            held: preset.held,
+            paused: preset.paused,
+            grow_hold: preset.grow_hold,
+            machine: self.current_machine_hold().map(|h| self.machine_wait(h)),
+            light_extras_on: self.light_extras_on.load(Ordering::SeqCst),
+            docker_inflight: inner.docker_inflight,
+            light_extras: inner.light_extras,
+            macos_running: inner.vm.macos_running,
+            docker_reachable: self.docker_reachable(),
+            probe_fault: self.probe_fault(),
+            disk: Cow::Borrowed(&inner.disk),
+            wall: docker_wall_refusal(
+                inner.vm.wall_required,
+                &inner.vm.wall.at(inner.vm.wall_at_ms, now),
+            ),
+            ceiling: preset.ceiling,
+            adoption_pending: self.adoption_pending.load(Ordering::SeqCst),
+            p75: preset.p75,
+            budget_mib: self.budget_mib.load(Ordering::SeqCst),
+            reserved_mib: inner.reserved_mib,
+            cpu: preset.cpu,
+            cpu_budget_mcpu: (self.ncpu.load(Ordering::SeqCst) > 0)
+                .then(|| self.cpu_budget_mcpu.load(Ordering::SeqCst)),
+            reserved_mcpu: inner.reserved_mcpu,
+            set_aside: SetAside::default(),
+            available_mib: (available != AVAILABLE_UNKNOWN).then_some(available),
+            headroom_mib: preset.headroom_mib,
+            band_mib: preset.band_mib,
+            frozen: inner.frozen,
+            pressure: self.cpu_pressure(),
+            cpu_frozen: inner.cpu_frozen,
+        }
+    }
+
+    /// The serialized admission critical section: read the facts, ask [`decide`]
+    /// and, on pass, debit the ledger. Sync (no await while the lock is held) so it
+    /// can't race. The gates and their order are `decide`'s; what it moved is
+    /// recorded here, on a refusal too.
     ///
-    /// A refusal names the first gate that said no, with the numbers it said no
-    /// on. The hold is checked first: it is the operator's word, and the gates
-    /// below it are only the machine's. Pause comes next: a deliberate stop too,
-    /// but a passing one, where the hold names why and lasts until released. Then
-    /// the machine's own memory (ADR-0021 §2c), which holds macOS VM jobs too, and
-    /// then the host itself — a live daemon, then room on its disk — before any of
-    /// the ledgers.
-    ///
-    /// On a pass, returns the admission's entry in the disk ledger, which its
-    /// guard gives back when its job ends (#89, #161), and the reservation as
-    /// debited: its `mib` is the p75 reservation while `"p75"` is in force
-    /// (ADR-0033 §1), the cap otherwise.
+    /// On a pass, returns what [`Admitted`] holds: the disk-ledger entry, the
+    /// reservation as debited, and whether it came in as a light extra.
     fn try_admit_charged(
         &self,
         ticket: u64,
         reservation: impl Into<Reservation>,
-    ) -> Result<(u64, Reservation), Wait> {
+    ) -> Result<Admitted, Wait> {
         let res = reservation.into();
-        // Decided once, before any other lock: what the ledger debits. Gate 1 and
-        // the head set-aside read it; Gate 2 still asks for room for the cap.
-        let p75 = self.reserving_p75(now_ms());
-        let need = debit_mib(&res, p75);
-        if let Some(hold) = self.hold.lock().unwrap().as_ref() {
-            return Err(Wait::Held {
-                reason: hold.reason.clone(),
-            });
-        }
-        if let Some(by) = self.current_pause() {
-            return Err(Wait::Paused { by });
-        }
-        if self.grow_hold.load(Ordering::SeqCst) {
-            return Err(Wait::Held {
-                reason: crate::vm::grow::HOLD_REASON.to_string(),
-            });
-        }
-        let (headroom, band, hard_ceiling, cpu) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.headroom_mib,
-                cfg.band_mib,
-                cfg.hard_ceiling.limit(),
-                cfg.cpu,
-            )
-        };
-        // Taken here, after `cfg` is let go (`snapshot` takes `cfg` then `inner`),
-        // so the machine gate's floor reads the same count the admission below
-        // adds to: two callers cannot both see an empty host.
+        let preset = self.preset();
         let mut inner = self.inner.lock().unwrap();
-        // The machine before the daemon (ADR-0021 §2c): it stops CI adding work to
-        // a machine that is already paging, whatever the VM's own gates say.
-        //
-        // Memory pressure keeps a floor of one Docker job (#160): the VM never
-        // returns memory, so with nothing running the pressure cannot fall, and a
-        // gate that held at zero would take the host out of the pool for good. Swap
-        // has no floor: it clears on its own once nothing adds to it.
-        if let Some(hold) = self.current_machine_hold() {
-            let floor = matches!(hold, MachineHold::Pressure(_))
-                && inner.docker_inflight + inner.vm.macos_running == 0;
-            if !floor {
-                return Err(self.machine_wait(hold));
-            }
-        }
-        let budget = self.budget_mib.load(Ordering::SeqCst);
-        let available = self.available_mib.load(Ordering::SeqCst);
-        let cpu_budget = self.cpu_budget_mcpu.load(Ordering::SeqCst);
-        // An unprobed VM has no CPU budget to speak of; memory still bounds it.
-        let cpu_budget_known = self.ncpu.load(Ordering::SeqCst) > 0;
-        let pressure = self.cpu_pressure();
-
-        // Gate 0 — liveness. A dead Docker is indistinguishable from an idle one
-        // to the gates below: `budget` keeps its last good value and `reserved_mib`
-        // drops to zero as the dead jobs' guards release, so the ledger reads
-        // "plenty of room" and Gate 2 is skipped for want of a probe. Admitting
-        // there mints claims whose every `docker` call is doomed. Fail closed
-        // instead: no daemon, no admission.
-        if !self.docker_reachable() {
-            return Err(Wait::DockerUnreachable);
-        }
-
-        // The disk gate — ADR-0024 §1, right behind liveness because it guards the
-        // same thing: a VM that can keep running what it already has. The memory
-        // gates below know nothing of disk. On the incident host they admitted
-        // several jobs into a volume with little free, then another at even less,
-        // and the jobs filled it until containerd's own writes failed. A reading
-        // that is stale, failed or missing is no evidence, and the gate stays open.
-        //
-        // The job is charged its own disk as well as the window's (ADR-0032 §1): a
-        // dind job admitted alone, with free space barely over the floor, once got
-        // in on a charge of nothing and filled the disk inside minutes.
-        let now = now_ms();
+        let mut facts = self.facts(preset, &inner);
+        facts.set_aside = inner.set_aside(
+            ticket,
+            facts.p75,
+            facts.budget_mib,
+            facts.cpu_budget_mcpu.unwrap_or(0),
+        );
+        let now = facts.now_ms;
+        let Decision { verdict, after } = decide(&facts, &res);
         // ADR-0061 §2: thirty minutes of refusals is one of the two triggers for
         // growing the Linux VM's disk; one admission restarts the clock.
-        if let Some(refusal) = inner.disk.refusal(now, res.disk_mib) {
-            crate::vm::grow::global().gate_refused(now);
-            return Err(refusal);
+        match after.disk_gate {
+            Some(DiskGate::Refused) => crate::vm::grow::global().gate_refused(now),
+            Some(DiskGate::Passed) => crate::vm::grow::global().gate_passed(),
+            None => {}
         }
-        crate::vm::grow::global().gate_passed();
-        // The wall, once Docker runs in a VM behind it (ADR-0026): no admission
-        // while its verdict is not green. Jobs already running finish.
-        if let Some(refusal) = docker_wall_refusal(
-            inner.vm.wall_required,
-            &inner.vm.wall.at(inner.vm.wall_at_ms, now),
-        ) {
-            return Err(Wait::Vm(refusal));
-        }
-
-        if let Some(max) = hard_ceiling {
-            if inner.docker_inflight >= max {
-                return Err(Wait::Ceiling {
-                    inflight: inner.docker_inflight,
-                    max,
-                });
-            }
-        }
-        // Fairness set-aside: unless *we* are the longest-waiting caller, the head's
-        // reservation is off-limits, so freed memory accumulates toward it instead
-        // of being taken by whoever happens to fit. Only the head is protected, so
-        // smaller jobs still fill whatever room is left beyond it.
-        //
-        // A head that cannot fit the whole budget is unsatisfiable and is *not* set
-        // aside — protecting it would wedge the pool for everyone, forever. That
-        // goes for its CPU too: it is never admitted, so CPU held for it is idle.
-        //
-        // The head's CPU is set aside clamped to the CPU budget, exactly as CPU Gate
-        // 1 clamps its need — so a CPU-heavy head is protected until the ledger has
-        // drained enough for it to run, alone if it must, and never wedges.
-        //
-        // The head is the oldest waiter of the highest tier (ADR-0036): the oldest
-        // priority claim if any is parked, else the oldest claim not demoted as
-        // likely wasted, else the oldest demoted one (ADR-0063 §5). With no
-        // priority repos declared and nothing demoted that is the first entry,
-        // exactly as before.
-        let head = inner
-            .priority_tickets
-            .iter()
-            .next()
-            .and_then(|t| inner.waiters.get_key_value(t))
-            .or_else(|| {
-                inner
-                    .waiters
-                    .iter()
-                    .find(|(t, _)| !inner.waste_tickets.contains(t))
-            })
-            .or_else(|| inner.waiters.iter().next());
-        let head_is_priority = head.is_some_and(|(h, _)| inner.priority_tickets.contains(h));
-        let setaside_priority = head_is_priority && !inner.priority_tickets.contains(&ticket);
-        let (setaside_mib, setaside_mcpu) = match head {
-            Some((&head, head_res)) if head != ticket && debit_mib(head_res, p75) <= budget => {
-                (debit_mib(head_res, p75), head_res.mcpu.min(cpu_budget))
-            }
-            _ => (0, 0),
-        };
-        // Gate 0b — ADR-0011 §5. Until adoption has said what is already running,
-        // the ledger below is not a claim about this host, it is an absence of one.
-        if self.adoption_pending.load(Ordering::SeqCst) {
-            return Err(Wait::Adoption);
-        }
-        // Gate 1 — reservation ledger. A zero budget means "not probed yet";
-        // don't admit against an unknown ceiling.
-        if budget == 0 || inner.reserved_mib + need + setaside_mib > budget {
-            return Err(Wait::Memory {
-                need_mib: need,
-                reserved_mib: inner.reserved_mib,
-                budget_mib: budget,
-                setaside_mib,
-                setaside_priority,
-            });
-        }
-        // CPU Gate 1 — the same ledger in millicores (ADR-0019). A need larger than
-        // the whole budget is clamped to it, so a class that wants more than the VM
-        // has still runs — alone — rather than never. A VM whose reserve consumes
-        // its entire budget therefore admits CPU work one job at a time.
-        if cpu.mode.enabled() && cpu_budget_known {
-            let need = res.mcpu.min(cpu_budget);
-            if inner.reserved_mcpu + need + setaside_mcpu > cpu_budget {
-                return Err(Wait::Cpu {
-                    need_mcpu: need,
-                    reserved_mcpu: inner.reserved_mcpu,
-                    budget_mcpu: cpu_budget,
-                    setaside_mcpu,
-                    setaside_priority,
-                });
-            }
-        }
-        // Gate 2 — live pressure, with freeze hysteresis. Skipped entirely while
-        // availability is unknown (probe failing) — Gate 1 still bounds us.
-        if available != AVAILABLE_UNKNOWN {
-            if available < headroom {
-                inner.frozen = true;
-            } else if available >= headroom + band {
-                inner.frozen = false;
-            }
-            if inner.frozen || available < res.mib + headroom {
-                return Err(Wait::VmMemory {
-                    need_mib: res.mib,
-                    available_mib: available,
-                    headroom_mib: headroom,
-                    resume_mib: headroom + band,
-                    frozen: inner.frozen,
-                });
-            }
-        }
-        // CPU Gate 2 — VM CPU pressure (PSI `some avg60`), with its own hysteresis.
-        // Sees the co-tenant stacks and opaque containers the ledger cannot name.
-        // No reading (no PSI, probe failing) fails open, as Gate 2 does.
-        if let Some(pct) = pressure {
-            inner.cpu_frozen = cpu_hysteresis(inner.cpu_frozen, pct, &cpu);
-            if cpu.mode.enabled() && inner.cpu_frozen {
-                return Err(Wait::CpuPressure {
-                    pressure: pct,
-                    resume: cpu.resume_pressure,
-                });
-            }
-        }
-        inner.reserved_mib += need;
+        inner.frozen = after.frozen;
+        inner.cpu_frozen = after.cpu_frozen;
+        let pass = verdict?;
+        inner.reserved_mib += pass.debit_mib;
         inner.shadow_reserved_mib += res.shadow_mib;
+        inner.shadow_reserved_p90_mib += res.shadow_p90_mib;
         inner.reserved_mcpu += res.mcpu;
         inner.docker_inflight += 1;
-        Ok((
-            {
-                let baseline = inner.disk.docker_reading(now);
-                inner.disk.admitted(now, res.disk_mib, baseline)
-            },
-            Reservation { mib: need, ..res },
-        ))
-    }
-
-    /// The runner `--cpus` quota (cores) for a CPU share of `mcpu`.
-    ///
-    /// None unless CPU admission is on. Never above the VM's core count: Docker
-    /// refuses to start a container whose `--cpus` exceeds it, which would turn a
-    /// pin or a profiling share larger than a small VM into an infra error on every
-    /// launch. With the core count unknown there is nothing to bound it by, so no
-    /// quota is applied at all — fail open, like both CPU gates.
-    fn runner_quota(&self, cpu: &CpuConfig, mcpu: u64) -> f64 {
-        let ncpu = self.ncpu.load(Ordering::SeqCst);
-        if !cpu.mode.enabled() || ncpu == 0 {
-            return 0.0;
+        if pass.extra {
+            inner.light_extras += 1;
         }
-        cores(mcpu.min(ncpu.saturating_mul(1000)))
+        let baseline = inner.disk.docker_reading(now);
+        Ok(Admitted {
+            ramp: inner.disk.admitted(now, res.disk_mib, baseline),
+            reservation: Reservation {
+                mib: pass.debit_mib,
+                ..res
+            },
+            extra: pass.extra,
+        })
     }
 
     /// The last VM CPU-pressure reading, if there is one.
@@ -2820,358 +2797,80 @@ impl Limiter {
         }
     }
 
-    /// Fold one finished run into the class's learned caps and CPU shares. Pinned
-    /// caps and pinned shares are each left untouched, independently. Surfaces a
-    /// warning when a run escalated.
+    /// Fold one finished run into the class's learned caps and CPU shares (see
+    /// [`Learner::record_run`]). Surfaces a warning when a run escalated.
     pub fn record_run(&self, class: &str, label: &str, report: &RunReport) {
-        let (margin, window, defaults, escalation_frac, cpu) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.margin,
-                cfg.window,
-                Shares::profiling(&cfg),
-                cfg.escalation_frac,
-                cfg.cpu,
-            )
-        };
-        let profiling_cap = defaults.runner_mib;
+        let rules = self.rules();
         let budget = self.budget_mib.load(Ordering::SeqCst);
-        let mut classes = self.classes.lock().unwrap();
-        let entry = classes
-            .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
-        entry.label = label.to_string();
-
-        // CPU first: the memory pin's early return below must not freeze the CPU
-        // shares as well. Learned in every CPU mode, so turning `auto` on starts
-        // from history rather than from a profiling storm.
-        if !entry.cpu_pinned {
-            let runner = cpu_sample(
-                report.runner_cpu,
-                report.applied_runner_mcpu,
-                entry.runner_mcpu,
-            );
-            let dind = cpu_sample(report.dind_cpu, report.applied_dind_mcpu, entry.dind_mcpu);
-            if let Some(msg) = learn_cpu(entry, runner, dind, window, margin, cpu_ceiling(&cpu)) {
-                // A held share only holds anything once CPU admission is on; before
-                // that it would bury the memory warnings under advice with no effect.
-                // The class still reads `warned`, so the dashboard shows what `auto`
-                // would hold.
-                if cpu.mode.enabled() {
-                    self.push_warning(class, WarnKind::Cpu, msg);
-                } else {
-                    self.clear_warning(class, WarnKind::Cpu);
-                }
-            } else if entry.cpu_status != CapStatus::Warned {
-                self.clear_warning(class, WarnKind::Cpu);
-            }
-            // Same reasoning as the dind memory cap below: no share for a container
-            // that does not exist.
-            if report.dind == Some(false) {
-                entry.dind_mcpu = 0;
-            }
-        }
-
-        if entry.pinned {
-            return; // operator owns this cap
-        }
-
-        // An OOM is a censored sample: the true peak is at least the cap, so feed
-        // the current cap (bumped) as the sample for the offending container.
-        //
-        // The cap to censor at is the one the container *actually ran under*, which
-        // cohort sizing can raise above this class's own (see
-        // [`Limiter::sizing_for`]). Censoring at the class cap instead would
-        // under-bump a class killed at a much higher ceiling — it would "learn" a
-        // value below the peak it had already demonstrably exceeded, and OOM again.
-        let runner_cap = entry.runner_mib.max(report.applied_runner_mib);
-        let dind_cap = entry.dind_mib.max(report.applied_dind_mib);
-        let runner_sample = sample_for(report.runner_peak_mib, report.oom_runner, runner_cap);
-        let dind_sample = sample_for(report.dind_peak_mib, report.oom_dind, dind_cap);
-        // ADR-0033 rollout step 1: judge the run against the p75 reservation the
-        // class held *before* it, then fold it in. Measurement only.
-        judge_p75(
-            entry,
-            (report.runner_peak_mib, report.oom_runner),
-            (report.dind_peak_mib, report.oom_dind),
-        );
-        if let Some(s) = runner_sample {
-            push_sample(
-                &mut entry.peaks_runner,
-                &mut entry.censored_runner,
-                s,
-                report.oom_runner,
-                window,
-            );
-        }
-        if let Some(s) = dind_sample {
-            push_sample(
-                &mut entry.peaks_dind,
-                &mut entry.censored_dind,
-                s,
-                report.oom_dind,
-                window,
-            );
-        }
-
-        // rolling-max × margin gives raise-fast (a new high lifts the max at once)
-        // and lower-slow (the max only drops once every high sample ages out).
-        let want_runner = cap_from(&entry.peaks_runner, margin);
-        let want_dind = cap_from(&entry.peaks_dind, margin);
-
-        // Escalation: a class wanting more than a budget fraction is held at the
-        // profiling ceiling pending a pin, and warned — don't silently feed it.
-        match apply_want(
-            entry,
-            want_runner,
-            want_dind,
-            profiling_cap,
-            budget,
-            escalation_frac,
-        ) {
-            Some(msg) => self.push_warning(class, WarnKind::Memory, msg),
-            None => {
-                self.clear_warning(class, WarnKind::Memory);
-                if report.oom_runner || report.oom_dind {
-                    info!(
-                        "{label}: OOM force-bumped cap to runner={} dind={} MiB",
-                        entry.runner_mib, entry.dind_mib
-                    );
-                }
-            }
-        }
-        // A job that ran without a daemon has no dind cap to hold, and
-        // `apply_want` would otherwise floor it at `MIN_CAP_MIB` off a sample
-        // window that will never fill. The stored value no longer decides anything
-        // — every read goes through `without_dind` — but the panel shows it, and a
-        // cap for a container that does not exist is a lie in the one view an
-        // operator uses to reason about the budget.
-        //
-        // Keyed on the report's own `dind` fact rather than on a zero
-        // `applied_dind_mib`: a run that never reached a container reports zero
-        // ceilings too, and that is not the same claim.
-        if report.dind == Some(false) {
-            entry.dind_mib = 0;
-        }
-        refresh_shadow(entry, margin, window);
-        // A shrunk cap frees ledger room — nudge waiters.
-        self.wake.notify_waiters();
-    }
-
-    /// Log a warning and keep it for the panel, replacing the class's earlier
-    /// warning of the same kind: a class held run after run is one warning, not
-    /// a list that buries every other class. The log gets it once per hold, and
-    /// hourly while it stands, not once per run: its figures move with every run,
-    /// so only a change in its wording (a learned hold turning into an OOM one)
-    /// logs it again, and the panel carries the current text.
-    fn push_warning(&self, class: &str, kind: WarnKind, msg: String) {
-        let wording = crate::logline::wording(&msg);
-        if crate::logline::repeats().fresh(
-            &hold_key(class, kind),
-            &wording,
-            std::time::Instant::now(),
-        ) {
-            warn!("{msg}");
-        }
-        let mut w = self.warnings.lock().unwrap();
-        w.retain(|((c, k), _)| !(c == class && *k == kind));
-        w.push_back(((class.to_string(), kind), msg));
-        while w.len() > WARN_CAP {
-            w.pop_front();
+        let mut warnings = self.warnings.lock().unwrap();
+        let outcome = self
+            .learner
+            .record_run(class, label, report, &rules, budget);
+        let oom_bumped = outcome.oom_bumped;
+        self.apply(&mut warnings, class, outcome);
+        if let Some((runner, dind)) = oom_bumped {
+            info!("{label}: OOM force-bumped cap to runner={runner} dind={dind} MiB");
         }
     }
 
-    /// Drop a class's warning of this kind: the learner or a pin no longer holds it.
-    fn clear_warning(&self, class: &str, kind: WarnKind) {
-        crate::logline::repeats().cleared(&hold_key(class, kind));
-        self.warnings
-            .lock()
-            .unwrap()
-            .retain(|((c, k), _)| !(c == class && *k == kind));
+    /// Act on what the learner says changed: the class's panel warnings, and the
+    /// parked claims its caps may have made room for.
+    fn apply(&self, warnings: &mut Warnings, class: &str, outcome: Outcome) {
+        // A shrunk cap frees ledger room — nudge waiters. A run of a class whose
+        // memory is pinned moved no cap.
+        let caps_moved = outcome.memory.is_some();
+        for (kind, change) in [
+            (WarnKind::Cpu, outcome.cpu),
+            (WarnKind::Memory, outcome.memory),
+        ] {
+            match change {
+                Some(Warning::Raise(msg)) => push_warning(warnings, class, kind, msg),
+                Some(Warning::Clear) => clear_warning(warnings, class, kind),
+                None => {}
+            }
+        }
+        if caps_moved {
+            self.wake.notify_waiters();
+        }
     }
 
-    /// Pin a class to an operator-set cap the learner won't touch.
-    ///
-    /// Memory is always pinned. CPU is pinned only when `limits.runner.cpus` is
-    /// set: every pin written before ADR-0019 carries `0.0` there, and must keep
-    /// meaning exactly what it meant — memory only, CPU still learned. A zero
-    /// therefore leaves the CPU side as it is rather than clearing a CPU pin, so a
-    /// client that knows nothing about CPU cannot silently withdraw one; `unpin`
-    /// is what releases both.
+    /// Pin a class to an operator-set cap the learner won't touch: see
+    /// [`Learner::pin`].
     pub fn pin(&self, class: &str, limits: Limits) {
-        {
-            let (defaults, margin, window) = {
-                let cfg = self.cfg.read().unwrap();
-                (Shares::profiling(&cfg), cfg.margin, cfg.window)
-            };
-            let mut classes = self.classes.lock().unwrap();
-            let entry = classes
-                .entry(class.to_string())
-                .or_insert_with(|| ClassCap::profiling(class, defaults));
-            entry.runner_mib = limits.runner.memory_mib.max(MIN_CAP_MIB);
-            entry.dind_mib = limits.dind.memory_mib.max(MIN_CAP_MIB);
-            entry.pinned = true;
-            entry.status = CapStatus::Pinned;
-            entry.oom_held = false;
-            pin_cpu(entry, &limits);
-            refresh_shadow(entry, margin, window);
-            self.clear_warning(class, WarnKind::Memory);
-            if entry.cpu_pinned {
-                self.clear_warning(class, WarnKind::Cpu);
-            }
-        }
-        self.wake.notify_waiters();
+        let rules = self.rules();
+        let mut warnings = self.warnings.lock().unwrap();
+        let outcome = self.learner.pin(class, limits, &rules);
+        self.apply(&mut warnings, class, outcome);
     }
 
     /// Un-pin a class, returning its caps — and its CPU shares, if pinned — to
     /// learned control.
     pub fn unpin(&self, class: &str) {
-        let (margin, window) = {
-            let cfg = self.cfg.read().unwrap();
-            (cfg.margin, cfg.window)
-        };
-        if let Some(entry) = self.classes.lock().unwrap().get_mut(class) {
-            entry.pinned = false;
-            entry.status = CapStatus::Learned;
-            if entry.cpu_pinned {
-                entry.cpu_pinned = false;
-                entry.cpu_status = CapStatus::Learned;
-            }
-            refresh_shadow(entry, margin, window);
-        }
+        self.learner.unpin(class, &self.rules());
     }
 
-    /// The pinned caps, for persistence to the overrides file. `cpus` carries a
-    /// class's pinned CPU shares, and stays `0.0` — "not pinned" — for a class
-    /// whose CPU is learned.
+    /// The pinned caps, for persistence to the overrides file: see
+    /// [`Learner::pinned_caps`].
     pub fn pinned_caps(&self) -> HashMap<String, Limits> {
-        self.classes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, c)| c.pinned)
-            .map(|(k, c)| {
-                let pinned_cores = |mcpu: u64| if c.cpu_pinned { cores(mcpu) } else { 0.0 };
-                let mut limits =
-                    container_limits(c.runner_mib, c.dind_mib, pinned_cores(c.runner_mcpu));
-                limits.dind.cpus = pinned_cores(c.dind_mcpu);
-                (k.clone(), limits)
-            })
-            .collect()
+        self.learner.pinned_caps()
     }
 
-    /// Seed a class's rolling window from replayed audit history (startup only,
-    /// so learned caps survive a restart without a re-profiling storm). Skips
-    /// classes already pinned.
-    pub fn seed(&self, class: &str, label: &str, runner_peak: Option<u64>, dind_peak: Option<u64>) {
-        self.seed_censored(class, label, (runner_peak, false), (dind_peak, false));
-    }
-
-    /// [`Self::seed`], told which replayed samples were censored by an OOM
-    /// (ADR-0033 §1: without it a restart would forget the OOM and drop straight
-    /// to p75). The peaks themselves replay raw, exactly as before.
+    /// Seed a class's rolling window from one replayed outcome (startup only): see
+    /// [`Learner::seed_censored`].
     pub fn seed_censored(
         &self,
         class: &str,
         label: &str,
-        (runner_peak, runner_oom): (Option<u64>, bool),
-        (dind_peak, dind_oom): (Option<u64>, bool),
+        runner: (Option<u64>, bool),
+        dind: (Option<u64>, bool),
     ) {
-        let (margin, window, defaults, escalation_frac) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.margin,
-                cfg.window,
-                Shares::profiling(&cfg),
-                cfg.escalation_frac,
-            )
-        };
-        let profiling_cap = defaults.runner_mib;
         let budget = self.budget_mib.load(Ordering::SeqCst);
-        let mut classes = self.classes.lock().unwrap();
-        let entry = classes
-            .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
-        if entry.pinned {
-            return;
-        }
-        judge_p75(entry, (runner_peak, runner_oom), (dind_peak, dind_oom));
-        if let Some(r) = runner_peak {
-            push_sample(
-                &mut entry.peaks_runner,
-                &mut entry.censored_runner,
-                r,
-                runner_oom,
-                window,
-            );
-        }
-        if let Some(d) = dind_peak {
-            push_sample(
-                &mut entry.peaks_dind,
-                &mut entry.censored_dind,
-                d,
-                dind_oom,
-                window,
-            );
-        }
-        if entry.peaks_runner.is_empty() && entry.peaks_dind.is_empty() {
-            return; // nothing replayed for either container — stay Profiling
-        }
-        // Through the same guard a live run gets: replayed history must not be able
-        // to seed a cap the escalation guard would never grant. Seeding runs before
-        // the first budget probe, so the escalation branch is usually inert here
-        // (`budget == 0`) and the ceiling clamp is what bounds the replay; the
-        // first measured budget then re-evaluates every class ([`Self::relearn_all`]).
-        relearn(
-            entry,
-            margin,
-            window,
-            profiling_cap,
-            budget,
-            escalation_frac,
-        );
+        self.learner
+            .seed_censored(class, label, runner, dind, &self.rules(), budget);
     }
 
-    /// Re-run every learned class's window through [`apply_want`] against the
-    /// budget now in force. Called once, when the budget is first measured: the
-    /// startup replay ran with none, so it could neither grow an OOM-proven cap
-    /// past the profiling ceiling (ADR-0053) nor judge the escalation threshold,
-    /// and without this the first live run of every such class would be killed
-    /// again at the ceiling before it learned anything.
-    fn relearn_all(&self) {
-        let (margin, window, profiling_cap, escalation_frac) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.margin,
-                cfg.window,
-                cfg.profiling_cap_mib,
-                cfg.escalation_frac,
-            )
-        };
-        let budget = self.budget_mib.load(Ordering::SeqCst);
-        for entry in self.classes.lock().unwrap().values_mut() {
-            if entry.pinned || (entry.peaks_runner.is_empty() && entry.peaks_dind.is_empty()) {
-                continue;
-            }
-            relearn(
-                entry,
-                margin,
-                window,
-                profiling_cap,
-                budget,
-                escalation_frac,
-            );
-        }
-        self.wake.notify_waiters();
-    }
-
-    /// Seed a class's CPU windows from one replayed outcome (startup only), through
-    /// the same censoring rule a live run gets — so a sample that was throttled at
-    /// its quota replays as "at least this much" rather than as the peak the quota
-    /// forced. Skips classes whose CPU is pinned; memory pinning does not matter.
-    ///
-    /// `applied_runner_mcpu` is the runner quota the run recorded (`0` = none).
-    /// dind is never under a quota, so its samples are never censored.
+    /// Seed a class's CPU windows from one replayed outcome (startup only): see
+    /// [`Learner::seed_cpu`].
     pub fn seed_cpu(
         &self,
         class: &str,
@@ -3180,26 +2879,14 @@ impl Limiter {
         applied_runner_mcpu: u64,
         dind: Option<CpuUsage>,
     ) {
-        let (margin, window, defaults, ceiling) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.margin,
-                cfg.window,
-                Shares::profiling(&cfg),
-                cpu_ceiling(&cfg.cpu),
-            )
-        };
-        let mut classes = self.classes.lock().unwrap();
-        let entry = classes
-            .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
-        if entry.cpu_pinned {
-            return;
-        }
-        let runner = cpu_sample(runner, applied_runner_mcpu, entry.runner_mcpu);
-        let dind = cpu_sample(dind, 0, entry.dind_mcpu);
-        // Warnings are for live runs; a replay only restores the state they left.
-        learn_cpu(entry, runner, dind, window, margin, ceiling);
+        self.learner.seed_cpu(
+            class,
+            label,
+            runner,
+            applied_runner_mcpu,
+            dind,
+            &self.rules(),
+        );
     }
 
     // --- live tuning + probes ---------------------------------------------
@@ -3215,7 +2902,7 @@ impl Limiter {
         hard_ceiling: Option<HardCeiling>,
     ) {
         // The margin moves the would-be p75 reservations with it.
-        let mut refresh: Option<(f64, usize)> = None;
+        let mut refresh: Option<Rules> = None;
         {
             let mut cfg = self.cfg.write().unwrap();
             if let Some(r) = reserve_mib {
@@ -3226,7 +2913,7 @@ impl Limiter {
             }
             if let Some(m) = margin {
                 cfg.margin = m;
-                refresh = Some((m, cfg.window));
+                refresh = Some(Rules::of(&cfg));
             }
             if let Some(n) = native_concurrency {
                 cfg.native_concurrency = n;
@@ -3235,10 +2922,8 @@ impl Limiter {
                 cfg.hard_ceiling = c;
             }
         }
-        if let Some((margin, window)) = refresh {
-            for entry in self.classes.lock().unwrap().values_mut() {
-                refresh_shadow(entry, margin, window);
-            }
+        if let Some(rules) = refresh {
+            self.learner.refresh_shadows(&rules);
         }
         self.recompute_budget();
         self.wake.notify_waiters();
@@ -3272,7 +2957,9 @@ impl Limiter {
         self.cpu_budget_mcpu
             .store(cpu_budget_mcpu(ncpu, &cpu), Ordering::SeqCst);
         if was == 0 && budget > 0 {
-            self.relearn_all();
+            let budget = self.budget_mib.load(Ordering::SeqCst);
+            self.learner.relearn_all(&self.rules(), budget);
+            self.wake.notify_waiters();
         }
     }
 
@@ -3328,6 +3015,77 @@ impl Limiter {
         }
     }
 
+    /// Fold one pressure probe into Gate 0, both Gate 2s and the fallback.
+    pub(crate) fn observe_probe(
+        &self,
+        probe_image: &str,
+        probe: Result<docker::VmPressure, ProbeFailure>,
+        now_ms: u64,
+    ) {
+        let failure = match probe {
+            Ok(pressure) => {
+                self.available_mib
+                    .store(pressure.mem_available_mib, Ordering::SeqCst);
+                self.observe_memory(Some(pressure.mem_available_mib), now_ms);
+                // A kernel without PSI answers the memory half and not this
+                // one: CPU Gate 2 then fails open, and liveness is unaffected.
+                self.observe_cpu_pressure(pressure.cpu_some_avg60);
+                // One good probe is proof of life: reopen Gate 0 immediately
+                // rather than making a recovered daemon serve out a penalty.
+                let run = std::mem::take(&mut *self.probe_failures.lock().unwrap()).run;
+                if self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER {
+                    info!("autolimiter: Docker reachable again — resuming admission");
+                } else if run >= UNHEALTHY_AFTER {
+                    info!("autolimiter: the memory probe works again — resuming admission");
+                }
+                crate::logline::repeats().cleared(PRESSURE_PROBE_KEY);
+                return;
+            }
+            Err(failure) => failure,
+        };
+        let e = &failure.error;
+        // Every tick while it fails: once per error, and hourly.
+        if crate::logline::repeats().fresh(PRESSURE_PROBE_KEY, e, std::time::Instant::now()) {
+            warn!("autolimiter: VM pressure probe failed: {e}");
+        }
+        self.available_mib
+            .store(AVAILABLE_UNKNOWN, Ordering::SeqCst);
+        self.observe_cpu_pressure(None);
+        // ADR-0033 §3: under real pressure the probe is what fails, so a failure
+        // right after a low reading trips the fallback, whether Docker answers or not.
+        self.observe_memory(None, now_ms);
+        let run = {
+            let mut failures = self.probe_failures.lock().unwrap();
+            failures.run = failures.run.saturating_add(1);
+            if failure.docker_answers {
+                failures.answered = Some(format!(
+                    "the memory probe (image {probe_image}) fails although Docker answers: {}",
+                    crate::untrusted::for_log(e, 200)
+                ));
+            }
+            failures.run
+        };
+        // Only the crossings log, so a long outage doesn't spam.
+        if failure.docker_answers {
+            let was_down = self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER;
+            if was_down || run == UNHEALTHY_AFTER {
+                warn!(
+                    "autolimiter: Docker answers but the memory probe (image {probe_image}) \
+                     has failed {run} times in a row — refusing admission until it works, \
+                     not restarting Docker"
+                );
+            }
+        } else {
+            let misses = self.probe_misses.fetch_add(1, Ordering::SeqCst) + 1;
+            if misses == UNHEALTHY_AFTER {
+                warn!(
+                    "autolimiter: Docker unreachable after {misses} probes — \
+                     refusing admission until it answers"
+                );
+            }
+        }
+    }
+
     /// The background memory-tick: re-probe the VM's pressure (and, less often, its
     /// total and core count), then wake waiters so both Gate 2s re-check. Runs for
     /// the process life.
@@ -3336,46 +3094,16 @@ impl Limiter {
         loop {
             tokio::time::sleep(MEM_TICK).await;
             let probe_image = self.cfg.read().unwrap().probe_image.clone();
-            match docker::probe_vm_pressure(&probe_image).await {
-                Ok(pressure) => {
-                    self.available_mib
-                        .store(pressure.mem_available_mib, Ordering::SeqCst);
-                    self.observe_memory(Some(pressure.mem_available_mib), now_ms());
-                    // A kernel without PSI answers the memory half and not this
-                    // one: CPU Gate 2 then fails open, and liveness is unaffected.
-                    self.observe_cpu_pressure(pressure.cpu_some_avg60);
-                    // One good probe is proof of life: reopen Gate 0 immediately
-                    // rather than making a recovered daemon serve out a penalty.
-                    if self.probe_misses.swap(0, Ordering::SeqCst) >= UNHEALTHY_AFTER {
-                        info!("autolimiter: Docker reachable again — resuming admission");
-                    }
-                    crate::logline::repeats().cleared(PRESSURE_PROBE_KEY);
-                }
-                Err(e) => {
-                    // Every tick while Docker is down: once per error, and hourly.
-                    if crate::logline::repeats().fresh(
-                        PRESSURE_PROBE_KEY,
-                        &e.to_string(),
-                        std::time::Instant::now(),
-                    ) {
-                        warn!("autolimiter: VM pressure probe failed: {e}");
-                    }
-                    self.available_mib
-                        .store(AVAILABLE_UNKNOWN, Ordering::SeqCst);
-                    self.observe_cpu_pressure(None);
-                    // ADR-0033 §3: under real pressure the probe is what fails, so
-                    // a failure right after a low reading trips the fallback.
-                    self.observe_memory(None, now_ms());
-                    // Only the crossing logs, so a long outage doesn't spam.
-                    let misses = self.probe_misses.fetch_add(1, Ordering::SeqCst) + 1;
-                    if misses == UNHEALTHY_AFTER {
-                        warn!(
-                            "autolimiter: Docker unreachable after {misses} probes — \
-                             refusing admission until it answers"
-                        );
-                    }
-                }
-            }
+            let probe = match docker::probe_vm_pressure(&probe_image).await {
+                Ok(pressure) => Ok(pressure),
+                // The probe is a container, so its failure may be its own. Ask the
+                // daemon before anything reads this as Docker being down.
+                Err(e) => Err(ProbeFailure {
+                    error: e.to_string(),
+                    docker_answers: docker::daemon_answers().await,
+                }),
+            };
+            self.observe_probe(&probe_image, probe, now_ms());
             tick = tick.wrapping_add(1);
             let periodic = tick.is_multiple_of(TOTAL_EVERY);
             // Re-probe the VM total periodically — or every tick until the budget
@@ -3469,12 +3197,10 @@ impl Limiter {
 
     /// A snapshot for the dashboard.
     pub fn snapshot(&self) -> LimiterView {
-        // Read on its own, before the other locks: `try_admit` takes this one
+        // Read on their own, before the other locks: admission takes each of these
         // alone and lets it go before it takes `inner`.
         let hold = self.current_hold();
-        let paused = self.current_pause().is_some();
-        let machine_hold = self.current_machine_hold();
-        let adoption_pending = self.adoption_pending.load(Ordering::SeqCst);
+        let preset = self.preset();
         let warnings: Vec<WarningItem> = self
             .warnings
             .lock()
@@ -3526,79 +3252,39 @@ impl Limiter {
         let available = self.available_mib.load(Ordering::SeqCst);
         let ncpu = self.ncpu.load(Ordering::SeqCst);
         let pressure = self.cpu_pressure();
-        let (mut classes, mut oom_held): (Vec<ClassCapView>, Vec<OomHeldView>) = {
-            let all = self.classes.lock().unwrap();
-            let held = all
-                .iter()
-                .filter_map(|(k, c)| oom_held_view(k, c))
-                .collect();
-            (
-                all.iter().map(|(key, c)| class_view(key, c)).collect(),
-                held,
-            )
-        };
-        oom_held.sort_by(|a, b| b.ooms.cmp(&a.ooms).then_with(|| a.label.cmp(&b.label)));
-        classes.sort_by_key(|c| std::cmp::Reverse(c.reservation()));
+        let ClassViews { classes, oom_held } = self.learner.views();
         let budget_mib = self.budget_mib.load(Ordering::SeqCst);
         let available_mib = (available != AVAILABLE_UNKNOWN).then_some(available);
         let budget_mcpu = self.cpu_budget_mcpu.load(Ordering::SeqCst);
         let disk = inner
             .disk
             .view(now_ms(), inner.waiters.values().map(|r| r.disk_mib));
-        // Computed from values already in hand: `reservation_for` would take `cfg`
-        // and `classes` again while they are held here.
-        let unknown = Shares::profiling(&cfg);
-        // The ledger holds p75 debits while p75 is in force, so the typical job
-        // must be sized in the same unit.
-        let p75 = reserve.in_force == "p75";
-        let headroom = headroom(&HeadroomInputs {
-            budget_mib,
-            reserved_mib: inner.reserved_mib,
-            available_mib,
-            headroom_mib: cfg.headroom_mib,
-            budget_mcpu,
-            reserved_mcpu: inner.reserved_mcpu,
-            cpu_auto: cfg.cpu.mode.enabled(),
-            docker_inflight: inner.docker_inflight,
-            ceiling: cfg.hard_ceiling.limit(),
-            disk: &disk,
-            class_sizes: classes
-                .iter()
-                .map(|c| (c.debit(p75), c.runner_mcpu + c.dind_mcpu))
-                .collect(),
-            unknown_size: (
-                unknown.runner_mib + unknown.dind_mib,
-                unknown.runner_mcpu + unknown.dind_mcpu,
-            ),
-            shut: if hold.is_some() {
-                Some("held")
-            } else if paused {
-                Some("paused")
-            } else if let Some(m) = machine_hold {
-                Some(m.view().0)
-            } else if !docker_reachable {
-                Some("docker")
-            } else if disk.closed {
-                Some("disk")
-            } else if adoption_pending {
-                Some("adoption")
-            } else if inner.frozen && available_mib.is_some() {
-                Some("vm-memory")
-            } else if cfg.cpu.mode.enabled() && inner.cpu_frozen && pressure.is_some() {
-                Some("cpu-pressure")
-            } else {
-                None
-            },
-        });
+        // What admission itself would say, asked over the facts it would read, with
+        // no claim waiting. `reservation_for` would take `cfg` again while it is held
+        // here.
+        let reserves: Vec<Reservation> = classes.iter().map(ClassCapView::reserves).collect();
+        let headroom = admission::forecast(
+            self.facts(preset, &inner),
+            &reserves,
+            Rules::of(&cfg).unknown_reservation(true),
+        );
         LimiterView {
             budget_mib,
             available_mib,
             docker_reachable,
             reserved_mib: inner.reserved_mib,
             reserved_p75_mib: inner.shadow_reserved_mib,
+            reserved_p90_mib: inner.shadow_reserved_p90_mib,
+            window: cfg.window,
             reserve,
             docker_inflight: inner.docker_inflight,
-            frozen: inner.frozen,
+            // The flag is only stepped when a claim asks, so memory that recovered
+            // with nobody waiting must not read as frozen; nor, as for CPU below,
+            // must a stale flag without a reading.
+            frozen: inner.frozen
+                && available_mib.is_some_and(|mib| {
+                    admission::memory_hysteresis(true, mib, cfg.headroom_mib, cfg.band_mib)
+                }),
             reserve_mib: cfg.reserve_mib,
             headroom_mib: cfg.headroom_mib,
             margin: cfg.margin,
@@ -3633,14 +3319,20 @@ impl Limiter {
     }
 }
 
+/// Whether a restored co-tenant peak above `reserve_mib` is a warning at boot:
+/// only when it is [`RESERVE_LOG_STEP_MIB`] or more over, the step the running
+/// loop already treats as worth a line. A smaller excess is information.
+fn reserve_is_worth_a_warning(reserve: u64, floor: u64) -> bool {
+    reserve.saturating_sub(floor) >= RESERVE_LOG_STEP_MIB
+}
+
 /// The co-tenant reserve in force, as the log says it (ADR-0021 §3).
 fn reserve_line(reserve: u64, floor: u64) -> String {
     if reserve > floor {
+        let (reserve, floor) = host::fmt_gib_pair(reserve, floor);
         format!(
-            "Gate 1 holds back {} GiB, the peak the Docker VM's other tenants used in the \
-             last 24 h, rather than reserve_mib's {} GiB (ADR-0021 §3)",
-            host::fmt_gib(reserve),
-            host::fmt_gib(floor)
+            "Gate 1 holds back {reserve}, the peak the Docker VM's other tenants used in the \
+             last 24 h, rather than reserve_mib's {floor} (ADR-0021 §3)"
         )
     } else {
         format!(
@@ -3649,335 +3341,6 @@ fn reserve_line(reserve: u64, floor: u64) -> String {
             host::fmt_gib(floor)
         )
     }
-}
-
-/// Write a class's freshly computed want into its caps. Returns the warning to
-/// surface when the want exceeds the escalation threshold.
-///
-/// A container with no OOM in its window is held at the profiling ceiling. The
-/// ceiling is a **clamp, never a floor**: each container gets
-/// `min(want, ceiling)`, so holding a class back can only ever *lower* its
-/// reservation. Assigning the ceiling to both containers instead — the original
-/// behavior — inflated the very classes the guard flagged. With a 4096 MiB
-/// ceiling and a 12288 MiB budget, say, a dind that had never exceeded about
-/// 600 MiB across a thousand runs was handed the whole ceiling, so a flagged
-/// class reserved 8192 MiB: more than the want that tripped the guard (7168 MiB,
-/// say), enough that only one such job could hold the pool at a time, and every
-/// other claim parked behind it.
-///
-/// A container whose window holds an OOM (a censored sample), or a measured peak
-/// above the profiling ceiling, has shown it needs more than the ceiling gives,
-/// so the ceiling cannot be its limit: held
-/// there, it is killed on every run (ADR-0053). Its ceiling is the escalation
-/// threshold instead, less the other container's cap, so the class's whole
-/// reservation stays within the threshold; it never drops below the profiling
-/// ceiling. Past the threshold the class is held and `Warned`, and
-/// [`ClassCap::oom_held`] puts it to the owner. With no budget measured yet there
-/// is no threshold to grow to, so the profiling ceiling holds until there is one
-/// ([`Limiter::relearn_all`]).
-fn apply_want(
-    entry: &mut ClassCap,
-    want_runner: u64,
-    want_dind: u64,
-    profiling_cap: u64,
-    budget: u64,
-    escalation_frac: f64,
-) -> Option<String> {
-    let threshold = (budget as f64 * escalation_frac) as u64;
-    // Proof the ceiling is too low: an OOM in the window, or a measured peak above
-    // the ceiling — reachable only under a cap already grown past it. Without the
-    // second, a grown cap would fall back to the ceiling once its OOMs aged out of
-    // the window, and the class would OOM again once per window, forever. A want
-    // above the ceiling built from peaks *below* it is neither, and still clamps.
-    let proven = |peaks: &VecDeque<u64>, censored: &VecDeque<bool>| {
-        censored.iter().any(|c| *c) || peaks.iter().any(|p| *p > profiling_cap)
-    };
-    let oom_runner = proven(&entry.peaks_runner, &entry.censored_runner);
-    let oom_dind = proven(&entry.peaks_dind, &entry.censored_dind);
-    // An OOM-proven container grows into `room`, never below the profiling clamp.
-    let grow = |want: u64, room: u64| want.min(room.max(profiling_cap)).max(MIN_CAP_MIB);
-    let mut runner = want_runner.min(profiling_cap).max(MIN_CAP_MIB);
-    let mut dind = want_dind.min(profiling_cap).max(MIN_CAP_MIB);
-    if budget > 0 {
-        match (oom_runner, oom_dind) {
-            (true, false) => runner = grow(want_runner, threshold.saturating_sub(dind)),
-            (false, true) => dind = grow(want_dind, threshold.saturating_sub(runner)),
-            (true, true) => {
-                // Both proven: the threshold is shared in proportion to the wants.
-                let sum = want_runner + want_dind;
-                let share = if sum <= threshold {
-                    want_runner
-                } else {
-                    (u128::from(threshold) * u128::from(want_runner) / u128::from(sum.max(1)))
-                        as u64
-                };
-                runner = grow(want_runner, share);
-                dind = grow(want_dind, threshold.saturating_sub(runner));
-            }
-            (false, false) => {}
-        }
-    }
-    entry.runner_mib = runner;
-    entry.dind_mib = dind;
-    entry.oom_held = false;
-    if budget > 0 && want_runner + want_dind > threshold {
-        entry.status = CapStatus::Warned;
-        // A proven container held below what it has shown it needs: the job keeps
-        // failing until the owner pins it higher or makes it lighter. Whether to
-        // ask the owner is `oom_held_view`'s call, on recent OOMs only.
-        if (oom_runner && runner < want_runner) || (oom_dind && dind < want_dind) {
-            entry.oom_held = true;
-            entry.held_pin = held_pin(
-                (runner, dind),
-                (oom_runner, oom_dind),
-                (want_runner, want_dind),
-                budget,
-            );
-            return Some(format!(
-                "{}: outgrew the profiling ceiling (OOM-killed, or peaked past it) and wants {} MiB, more than {:.0}% of budget ({threshold} MiB) — held at {} MiB (runner {} + dind {}); pin it higher or make the job lighter",
-                entry.label,
-                want_runner + want_dind,
-                escalation_frac * 100.0,
-                runner + dind,
-                runner,
-                dind,
-            ));
-        }
-        return Some(format!(
-            "{}: learned reservation {} MiB exceeds {:.0}% of budget ({threshold} MiB) — held at {} MiB (runner {} + dind {}), pin to allow",
-            entry.label,
-            want_runner + want_dind,
-            escalation_frac * 100.0,
-            runner + dind,
-            runner,
-            dind,
-        ));
-    }
-    entry.status = CapStatus::Learned;
-    None
-}
-
-/// Recompute a class's caps from its windows as they stand, outside a live run
-/// (startup replay, the first measured budget). A container with no samples keeps
-/// its current cap — the profiling default — rather than collapsing to the MIN
-/// floor. The warning is not pushed: the next live run says it again if it holds.
-fn relearn(
-    entry: &mut ClassCap,
-    margin: f64,
-    window: usize,
-    profiling_cap: u64,
-    budget: u64,
-    escalation_frac: f64,
-) {
-    let want_runner = if entry.peaks_runner.is_empty() {
-        entry.runner_mib
-    } else {
-        cap_from(&entry.peaks_runner, margin)
-    };
-    let want_dind = if entry.peaks_dind.is_empty() {
-        entry.dind_mib
-    } else {
-        cap_from(&entry.peaks_dind, margin)
-    };
-    // A class that ran without a daemon holds no dind cap (see `record_run`).
-    let no_dind = entry.dind_mib == 0;
-    apply_want(
-        entry,
-        want_runner,
-        want_dind,
-        profiling_cap,
-        budget,
-        escalation_frac,
-    );
-    if no_dind {
-        entry.dind_mib = 0;
-    }
-    refresh_shadow(entry, margin, window);
-}
-
-/// One class as the dashboard and `/api/state` show it.
-fn class_view(key: &str, c: &ClassCap) -> ClassCapView {
-    ClassCapView {
-        key: key.to_string(),
-        label: c.label.clone(),
-        runner_mib: c.runner_mib,
-        dind_mib: c.dind_mib,
-        status: c.status,
-        pinned: c.pinned,
-        samples: c.peaks_runner.len().max(c.peaks_dind.len()),
-        runner_mcpu: c.runner_mcpu,
-        dind_mcpu: c.dind_mcpu,
-        cpu_status: c.cpu_status,
-        cpu_pinned: c.cpu_pinned,
-        reserve_p75_runner_mib: c.shadow_runner_mib,
-        reserve_p75_dind_mib: c.shadow_dind_mib,
-        reserve_p75_mib: c.shadow_runner_mib + c.shadow_dind_mib,
-        p75_runs: c.p75_runs,
-        p75_trips: c.p75_trips,
-        peaks_runner_mib: c.peaks_runner.iter().copied().collect(),
-        peaks_dind_mib: c.peaks_dind.iter().copied().collect(),
-        censored_runner: c.censored_runner.iter().copied().collect(),
-        censored_dind: c.censored_dind.iter().copied().collect(),
-    }
-}
-
-/// The caps a pin needs to stop a held class's OOMs: each proven container at
-/// its want, the other at its cap — but never more than the whole budget, which
-/// no pin can be admitted past. A want past the budget is the job to make lighter.
-fn held_pin(caps: (u64, u64), proven: (bool, bool), wants: (u64, u64), budget: u64) -> (u64, u64) {
-    let (runner, dind) = caps;
-    let mut pin_runner = if proven.0 {
-        wants.0.max(runner)
-    } else {
-        runner
-    };
-    let mut pin_dind = if proven.1 { wants.1.max(dind) } else { dind };
-    if pin_runner + pin_dind > budget {
-        match proven {
-            // Both proven: the budget is shared in proportion to the wants, as the
-            // threshold is in `apply_want`.
-            (true, true) => {
-                let share = u128::from(budget) * u128::from(pin_runner)
-                    / u128::from((pin_runner + pin_dind).max(1));
-                pin_runner = (share as u64).max(runner);
-                pin_dind = budget.saturating_sub(pin_runner).max(dind);
-            }
-            (true, false) => pin_runner = budget.saturating_sub(pin_dind).max(runner),
-            (false, true) => pin_dind = budget.saturating_sub(pin_runner).max(dind),
-            (false, false) => {}
-        }
-    }
-    (pin_runner, pin_dind)
-}
-
-/// The owner's attention item for a class held at the escalation threshold with
-/// an OOM among its last [`RECENT_OOM_RUNS`] runs (ADR-0053). It names the
-/// container that is held below its want, which is the one being killed. An
-/// older OOM still in the window keeps the cap up, but asks nothing of anyone.
-fn oom_held_view(key: &str, c: &ClassCap) -> Option<OomHeldView> {
-    if !c.oom_held || c.pinned {
-        return None;
-    }
-    let dind_held = c.held_pin.1 > c.dind_mib && c.held_pin.0 <= c.runner_mib;
-    let (container, censored, cap_mib) = if dind_held {
-        ("dind", &c.censored_dind, c.dind_mib)
-    } else {
-        ("runner", &c.censored_runner, c.runner_mib)
-    };
-    if !censored.iter().rev().take(RECENT_OOM_RUNS).any(|o| *o) {
-        return None;
-    }
-    Some(OomHeldView {
-        key: key.to_string(),
-        label: c.label.clone(),
-        container,
-        cap_mib,
-        reservation_mib: c.runner_mib + c.dind_mib,
-        pin_runner_mib: c.held_pin.0,
-        pin_dind_mib: c.held_pin.1,
-        ooms: censored.iter().filter(|o| **o).count(),
-        runs: censored.len(),
-    })
-}
-
-/// The CPU half of a pin (see [`Limiter::pin`]): a set runner `cpus` pins the
-/// runner share (floored) and, when set too, dind's; a zero runner `cpus` pins
-/// nothing and leaves the CPU side exactly as it was.
-fn pin_cpu(entry: &mut ClassCap, limits: &Limits) {
-    if limits.runner.cpus > 0.0 {
-        entry.runner_mcpu = docker::mcpu(limits.runner.cpus).max(MIN_RUNNER_MCPU);
-        if limits.dind.cpus > 0.0 {
-            entry.dind_mcpu = docker::mcpu(limits.dind.cpus);
-        }
-        entry.cpu_pinned = true;
-        entry.cpu_status = CapStatus::Pinned;
-    }
-}
-
-/// The CPU sample to record for one container, or `None` when its CPU was never
-/// read.
-///
-/// A container that ran under a quota and was throttled in at least
-/// [`THROTTLE_CENSOR`] of its periods hit that quota, so its measured peak is the
-/// quota's doing, not the job's want: the sample is censored to
-/// `max(peak, quota × CPU_BUMP)` so the share grows past it — the CPU analogue of
-/// an OOM. The quota censored at is the larger of the class's share and the quota
-/// the container actually ran under, which cohort sizing can raise (as memory does
-/// with `applied_runner_mib`). With no quota there is nothing to have hit, so the
-/// peak stands whatever the throttle counter says.
-fn cpu_sample(usage: Option<CpuUsage>, applied_mcpu: u64, share_mcpu: u64) -> Option<u64> {
-    let usage = usage?;
-    if applied_mcpu > 0 && usage.throttled_ratio >= THROTTLE_CENSOR {
-        let quota = share_mcpu.max(applied_mcpu);
-        Some(usage.peak_mcpu.max((quota as f64 * CPU_BUMP) as u64))
-    } else {
-        Some(usage.peak_mcpu)
-    }
-}
-
-/// Push a run's CPU samples and re-derive the class's shares: rolling max ×
-/// `margin`, clamped to `[floor, ceiling]` per container.
-///
-/// A container with no samples keeps its current share — no reading is not a
-/// reading of zero — and a class with none for either keeps its status too. A want
-/// above `ceiling` is held at it and marks the class `warned`; the returned message
-/// says what was held, for the caller to surface.
-fn learn_cpu(
-    entry: &mut ClassCap,
-    runner: Option<u64>,
-    dind: Option<u64>,
-    window: usize,
-    margin: f64,
-    ceiling: u64,
-) -> Option<String> {
-    if let Some(s) = runner {
-        push(&mut entry.cpu_peaks_runner, s, window);
-    }
-    if let Some(s) = dind {
-        push(&mut entry.cpu_peaks_dind, s, window);
-    }
-    if entry.cpu_peaks_runner.is_empty() && entry.cpu_peaks_dind.is_empty() {
-        return None; // never measured — stay at the profiling shares
-    }
-    let mut held = Vec::new();
-    if !entry.cpu_peaks_runner.is_empty() {
-        let want = cap_from(&entry.cpu_peaks_runner, margin);
-        entry.runner_mcpu = want.min(ceiling).max(MIN_RUNNER_MCPU);
-        if want > ceiling {
-            held.push(format!(
-                "runner wants {} cores, held at {}",
-                fmt_cores(want),
-                fmt_cores(entry.runner_mcpu)
-            ));
-        }
-    }
-    if !entry.cpu_peaks_dind.is_empty() {
-        let want = cap_from(&entry.cpu_peaks_dind, margin);
-        entry.dind_mcpu = want.min(ceiling).max(MIN_DIND_MCPU);
-        if want > ceiling {
-            held.push(format!(
-                "dind wants {} cores, held at {}",
-                fmt_cores(want),
-                fmt_cores(entry.dind_mcpu)
-            ));
-        }
-    }
-    if held.is_empty() {
-        entry.cpu_status = CapStatus::Learned;
-        return None;
-    }
-    entry.cpu_status = CapStatus::Warned;
-    Some(format!(
-        "{}: {} — pin to allow",
-        entry.label,
-        held.join("; ")
-    ))
-}
-
-/// The most a learned CPU share may grow to without a pin, and the runner share of
-/// a class not yet measured: `profiling_cpus`, never below the runner floor.
-fn cpu_ceiling(cpu: &CpuConfig) -> u64 {
-    docker::mcpu(cpu.profiling_cpus).max(MIN_RUNNER_MCPU)
 }
 
 /// `ncpu × 1000 × overcommit − reserve_cpus × 1000` millicores, saturating at zero.
@@ -4002,206 +3365,7 @@ fn cpu_hysteresis(frozen: bool, pct: f64, cpu: &CpuConfig) -> bool {
     }
 }
 
-/// Millicores as a Docker `--cpus` value.
-fn cores(mcpu: u64) -> f64 {
-    mcpu as f64 / 1000.0
-}
-
-/// Zero the dind ceiling when the profile was granted no daemon, leaving the
-/// runner's untouched. A zero `--memory` emits no flag, which is right in both
-/// readings: nothing to cap, because nothing to run.
-fn without_dind(mut limits: Limits, dind: bool) -> Limits {
-    if !dind {
-        limits.dind.memory_mib = 0;
-    }
-    limits
-}
-
-/// Build the [`Limits`] a job launches with: both memory caps, and the runner's
-/// `--cpus` quota (`0.0` = none). dind never gets a quota — its CPU share is
-/// reserved, not enforced (ADR-0019).
-fn container_limits(runner_mib: u64, dind_mib: u64, runner_cpus: f64) -> Limits {
-    Limits {
-        runner: ResourceLimits {
-            cpus: runner_cpus,
-            memory_mib: runner_mib,
-        },
-        dind: ResourceLimits {
-            cpus: 0.0,
-            memory_mib: dind_mib,
-        },
-    }
-}
-
-/// The sample to record for a container: its measured peak, or — on OOM — the cap
-/// it was killed at (a censored "at least this much"), so the cap force-bumps.
-fn sample_for(measured: Option<u64>, oom: bool, cap: u64) -> Option<u64> {
-    if oom {
-        Some(measured.unwrap_or(0).max((cap as f64 * OOM_BUMP) as u64))
-    } else {
-        measured
-    }
-}
-
-fn push(window: &mut VecDeque<u64>, sample: u64, cap: usize) {
-    window.push_back(sample);
-    while window.len() > cap.max(1) {
-        window.pop_front();
-    }
-}
-
-/// [`push`] a sample together with whether it was censored by an OOM, keeping
-/// the two windows the same length.
-fn push_sample(
-    window: &mut VecDeque<u64>,
-    censored: &mut VecDeque<bool>,
-    sample: u64,
-    oom: bool,
-    cap: usize,
-) {
-    push(window, sample, cap);
-    censored.push_back(oom);
-    while censored.len() > window.len() {
-        censored.pop_front();
-    }
-}
-
-/// The 75th percentile of a window, by nearest rank: the smallest sample with at
-/// least 75% of the window at or below it. `0` for an empty window.
-fn p75(window: &VecDeque<u64>) -> u64 {
-    if window.is_empty() {
-        return 0;
-    }
-    let mut sorted: Vec<u64> = window.iter().copied().collect();
-    sorted.sort_unstable();
-    let rank = (sorted.len() * 3).div_ceil(4);
-    sorted[rank.max(1) - 1]
-}
-
-/// The reservation ADR-0033 §1 would debit for one container:
-/// `min(cap, p75(window) × margin)`.
-///
-/// Equal to the cap whenever the window is not full (`full` samples), holds a
-/// censored sample, or the class is pinned — the cases where a p75 means little or
-/// the operator has spoken. Measured only in this step: admission debits the cap.
-fn p75_reservation(
-    window: &VecDeque<u64>,
-    censored: &VecDeque<bool>,
-    cap: u64,
-    margin: f64,
-    full: usize,
-    pinned: bool,
-) -> u64 {
-    if pinned || window.len() < full.max(1) || censored.iter().any(|c| *c) {
-        return cap;
-    }
-    cap.min((p75(window) as f64 * margin).ceil() as u64)
-}
-
-/// Recompute a class's stored would-be p75 reservations from its windows.
-fn refresh_shadow(entry: &mut ClassCap, margin: f64, full: usize) {
-    entry.shadow_runner_mib = p75_reservation(
-        &entry.peaks_runner,
-        &entry.censored_runner,
-        entry.runner_mib,
-        margin,
-        full,
-        entry.pinned,
-    );
-    entry.shadow_dind_mib = p75_reservation(
-        &entry.peaks_dind,
-        &entry.censored_dind,
-        entry.dind_mib,
-        margin,
-        full,
-        entry.pinned,
-    );
-}
-
-/// Judge a finished run against the p75 reservation its class held before it
-/// (rollout step 1: "how often it would have tripped"). A run counts only where a
-/// p75 reservation was actually below the cap, since otherwise `"p75"` and `"max"`
-/// debit the same and nothing could trip. It trips when a container with such a
-/// reservation was OOM-killed or peaked above it.
-fn judge_p75(entry: &mut ClassCap, runner: (Option<u64>, bool), dind: (Option<u64>, bool)) {
-    let exceeds = |(peak, oom): (Option<u64>, bool), reserved: u64, cap: u64| {
-        (reserved < cap).then(|| oom || peak.is_some_and(|p| p > reserved))
-    };
-    let verdicts = [
-        exceeds(runner, entry.shadow_runner_mib, entry.runner_mib),
-        exceeds(dind, entry.shadow_dind_mib, entry.dind_mib),
-    ];
-    if verdicts.iter().any(Option::is_some) {
-        entry.p75_runs += 1;
-        if verdicts.contains(&Some(true)) {
-            entry.p75_trips += 1;
-        }
-    }
-}
-
-fn cap_from(window: &VecDeque<u64>, margin: f64) -> u64 {
-    let peak = window.iter().copied().max().unwrap_or(0);
-    (peak as f64 * margin).ceil() as u64
-}
-
 // --- dashboard views -------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClassCapView {
-    pub key: String,
-    pub label: String,
-    pub runner_mib: u64,
-    pub dind_mib: u64,
-    pub status: CapStatus,
-    pub pinned: bool,
-    pub samples: usize,
-    /// CPU shares in millicores (ADR-0019) — shown in every CPU mode.
-    pub runner_mcpu: u64,
-    pub dind_mcpu: u64,
-    pub cpu_status: CapStatus,
-    pub cpu_pinned: bool,
-    /// What ADR-0033's p75 reservation would debit for this class, per container
-    /// and together (MiB): `min(cap, p75 × margin)`, equal to the cap until the
-    /// window is full, while it holds an OOM sample, and while pinned. Measured
-    /// only — admission still debits `runner_mib` + `dind_mib`.
-    pub reserve_p75_runner_mib: u64,
-    pub reserve_p75_dind_mib: u64,
-    pub reserve_p75_mib: u64,
-    /// Finished runs that had a p75 reservation below the cap to be judged
-    /// against, and how many of them peaked above it (or were OOM-killed): how
-    /// often `"p75"` would have tripped.
-    pub p75_runs: u64,
-    pub p75_trips: u64,
-    /// The windows of measured peaks the caps are learned from, oldest first
-    /// (MiB), bounded by the learner's `window`; empty until the class has
-    /// samples. The two are separate windows, not one per run: a run that left
-    /// no dind sample adds to the runner's window only.
-    pub peaks_runner_mib: Vec<u64>,
-    pub peaks_dind_mib: Vec<u64>,
-    /// Parallel to `peaks_runner_mib` / `peaks_dind_mib`: true where that
-    /// sample was an OOM stand-in, not a measurement.
-    pub censored_runner: Vec<bool>,
-    pub censored_dind: Vec<bool>,
-}
-
-impl ClassCapView {
-    fn reservation(&self) -> u64 {
-        self.runner_mib + self.dind_mib
-    }
-
-    /// What admitting a job of this class debits in the mode in force: the cap,
-    /// or the p75 shadow while `p75` (the same rule admission applies).
-    fn debit(&self, p75: bool) -> u64 {
-        debit_mib(
-            &Reservation {
-                mib: self.reservation(),
-                shadow_mib: self.reserve_p75_mib,
-                ..Default::default()
-            },
-            p75,
-        )
-    }
-}
 
 /// The CPU half of the limiter's state (ADR-0019).
 #[derive(Debug, Clone, Serialize)]
@@ -4295,8 +3459,12 @@ pub struct VmView {
     pub session_detail: Option<String>,
     pub macos_running: usize,
     pub macos_cap: usize,
-    /// What one macOS VM is planned at (MiB).
+    /// What one macOS VM is planned at (MiB): the layout's figure, the least a
+    /// VM is charged. A VM whose profile is larger is charged that instead.
     pub macos_vm_mib: u64,
+    /// The total charged to the macOS VMs running now against the share (MiB):
+    /// each one's own charge (#21).
+    pub macos_charged_mib: u64,
     /// The Linux VM's memory reserved inside the share (MiB).
     pub linux_vm_mib: u64,
     /// The gate refusing a macOS VM job right now, if one does.
@@ -4415,13 +3583,21 @@ pub struct GoldenView {
 pub struct LimiterView {
     pub budget_mib: u64,
     pub available_mib: Option<u64>,
-    /// `false` once Gate 0 has closed — the admission stall is a dead daemon, not
-    /// a full budget. Without this the two look identical from the outside.
+    /// `false` once Gate 0 has closed on a daemon that does not answer — the
+    /// admission stall is a dead daemon, not a full budget. Without this the two
+    /// look identical from the outside. `true` when only the probe is broken.
     pub docker_reachable: bool,
     pub reserved_mib: u64,
     /// What the running jobs would hold under ADR-0033's p75 reservation (MiB),
     /// summed as `reserved_mib` is. Measured only; no gate reads it.
     pub reserved_p75_mib: u64,
+    /// What the running jobs would hold under ADR-0066's p90 reservation (MiB).
+    /// Measured only; no gate reads it.
+    pub reserved_p90_mib: u64,
+    /// `[autolimit] window`: how many runs a class's window holds when full. The
+    /// p75 and p90 figures equal the cap until it is, and the dashboard says how
+    /// far along it is. Additive.
+    pub window: usize,
     /// ADR-0033 §2, §4: the configured reserve mode, the one in force, and the
     /// fallback's trips and next re-arm. Additive.
     pub reserve: ReserveView,
@@ -4470,120 +3646,27 @@ pub struct LimiterView {
     pub oom_held: Vec<OomHeldView>,
 }
 
-/// A class faber stopped growing (ADR-0053): it was OOM-killed among its last few
-/// runs, and the cap it has shown it needs is past the escalation threshold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OomHeldView {
-    pub key: String,
-    pub label: String,
-    /// The container that was killed: `"runner"` or `"dind"`.
-    pub container: &'static str,
-    /// That container's cap now, held at the threshold (MiB).
-    pub cap_mib: u64,
-    /// The class's whole reservation, runner + dind (MiB).
-    pub reservation_mib: u64,
-    /// The caps a pin needs to stop the OOMs (MiB): each killed container at
-    /// what it has shown it wants, the other at its cap. The popover's Pin.
-    pub pin_runner_mib: u64,
-    pub pin_dind_mib: u64,
-    /// OOMs of that container in the class's window, and the runs in it.
-    pub ooms: usize,
-    pub runs: usize,
-}
-
 /// How much more Docker work admission would take, and what stops it.
 ///
 /// The gates each answer yes or no for one job; the tray wants "room for N more"
 /// and the gate that will say no first, which `/api/state` alone cannot give it
 /// honestly (the ledgers, the ceiling and the disk floor are in different units).
+///
+/// It is admission's own answer: [`admission::forecast`] asks [`decide`] for one
+/// typical job after another, as if no claim were waiting, until one is refused.
+/// So a job that goes in only because nothing is running counts: one under a
+/// machine hold, and one that wants more CPU than the whole budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadroomView {
-    /// More Docker jobs of `job_mib`/`job_mcpu` that would be admitted now.
+    /// More Docker jobs of `job_mib`/`job_mcpu` that would be admitted now, counted
+    /// up to a thousand.
     pub jobs: u64,
-    /// The gate that binds first, keyed like [`WaitView::gate`]: `ceiling`,
-    /// `memory`, `vm-memory`, `cpu`, `disk`, or — when admission is shut outright,
-    /// `jobs` 0 — `held`, `paused`, `machine-pressure`/`swap`, `docker`, `disk`,
-    /// `adoption`, `vm-memory` (frozen) or `cpu-pressure`.
+    /// The gate that refuses the job after those, keyed like [`WaitView::gate`]:
+    /// whichever one a real claim would then park at.
     pub binds: String,
-    /// The typical job size the count is in.
+    /// The typical job size the count is in: what the ledgers debit for it.
     pub job_mib: u64,
     pub job_mcpu: u64,
-}
-
-/// What [`headroom`] reads, gathered by [`Limiter::snapshot`] under its locks so
-/// the arithmetic itself needs no limiter.
-struct HeadroomInputs<'a> {
-    budget_mib: u64,
-    reserved_mib: u64,
-    available_mib: Option<u64>,
-    headroom_mib: u64,
-    budget_mcpu: u64,
-    reserved_mcpu: u64,
-    cpu_auto: bool,
-    docker_inflight: usize,
-    ceiling: Option<usize>,
-    disk: &'a DiskView,
-    /// `(mib, mcpu)` per learned class.
-    class_sizes: Vec<(u64, u64)>,
-    /// What a class never seen would reserve; the size when there are no classes.
-    unknown_size: (u64, u64),
-    /// The gate that is shut outright, in admission order, if any.
-    shut: Option<&'static str>,
-}
-
-/// The typical job is the median learned class, so one outlier does not set the
-/// count; with no classes, an unknown class's profiling reservation.
-fn typical_job(sizes: &[(u64, u64)], unknown: (u64, u64)) -> (u64, u64) {
-    if sizes.is_empty() {
-        return unknown;
-    }
-    let mut mib: Vec<u64> = sizes.iter().map(|s| s.0).collect();
-    let mut mcpu: Vec<u64> = sizes.iter().map(|s| s.1).collect();
-    mib.sort_unstable();
-    mcpu.sort_unstable();
-    (mib[mib.len() / 2], mcpu[mcpu.len() / 2])
-}
-
-/// Jobs of the typical size that fit, and the gate that fits fewest. Ties go to
-/// the earlier gate in admission order. `None` before the budget is measured.
-fn headroom(i: &HeadroomInputs<'_>) -> Option<HeadroomView> {
-    if i.budget_mib == 0 {
-        return None;
-    }
-    let (job_mib, job_mcpu) = typical_job(&i.class_sizes, i.unknown_size);
-    let view = |jobs: u64, binds: &str| HeadroomView {
-        jobs,
-        binds: binds.to_string(),
-        job_mib,
-        job_mcpu,
-    };
-    if let Some(gate) = i.shut {
-        return Some(view(0, gate));
-    }
-    let mib = job_mib.max(1);
-    let mut gates: Vec<(&str, u64)> = Vec::new();
-    if let Some(max) = i.ceiling {
-        gates.push(("ceiling", max.saturating_sub(i.docker_inflight) as u64));
-    }
-    gates.push(("memory", i.budget_mib.saturating_sub(i.reserved_mib) / mib));
-    if let Some(avail) = i.available_mib {
-        gates.push(("vm-memory", avail.saturating_sub(i.headroom_mib) / mib));
-    }
-    if i.cpu_auto && i.budget_mcpu > 0 {
-        gates.push((
-            "cpu",
-            i.budget_mcpu.saturating_sub(i.reserved_mcpu) / job_mcpu.max(1),
-        ));
-    }
-    if let (Some(floor), Some(free), true) = (i.disk.floor_gib, i.disk.free_mib, i.disk.fresh) {
-        let spare = free
-            .saturating_sub(i.disk.held_mib)
-            .saturating_sub(floor.saturating_mul(1024));
-        gates.push(("disk", spare / DISK_CHARGE_MIB));
-    }
-    // `min_by_key` keeps the first of equal minima.
-    let (binds, jobs) = gates.into_iter().min_by_key(|g| g.1)?;
-    Some(view(jobs, binds))
 }
 
 /// Who a set-aside is held for, in a refusal's text (ADR-0036).
@@ -4595,8 +3678,26 @@ fn setaside_for(priority: bool) -> &'static str {
     }
 }
 
+/// A pressure probe that gave no reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeFailure {
+    pub error: String,
+    /// Whether the daemon answered when asked right after
+    /// ([`docker::daemon_answers`]): the evidence that tells a broken probe from a
+    /// dead Docker.
+    pub docker_answers: bool,
+}
+
+/// The failed probes since the last good one.
+#[derive(Debug, Default)]
+struct ProbeFailures {
+    run: u32,
+    /// What the latest of them that Docker answered through said.
+    answered: Option<String>,
+}
+
 /// Why [`Limiter::try_admit_charged`] refused: the first gate that said no, with the
-/// numbers it said no on, in the order the gates are checked.
+/// numbers it said no on, in the order [`decide`] checks them.
 ///
 /// Every parked Docker claim carries its latest one (see [`Wait::view`]), so a
 /// host admitting nothing always says why. Before this, a claim parked behind a
@@ -4619,10 +3720,15 @@ pub enum Wait {
         level: PressureLevel,
         vm_mib: u64,
         left_mib: u64,
+        /// `[host] machine_hold_light_extras` is on: light jobs run beside the one.
+        light_extras: bool,
     },
     /// Gate 0: the availability probe has missed enough times in a row that
     /// Docker counts as down.
     DockerUnreachable,
+    /// Gate 0 too: the probe has failed as many times in a row while Docker
+    /// answers ([`Limiter::probe_fault`]), so nothing reads the VM's memory.
+    MemoryProbe { why: String },
     /// The disk gate (ADR-0024 §1): free space on the Docker volume, less what
     /// `ramping` recent admissions were charged (`held_mib`) and less this job's
     /// own charge (`charge_mib`, ADR-0032 §1), is under the admission floor.
@@ -4675,6 +3781,18 @@ pub enum Wait {
     /// A VM gate (ADR-0026): the wall, the macOS class cap, or a VM's share of
     /// memory and disk.
     Vm(VmRefusal),
+    /// [`Wait::Machine`] or [`Wait::MachineVm`] for a claim parked past
+    /// [`PARKED_LONG_MS`] while every job holding the floor is of its own
+    /// repository (#80): it says what the hold says, then that one of those jobs
+    /// may be waiting on this claim. Only the text differs; admission is the same.
+    Stalled {
+        inner: Box<Wait>,
+        /// Whole minutes parked.
+        parked_min: u64,
+        /// The claim is light and `[host] machine_hold_light_extras` is off, so
+        /// turning it on lets the claim run beside the floor's job.
+        key_would_help: bool,
+    },
 }
 
 impl Wait {
@@ -4691,22 +3809,49 @@ impl Wait {
                 .to_string(),
             ),
             Wait::Machine(hold) => hold.view(),
+            Wait::Stalled {
+                inner,
+                parked_min,
+                key_would_help,
+            } => {
+                let detail = inner.view().detail;
+                let gate = match inner.as_ref() {
+                    Wait::Machine(hold) => hold.view().0,
+                    _ => "machine-pressure",
+                };
+                let fix = if *key_would_help {
+                    "turn on [host] machine_hold_light_extras so this light job can run beside it"
+                } else {
+                    "cancel the run of the job that waits on this one"
+                };
+                (
+                    gate,
+                    format!(
+                        "{detail}. A running job of this repository may be waiting on this one \
+                         (parked {parked_min} min): {fix}"
+                    ),
+                )
+            }
             Wait::MachineVm {
                 level,
                 vm_mib,
                 left_mib,
-            } => (
-                "machine-pressure",
+                light_extras,
+            } => ("machine-pressure", {
+                let (vm, left) = crate::host::fmt_gib_pair(*vm_mib, *left_mib);
+                let pace = if *light_extras {
+                    "one job at a time, plus up to 2 light ones"
+                } else {
+                    "one job at a time"
+                };
                 format!(
-                    "macOS memory pressure is {} and the Docker VM ({} GiB) is larger than the \
-                     machine share leaves for CI ({} GiB): resize the VM — running one job at a \
-                     time",
-                    level.as_str(),
-                    crate::host::fmt_gib(*vm_mib),
-                    crate::host::fmt_gib(*left_mib)
-                ),
-            ),
+                    "macOS memory pressure is {} and the Docker VM ({vm}) is larger than the \
+                         machine share leaves for CI ({left}): resize the VM — running {pace}",
+                    level.as_str()
+                )
+            }),
             Wait::DockerUnreachable => ("docker", "Docker is not answering".to_string()),
+            Wait::MemoryProbe { why } => ("memory-probe", why.clone()),
             Wait::Disk {
                 free_mib,
                 volume,
@@ -4833,9 +3978,9 @@ impl Wait {
 /// that holds it, and a line saying why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WaitView {
-    /// `held`, `paused`, `machine-pressure`, `swap`, `docker`, `disk`, `adoption`,
-    /// `ceiling`, `memory`, `cpu`, `vm-memory` or `cpu-pressure` from admission
-    /// ([`Wait`]); `image`, `image-pull`, `pool`, `repo-held`, `refused-job`,
+    /// `held`, `paused`, `machine-pressure`, `swap`, `docker`, `memory-probe`,
+    /// `disk`, `adoption`, `ceiling`, `memory`, `cpu`, `vm-memory` or `cpu-pressure`
+    /// from admission ([`Wait`]); `image`, `image-pull`, `pool`, `repo-held`, `refused-job`,
     /// `image-missing` or `github` from the waits a claim can park in before it
     /// gets there; `wasted` for a claim demoted as likely wasted (ADR-0063 §5),
     /// whatever gate refused it.
@@ -4853,11 +3998,38 @@ impl WaitView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[test]
+    fn the_reserve_line_never_shows_one_figure_on_both_sides() {
+        let line = super::reserve_line(4128, 4096);
+        assert!(
+            line.contains("4128 MiB") && line.contains("4096 MiB"),
+            "{line}"
+        );
+        let line = super::reserve_line(5 * 1024, 4 * 1024);
+        assert!(line.contains("5 GiB") && line.contains("4 GiB"), "{line}");
+    }
+
+    #[test]
+    fn the_boot_reserve_is_a_warning_only_from_one_log_step_over() {
+        let floor = 4096;
+        assert!(!super::reserve_is_worth_a_warning(floor + 32, floor));
+        assert!(!super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB - 1,
+            floor
+        ));
+        assert!(super::reserve_is_worth_a_warning(
+            floor + super::RESERVE_LOG_STEP_MIB,
+            floor
+        ));
+    }
+
     use super::*;
+    use crate::docker::ResourceLimits;
+    use crate::learner::container_limits;
     use crate::machine::PressureLevel;
 
-    fn cfg() -> AutoLimitConfig {
+    pub(crate) fn cfg() -> AutoLimitConfig {
         AutoLimitConfig {
             reserve_mib: 2048,
             headroom_mib: 1024,
@@ -4875,7 +4047,7 @@ mod tests {
         }
     }
 
-    fn report(runner: u64, dind: u64) -> RunReport {
+    pub(crate) fn report(runner: u64, dind: u64) -> RunReport {
         RunReport {
             job_ok: true,
             runner_peak_mib: Some(runner),
@@ -4884,50 +4056,57 @@ mod tests {
         }
     }
 
-    fn disk_view(floor_gib: Option<u64>, free_mib: Option<u64>, fresh: bool) -> DiskView {
-        DiskView {
-            mode: if floor_gib.is_some() { "on" } else { "off" },
-            floor_gib,
-            free_mib,
-            volume: None,
-            reading_age_s: None,
-            fresh,
-            host_free_mib: free_mib,
-            vm_free_mib: None,
-            vm_reading_age_s: None,
-            vm_unreadable: None,
-            ramping: 0,
-            held_mib: 0,
-            charge_mib: None,
-            closed: false,
-            vm_grow: None,
+    /// An open host with room for ten 1 GiB jobs and nothing else binding; each
+    /// test narrows one thing.
+    fn open_facts() -> Facts<'static> {
+        Facts {
+            now_ms: 1_000_000,
+            held: None,
+            paused: None,
+            grow_hold: false,
+            machine: None,
+            light_extras_on: false,
+            docker_inflight: 0,
+            light_extras: 0,
+            macos_running: 0,
+            docker_reachable: true,
+            probe_fault: None,
+            disk: Cow::Owned(DiskLedger::default()),
+            wall: None,
+            ceiling: None,
+            adoption_pending: false,
+            p75: false,
+            budget_mib: 10 * 1024,
+            reserved_mib: 0,
+            cpu: CpuConfig {
+                mode: CpuMode::Off,
+                ..CpuConfig::default()
+            },
+            cpu_budget_mcpu: Some(8000),
+            reserved_mcpu: 0,
+            set_aside: SetAside::default(),
+            available_mib: None,
+            headroom_mib: 1024,
+            band_mib: 512,
+            frozen: false,
+            pressure: None,
+            cpu_frozen: false,
         }
     }
 
-    /// An open host with room for `budget_mib / 1024` 1 GiB jobs and nothing else
-    /// binding; each test narrows one thing.
-    fn open_inputs(disk: &DiskView) -> HeadroomInputs<'_> {
-        HeadroomInputs {
-            budget_mib: 10 * 1024,
-            reserved_mib: 0,
-            available_mib: None,
-            headroom_mib: 1024,
-            budget_mcpu: 8000,
-            reserved_mcpu: 0,
-            cpu_auto: false,
-            docker_inflight: 0,
-            ceiling: None,
-            disk,
-            class_sizes: vec![(1024, 1000)],
-            unknown_size: (8192, 4000),
-            shut: None,
-        }
+    /// The forecast over `facts` with these learned classes, `(mib, mcpu)` each.
+    fn headroom_of(facts: &Facts<'_>, classes: &[(u64, u64)]) -> Option<HeadroomView> {
+        let classes: Vec<_> = classes.iter().map(|&(mib, mcpu)| res(mib, mcpu)).collect();
+        admission::forecast(facts.clone(), &classes, res(8192, 4000))
+    }
+
+    fn headroom(facts: &Facts<'_>) -> Option<HeadroomView> {
+        headroom_of(facts, &[(1024, 1000)])
     }
 
     #[test]
     fn headroom_ceiling_binds() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.ceiling = Some(4);
         i.docker_inflight = 1;
         let h = headroom(&i).unwrap();
@@ -4954,34 +4133,36 @@ mod tests {
             reserve_p75_mib: 2048,
             p75_runs: 0,
             p75_trips: 0,
+            reserve_p90_runner_mib: 1536,
+            reserve_p90_dind_mib: 512,
+            reserve_p90_mib: 2048,
+            p90_runs: 0,
+            p90_trips: 0,
             peaks_runner_mib: vec![],
             peaks_dind_mib: vec![],
             censored_runner: vec![],
             censored_dind: vec![],
         };
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mib = 2048;
         // "max": the cap sizes the job, as before.
-        i.class_sizes = vec![(class.debit(false), 1000)];
-        let h = headroom(&i).unwrap();
+        let h = admission::forecast(i.clone(), &[class.reserves()], res(8192, 4000)).unwrap();
         assert_eq!((h.job_mib, h.jobs), (4096, 2));
         // "p75": the ledger holds p75 debits, so the job is sized in p75 too.
-        i.class_sizes = vec![(class.debit(true), 1000)];
-        let h = headroom(&i).unwrap();
+        i.p75 = true;
+        let h = admission::forecast(i, &[class.reserves()], res(8192, 4000)).unwrap();
         assert_eq!((h.job_mib, h.jobs), (2048, 4));
         // No p75 figure yet: debits the cap in either mode.
         let bare = ClassCapView {
             reserve_p75_mib: 0,
             ..class
         };
-        assert_eq!(bare.debit(true), 4096);
+        assert_eq!(debit_mib(&bare.reserves(), true), 4096);
     }
 
     #[test]
     fn headroom_memory_binds_and_wins_a_tie_by_admission_order() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mib = 7 * 1024;
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "memory"));
@@ -4992,8 +4173,7 @@ mod tests {
 
     #[test]
     fn headroom_vm_memory_binds_on_live_availability() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.available_mib = Some(3 * 1024 + 1024);
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "vm-memory"));
@@ -5001,11 +4181,10 @@ mod tests {
 
     #[test]
     fn headroom_ignores_cpu_unless_auto() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mcpu = 7000;
         assert_eq!(headroom(&i).unwrap().binds, "memory");
-        i.cpu_auto = true;
+        i.cpu.mode = CpuMode::Auto;
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (1, "cpu"));
     }
@@ -5013,45 +4192,119 @@ mod tests {
     #[test]
     fn headroom_disk_binds_when_on_and_fresh_and_is_ignored_when_stale() {
         // 20 GiB free over a 10 GiB floor: 10 GiB spare = 3 light jobs of 3 GiB.
-        let fresh = disk_view(Some(10), Some(20 * 1024), true);
-        let h = headroom(&open_inputs(&fresh)).unwrap();
+        let with_disk = |admission, age_ms| {
+            let mut i = open_facts();
+            i.disk = Cow::Owned(DiskLedger {
+                admission,
+                reading: Some(DiskReading {
+                    free_mib: 20 * 1024,
+                    at_ms: i.now_ms - age_ms,
+                    volume: host::DiskVolume::Docker,
+                }),
+                ..DiskLedger::default()
+            });
+            i
+        };
+        let h = headroom(&with_disk(DiskAdmission::Floor(10), 0)).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "disk"));
-        let stale = disk_view(Some(10), Some(20 * 1024), false);
-        assert_eq!(headroom(&open_inputs(&stale)).unwrap().binds, "memory");
-        let off = disk_view(None, Some(20 * 1024), true);
-        assert_eq!(headroom(&open_inputs(&off)).unwrap().binds, "memory");
+        let stale = with_disk(DiskAdmission::Floor(10), 900_000);
+        assert_eq!(headroom(&stale).unwrap().binds, "memory");
+        let off = with_disk(DiskAdmission::Off, 0);
+        assert_eq!(headroom(&off).unwrap().binds, "memory");
     }
 
     #[test]
     fn headroom_is_zero_when_admission_is_shut() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
-        i.shut = Some("held");
+        let mut i = open_facts();
+        i.held = Some("VM resize pending".to_string());
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (0, "held"));
     }
 
     #[test]
     fn headroom_job_size_is_the_median_class_else_the_unknown_reservation() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
-        i.class_sizes = vec![(500, 100), (4000, 900), (1000, 300)];
-        let h = headroom(&i).unwrap();
+        let i = open_facts();
+        let h = headroom_of(&i, &[(500, 100), (4000, 900), (1000, 300)]).unwrap();
         assert_eq!((h.job_mib, h.job_mcpu), (1000, 300));
-        i.class_sizes = vec![];
-        let h = headroom(&i).unwrap();
+        let h = headroom_of(&i, &[]).unwrap();
         assert_eq!((h.job_mib, h.job_mcpu), (8192, 4000));
-        // A zero-sized class must not divide by zero.
-        i.class_sizes = vec![(0, 0)];
-        assert!(headroom(&i).is_some());
+        // A zero-sized class must not be counted for ever.
+        assert!(headroom_of(&i, &[(0, 0)]).is_some());
     }
 
     #[test]
     fn headroom_is_none_until_the_budget_is_measured() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.budget_mib = 0;
         assert_eq!(headroom(&i), None);
+    }
+
+    #[test]
+    fn headroom_takes_the_cap_and_the_debit_from_one_class() {
+        let class = |cap, p75| Reservation {
+            shadow_mib: p75,
+            ..res(cap, 1000)
+        };
+        let classes = [class(9000, 1000), class(3000, 2000), class(2500, 2500)];
+        let mut i = open_facts();
+        i.p75 = true;
+        // The median debit is 2000, and that class's cap 3000: room for one cap.
+        i.available_mib = Some(i.headroom_mib + 3000);
+        let h = admission::forecast(i.clone(), &classes, res(8192, 4000)).unwrap();
+        assert_eq!(
+            (h.job_mib, h.jobs, h.binds.as_str()),
+            (2000, 1, "vm-memory")
+        );
+        i.available_mib = Some(i.headroom_mib + 2999);
+        let h = admission::forecast(i, &classes, res(8192, 4000)).unwrap();
+        assert_eq!((h.jobs, h.binds.as_str()), (0, "vm-memory"));
+    }
+
+    #[test]
+    fn headroom_stops_counting_at_a_thousand_jobs() {
+        let mut i = open_facts();
+        i.budget_mib = 1 << 30;
+        let h = headroom(&i).unwrap();
+        assert_eq!((h.jobs, h.binds.as_str()), (1000, "memory"));
+    }
+
+    #[test]
+    fn deciding_moves_only_what_the_gates_it_reached_move() {
+        let job = res(1024, 1000);
+        let after = |i: &Facts<'_>| {
+            let after = decide(i, &job).after;
+            (after.disk_gate, after.frozen, after.cpu_frozen)
+        };
+        // Both live gates have something to thaw, but only once they are reached.
+        let mut i = open_facts();
+        i.available_mib = Some(9000);
+        i.pressure = Some(0.0);
+        (i.frozen, i.cpu_frozen) = (true, true);
+        i.held = Some("VM resize pending".to_string());
+        assert_eq!(
+            after(&i),
+            (None, true, true),
+            "refused before the disk gate"
+        );
+        i.held = None;
+        i.disk = Cow::Owned(DiskLedger {
+            admission: DiskAdmission::Floor(10),
+            reading: Some(DiskReading {
+                free_mib: 1024,
+                at_ms: i.now_ms,
+                volume: host::DiskVolume::Docker,
+            }),
+            ..DiskLedger::default()
+        });
+        assert_eq!(after(&i), (Some(DiskGate::Refused), true, true));
+        i.disk = Cow::Owned(DiskLedger::default());
+        i.reserved_mib = i.budget_mib;
+        assert_eq!(after(&i), (Some(DiskGate::Passed), true, true));
+        i.reserved_mib = 0;
+        i.available_mib = Some(900);
+        assert_eq!(after(&i), (Some(DiskGate::Passed), true, true));
+        i.available_mib = Some(9000);
+        assert_eq!(after(&i), (Some(DiskGate::Passed), false, false));
     }
 
     #[test]
@@ -5067,13 +4320,224 @@ mod tests {
         }
     }
 
+    /// 20 GiB of budget and nothing learned, so the typical job is an unknown
+    /// class's: 8192 MiB and 5 CPUs, two of which fit. The machine's share is
+    /// declared, so its pressure holds admission, and is too small to narrow the
+    /// budget.
+    fn forecast_limiter(c: AutoLimitConfig) -> Arc<Limiter> {
+        let lim = Limiter::new(c, &HashMap::new());
+        lim.set_machine_share(MachineShare {
+            keep_memory_gib: Some(4),
+            keep_cpus: Some(2),
+        });
+        lim.set_vm_total_for_test(2048 + 20_480);
+        lim
+    }
+
+    fn forecast(lim: &Limiter) -> (u64, String) {
+        let h = lim.snapshot().headroom.expect("a measured budget");
+        (h.jobs, h.binds)
+    }
+
+    /// The forecast, checked against admission itself: that many typical jobs go
+    /// in, and the next is refused at the gate named. Leaves the jobs admitted.
+    /// Only for a limiter with no VM memory reading, which admitting does not move.
+    fn forecast_checked(lim: &Limiter, job: Reservation) -> (u64, String) {
+        let said = forecast(lim);
+        let mut jobs = 0;
+        let refusal = loop {
+            match lim.try_admit(NO_TICKET, job) {
+                Ok(()) => jobs += 1,
+                Err(wait) => break wait.view().gate,
+            }
+        };
+        assert_eq!(said, (jobs, refusal), "the forecast against admission");
+        said
+    }
+
+    const TYPICAL_MIB: u64 = 8192;
+    const TYPICAL_MCPU: u64 = 5000;
+
     #[test]
-    fn unknown_class_reserves_the_profiling_ceiling() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        // 2 × 4096 profiling ceiling.
-        assert_eq!(lim.reservation_for("repo::1::build", true).mib, 8192);
-        let (_, profiling) = lim.limits_for("repo::1::build", true);
-        assert!(profiling);
+    fn the_forecast_has_no_room_behind_a_disk_grow() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_grow_hold(true);
+        assert_eq!(forecast_checked(&lim, job), (0, "held".to_string()));
+        lim.set_grow_hold(false);
+        assert_eq!(forecast_checked(&lim, job), (2, "memory".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_has_no_room_behind_a_required_wall_that_is_not_green() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.observe_wall(Judgement::Red("the checker found a hole".to_string()));
+        assert_eq!(forecast(&lim), (2, "memory".to_string()), "not required");
+        lim.set_wall_required(true);
+        assert_eq!(forecast_checked(&lim, job), (0, "wall".to_string()));
+        lim.observe_wall(Judgement::Green);
+        assert_eq!(forecast_checked(&lim, job), (2, "memory".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_counts_the_one_job_a_machine_hold_lets_in() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        assert_eq!(
+            forecast_checked(&lim, job),
+            (1, "machine-pressure".to_string())
+        );
+        // That job is running now.
+        assert_eq!(forecast(&lim), (0, "machine-pressure".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_counts_the_light_extras_beside_a_machine_holds_job() {
+        let lim = forecast_limiter(cfg());
+        lim.set_light_extras(true);
+        lim.pin("owner/demo::1::lint", container_limits(512, 256, 0.0));
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        // The floor's job and two extras, as `LIGHT_EXTRAS_MAX` has it.
+        assert_eq!(
+            forecast_checked(&lim, res(768, TYPICAL_MCPU)),
+            (3, "machine-pressure".to_string())
+        );
+    }
+
+    #[test]
+    fn the_forecast_admits_a_job_wider_than_the_cpu_budget_alone() {
+        let lim = forecast_limiter(cfg_cpu(CpuMode::Auto));
+        lim.set_ncpu_for_test(4);
+        assert_eq!(lim.snapshot().cpu.budget_mcpu, 4000);
+        let h = lim.snapshot().headroom.unwrap();
+        assert_eq!(h.job_mcpu, TYPICAL_MCPU, "shown as reserved, not clamped");
+        assert_eq!(
+            forecast_checked(&lim, res(TYPICAL_MIB, TYPICAL_MCPU)),
+            (1, "cpu".to_string())
+        );
+        // Anything on the CPU ledger, however small, and it no longer fits.
+        let lim = forecast_limiter(cfg_cpu(CpuMode::Auto));
+        lim.set_ncpu_for_test(4);
+        let _running = lim.adopt(res(100, 100));
+        assert_eq!(forecast(&lim), (0, "cpu".to_string()));
+    }
+
+    #[test]
+    fn a_vm_memory_freeze_that_has_cleared_leaves_room_and_reading_it_changes_nothing() {
+        let lim = forecast_limiter(cfg());
+        let flags = || {
+            let inner = lim.inner.lock().unwrap();
+            (inner.frozen, inner.cpu_frozen)
+        };
+        lim.available_mib.store(900, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+        assert_eq!(flags(), (false, false), "a snapshot freezes nothing");
+        assert!(lim.try_admit(NO_TICKET, 100).is_err());
+        assert_eq!(flags(), (true, false));
+
+        // Inside the band the freeze stands, whatever the job.
+        lim.available_mib.store(1100, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+        assert!(lim.snapshot().frozen);
+
+        // Recovered, with no claim having asked since.
+        lim.available_mib.store(20_000, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (2, "memory".to_string()));
+        assert!(!lim.snapshot().frozen, "nor does the state call it frozen");
+        assert_eq!(flags(), (true, false), "and thaws nothing");
+        assert_eq!(
+            forecast_checked(&lim, res(TYPICAL_MIB, TYPICAL_MCPU)),
+            (2, "memory".to_string())
+        );
+        assert_eq!(flags(), (false, false), "an admission does");
+    }
+
+    #[test]
+    fn under_p75_the_forecast_keeps_a_jobs_whole_cap_free_in_the_vm() {
+        let (lim, k) = skewed(ReserveSetting::P75);
+        lim.set_vm_total_for_test(2048 + 14 * 1024);
+        let job = lim.reservation_for(k, true);
+        assert_eq!((job.mib, job.shadow_mib), (9256, 1000), "cap and debit");
+        assert_eq!(lim.snapshot().headroom.unwrap().job_mib, 1000);
+
+        // Room for five debits above the headroom, and for no cap.
+        lim.available_mib.store(1024 + 5000, Ordering::SeqCst);
+        assert_eq!(
+            lim.try_admit(NO_TICKET, job).unwrap_err().view().gate,
+            "vm-memory"
+        );
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+
+        // Exactly one cap's room: one job, by both.
+        lim.available_mib.store(1024 + 9256, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (1, "vm-memory".to_string()));
+        assert_eq!(lim.try_admit(NO_TICKET, job), Ok(()));
+    }
+
+    #[test]
+    fn the_forecast_names_the_gate_admission_names_as_each_one_opens() {
+        // Every gate closed at once, then opened one at a time in admission's
+        // order: at each step the forecast must stop where a real claim stops.
+        let mut c = cfg_cpu(CpuMode::Auto);
+        c.hard_ceiling = HardCeiling::Fixed(1);
+        let lim = forecast_limiter(c);
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_ncpu_for_test(4); // a CPU budget of 4000
+        let running = lim.adopt(res(20_000, 100)); // the ceiling's slot, and the memory
+        lim.hold("VM resize pending".to_string(), 1_000);
+        lim.pause(Pause::Operator);
+        lim.set_grow_hold(true);
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        lim.probe_misses.store(UNHEALTHY_AFTER, Ordering::SeqCst);
+        lim.set_disk_admission(DiskAdmission::Floor(10));
+        lim.set_disk_free_for_test(Some(1024), now_ms());
+        lim.set_wall_required(true);
+        lim.hold_for_adoption();
+        lim.available_mib.store(900, Ordering::SeqCst);
+        lim.set_cpu_pressure_for_test(Some(90.0));
+
+        let shut_at = |gate: &str| {
+            let refused = lim.try_admit(NO_TICKET, job).unwrap_err().view().gate;
+            assert_eq!(refused, gate, "admission");
+            assert_eq!(forecast(&lim), (0, gate.to_string()), "the forecast");
+        };
+        shut_at("held");
+        assert!(lim.release_hold());
+        shut_at("paused");
+        assert!(lim.resume(Pause::Operator));
+        shut_at("held"); // the disk grow's
+        lim.set_grow_hold(false);
+        shut_at("machine-pressure");
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Normal))), now_ms());
+        shut_at("docker");
+        lim.probe_misses.store(0, Ordering::SeqCst);
+        *lim.probe_failures.lock().unwrap() = ProbeFailures {
+            run: UNHEALTHY_AFTER,
+            answered: Some("the memory probe fails".to_string()),
+        };
+        shut_at("memory-probe");
+        *lim.probe_failures.lock().unwrap() = ProbeFailures::default();
+        shut_at("disk");
+        lim.set_disk_free_for_test(Some(400 * 1024), now_ms());
+        shut_at("wall");
+        lim.observe_wall(Judgement::Green);
+        shut_at("ceiling");
+        lim.cfg.write().unwrap().hard_ceiling = HardCeiling::Off;
+        shut_at("adoption");
+        lim.adoption_settled();
+        shut_at("memory");
+        drop(running);
+        let running = lim.adopt(res(0, 100)); // holds CPU alone
+        shut_at("cpu");
+        drop(running);
+        shut_at("vm-memory");
+        lim.available_mib.store(200_000, Ordering::SeqCst);
+        shut_at("cpu-pressure");
+        lim.set_cpu_pressure_for_test(Some(5.0));
+        assert_eq!(forecast(&lim), (1, "cpu".to_string()));
+        assert_eq!(lim.try_admit(NO_TICKET, job), Ok(()));
     }
 
     #[tokio::test]
@@ -5106,143 +4570,6 @@ mod tests {
         assert_eq!(lim.inner.lock().unwrap().docker_inflight, 4);
         drop(guard);
         drop(guards);
-    }
-
-    // --- a profile granted no daemon (issue #43) ---------------------------
-
-    #[test]
-    fn a_class_without_a_daemon_pays_for_one_container() {
-        // Without this the ledger holds the whole profiling ceiling against a
-        // container faber never starts — and holds it forever, because no dind
-        // sample is ever taken for such a class and the learner only lowers a cap
-        // on evidence.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        assert_eq!(lim.reservation_for("repo::1::build", true).mib, 8192);
-        assert_eq!(lim.reservation_for("repo::1::build", false).mib, 4096);
-        let (limits, _) = lim.limits_for("repo::1::build", false);
-        assert_eq!(limits.runner.memory_mib, 4096);
-        // Zero emits no `--memory` flag at all, which is the right shape for a
-        // container that does not exist.
-        assert_eq!(limits.dind.memory_mib, 0);
-    }
-
-    #[test]
-    fn a_cohort_without_daemons_cannot_inflate_a_dind_ceiling() {
-        // The cohort is one profile's queue, so every class in it shares a grant.
-        // A heavy peer may still raise the *runner* ceiling — that is the whole
-        // point of cohort sizing — but there is no dind for it to raise.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        lim.record_run("repo::1::light", "repo · ci · light", &report(300, 200));
-        lim.record_run("repo::1::heavy", "repo · ci · heavy", &report(2000, 1500));
-        let cohort = vec!["repo::1::light".to_string(), "repo::1::heavy".to_string()];
-        let sizing = lim.sizing_for("repo::1::light", &cohort, false);
-        assert_eq!(sizing.limits.runner.memory_mib, 3000, "2000 × 1.5");
-        assert_eq!(sizing.limits.dind.memory_mib, 0);
-        // Charged for its own runner alone (300 × 1.5), not for the peer's.
-        assert_eq!(sizing.reservation.mib, 450);
-    }
-
-    #[test]
-    fn a_run_without_a_daemon_learns_a_zero_dind_cap() {
-        // The panel is the one place an operator reasons about the budget from, so
-        // a cap for a container that does not exist is a lie there even once it
-        // stops deciding anything. `MIN_CAP_MIB` would otherwise floor it at 256.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        lim.record_run(
-            "repo::1::build",
-            "repo · ci · build",
-            &RunReport {
-                job_ok: true,
-                runner_peak_mib: Some(1000),
-                dind_peak_mib: None,
-                dind: Some(false),
-                ..Default::default()
-            },
-        );
-        let view = lim.snapshot();
-        let entry = view
-            .classes
-            .iter()
-            .find(|c| c.key == "repo::1::build")
-            .unwrap();
-        assert_eq!(entry.runner_mib, 1500, "1000 × 1.5");
-        assert_eq!(entry.dind_mib, 0);
-    }
-
-    #[test]
-    fn a_report_that_never_reached_a_container_does_not_zero_a_dind_cap() {
-        // `dind: None` is "no job ran", not "no daemon" — a claim reclaimed
-        // mid-ramp reports zero ceilings too, and reading that as a denial would
-        // wipe a real learned cap on the next reclaim.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        lim.record_run("repo::1::build", "repo · ci · build", &report(1000, 400));
-        lim.record_run(
-            "repo::1::build",
-            "repo · ci · build",
-            &RunReport {
-                reclaimed: true,
-                ..Default::default()
-            },
-        );
-        let view = lim.snapshot();
-        let entry = view
-            .classes
-            .iter()
-            .find(|c| c.key == "repo::1::build")
-            .unwrap();
-        assert_eq!(entry.dind_mib, 600, "400 × 1.5, untouched");
-    }
-
-    #[test]
-    fn learns_cap_from_peak_times_margin() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        lim.record_run("repo::1::build", "repo · ci · build", &report(1000, 400));
-        // 1000 × 1.5 = 1500, 400 × 1.5 = 600.
-        assert_eq!(lim.reservation_for("repo::1::build", true).mib, 2100);
-        let (_, profiling) = lim.limits_for("repo::1::build", true);
-        assert!(!profiling);
-    }
-
-    #[test]
-    fn rolling_max_lowers_slowly() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        let k = "repo::1::build";
-        lim.record_run(k, "l", &report(2000, 100)); // high
-        lim.record_run(k, "l", &report(100, 100)); // window still holds 2000
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 3000); // 2000×1.5
-                                                                       // window=3; push two more lows to age the 2000 out.
-        lim.record_run(k, "l", &report(100, 100));
-        lim.record_run(k, "l", &report(100, 100));
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 256); // 100×1.5=150 → MIN floor
-    }
-
-    #[test]
-    fn oom_force_bumps_the_cap() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(20480, Ordering::SeqCst);
-        lim.recompute_budget();
-        let k = "repo::1::build";
-        lim.record_run(k, "l", &report(1000, 400)); // runner cap → 1500
-        let oom = RunReport {
-            job_ok: false,
-            oom_runner: true,
-            runner_peak_mib: Some(1500),
-            dind_peak_mib: Some(400),
-            ..Default::default()
-        };
-        lim.record_run(k, "l", &oom);
-        // Censored sample = cap × OOM_BUMP = 2250 → ×margin 1.5 = 3375.
-        assert!(lim.limits_for(k, true).0.runner.memory_mib >= 3375);
     }
 
     // --- ADR-0011 ---------------------------------------------------------
@@ -5407,6 +4734,92 @@ mod tests {
         assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
     }
 
+    fn probe_failed(error: &str, docker_answers: bool) -> Result<docker::VmPressure, ProbeFailure> {
+        Err(ProbeFailure {
+            error: error.to_string(),
+            docker_answers,
+        })
+    }
+
+    fn probe_read(mem_available_mib: u64) -> Result<docker::VmPressure, ProbeFailure> {
+        Ok(docker::VmPressure {
+            mem_available_mib,
+            cpu_some_avg60: None,
+        })
+    }
+
+    #[test]
+    fn a_probe_that_fails_while_docker_answers_is_not_a_dead_docker() {
+        for error in [
+            "vm-pressure probe failed: Unable to find image 'example-probe:1' locally",
+            "vm-pressure probe failed: exec: \"sh\": executable file not found in $PATH",
+            "vm-pressure probe failed: exec sh: permission denied",
+            "vm-pressure probe failed: grep: /proc/meminfo: No such file or directory",
+            "unparsable MemAvailable line: \"\"",
+            // A pull that hangs times the probe out on a healthy engine.
+            "docker run --rm exceeded 180s — no answer in time",
+        ] {
+            let lim = Limiter::new(cfg(), &HashMap::new());
+            lim.set_vm_total_for_test(20_480);
+            for _ in 1..UNHEALTHY_AFTER {
+                lim.observe_probe("example-probe:1", probe_failed(error, true), now_ms());
+            }
+            assert!(lim.probe_fault().is_none(), "a blip is tolerated");
+            assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
+
+            lim.observe_probe("example-probe:1", probe_failed(error, true), now_ms());
+            assert!(lim.docker_reachable(), "{error}");
+            let view = lim.try_admit(NO_TICKET, 1024).unwrap_err().view();
+            assert_eq!(view.gate, "memory-probe");
+            assert!(view.detail.starts_with(
+                "the memory probe (image example-probe:1) fails although Docker answers: "
+            ));
+            let snap = lim.snapshot();
+            assert!(snap.docker_reachable);
+            assert_eq!(snap.headroom.unwrap().binds, "memory-probe");
+
+            // The first good answer reopens it.
+            lim.observe_probe("example-probe:1", probe_read(16_384), now_ms());
+            assert!(lim.probe_fault().is_none());
+            assert!(lim.try_admit(NO_TICKET, 1024).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_docker_that_does_not_answer_is_unreachable_and_outranks_the_probe() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(20_480);
+        let hang = || probe_failed("docker run --rm exceeded 180s — no answer in time", false);
+        let broken = || probe_failed("vm-pressure probe failed: no such image", true);
+        for _ in 0..UNHEALTHY_AFTER {
+            lim.observe_probe("example-probe:1", hang(), now_ms());
+        }
+        assert!(!lim.docker_reachable());
+        assert!(lim.probe_fault().is_none(), "one fault at a time");
+        assert_eq!(
+            lim.try_admit(NO_TICKET, 1024).unwrap_err(),
+            Wait::DockerUnreachable
+        );
+        // Docker is back and the probe is not: no restart is due any more, and
+        // admission waits for a good probe, as ever.
+        lim.observe_probe("example-probe:1", broken(), now_ms());
+        assert!(lim.docker_reachable());
+        assert!(matches!(
+            lim.try_admit(NO_TICKET, 1024),
+            Err(Wait::MemoryProbe { .. })
+        ));
+        // Misses count from the last answer; the gate stays shut throughout.
+        for _ in 1..UNHEALTHY_AFTER {
+            lim.observe_probe("example-probe:1", hang(), now_ms());
+            assert!(lim.docker_reachable());
+            assert!(lim.try_admit(NO_TICKET, 1024).is_err());
+        }
+        lim.observe_probe("example-probe:1", hang(), now_ms());
+        assert!(!lim.docker_reachable());
+        lim.observe_probe("example-probe:1", probe_read(16_384), now_ms());
+        assert!(lim.docker_reachable() && lim.try_admit(NO_TICKET, 1024).is_ok());
+    }
+
     #[test]
     fn gate0_reopens_on_recovery() {
         let lim = Limiter::new(cfg(), &HashMap::new());
@@ -5436,496 +4849,6 @@ mod tests {
         assert_eq!(limits.dind.memory_mib, 300);
         assert!(!lim.snapshot().warnings.is_empty());
         assert_eq!(lim.snapshot().classes[0].status, CapStatus::Warned);
-    }
-
-    #[test]
-    fn escalation_clamps_to_ceiling_without_inflating_the_other_container() {
-        // The live regression: a runner that genuinely wants more than the ceiling
-        // is clamped to it, while a dind that wants almost nothing keeps its small
-        // cap. The old guard assigned the ceiling to *both*, so this class reserved
-        // 2 × ceiling and starved the pool. The peak stays under the ceiling, as a
-        // capped run's must: a peak above it is proof the ceiling is too low
-        // (ADR-0053), and grows the cap instead.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(10240, Ordering::SeqCst); // budget 8192, threshold 4096
-        lim.recompute_budget();
-        let k = "repo::1::visual";
-        lim.record_run(k, "visual", &report(4000, 40)); // want 6000 + 60 > threshold
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.runner.memory_mib, 4096); // clamped to the ceiling
-        assert_eq!(limits.dind.memory_mib, 256); // 60 → MIN floor, NOT the ceiling
-        assert_eq!(lim.reservation_for(k, true).mib, 4352);
-        assert_eq!(lim.snapshot().classes[0].status, CapStatus::Warned);
-    }
-
-    #[test]
-    fn escalation_never_raises_the_reservation_it_refused() {
-        // Property the old code violated: whatever the guard grants must never
-        // exceed what it refused. Observed live: the grant came out larger than the
-        // want it had refused.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(22528, Ordering::SeqCst); // budget 20480, threshold 10240
-        lim.recompute_budget();
-        for (i, (runner, dind)) in [(7000u64, 30u64), (9000, 300), (6900, 100)]
-            .into_iter()
-            .enumerate()
-        {
-            let k = format!("repo::1::c{i}");
-            lim.record_run(&k, &k, &report(runner, dind));
-            let want = (runner as f64 * 1.5).ceil() as u64 + (dind as f64 * 1.5).ceil() as u64;
-            assert!(
-                lim.reservation_for(&k, true).mib <= want,
-                "class {k}: granted {} MiB for a want of {want} MiB",
-                lim.reservation_for(&k, true).mib
-            );
-        }
-    }
-
-    #[test]
-    fn seed_clamps_replayed_history_to_the_ceiling() {
-        // Replay runs before the first budget probe, so the escalation branch is
-        // inert — the ceiling clamp is the only bound, and it must apply. The old
-        // `seed` wrote peak × margin straight through, so a restart could seed a cap
-        // (13500 MiB here) that no live run would ever have been granted.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        assert_eq!(lim.budget_mib.load(Ordering::SeqCst), 0, "budget unprimed");
-        lim.seed("repo::1::visual", "visual", Some(9000), Some(40));
-        let (limits, _) = lim.limits_for("repo::1::visual", true);
-        assert_eq!(limits.runner.memory_mib, 4096); // clamped, not 13500
-        assert_eq!(limits.dind.memory_mib, 256);
-    }
-
-    #[test]
-    fn seed_keeps_the_profiling_default_for_an_unsampled_container() {
-        // Only a runner peak replayed: dind must keep its profiling default rather
-        // than collapse to the MIN floor (which would OOM dind on ordinary startup).
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.seed("repo::1::build", "build", Some(1000), None);
-        let (limits, _) = lim.limits_for("repo::1::build", true);
-        assert_eq!(limits.runner.memory_mib, 1500);
-        assert_eq!(limits.dind.memory_mib, 4096);
-    }
-
-    #[test]
-    fn seed_without_samples_stays_profiling() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.seed("repo::1::build", "build", None, None);
-        assert_eq!(lim.snapshot().classes[0].status, CapStatus::Profiling);
-        assert_eq!(lim.reservation_for("repo::1::build", true).mib, 8192);
-    }
-
-    // --- cohort sizing (issue #13) ----------------------------------------
-    //
-    // A JIT runner is not job-pinned: GitHub hands the freshly-registered runner
-    // whichever queued job it likes, so the container must fit the heaviest class
-    // it could be given, not the one it was minted for.
-
-    /// A learned cohort, so every class below is `Learned` rather than profiling.
-    fn learned(lim: &Arc<Limiter>, key: &str, runner: u64, dind: u64) {
-        lim.record_run(key, key, &report(runner, dind));
-    }
-
-    #[test]
-    fn cohort_ceiling_covers_the_heaviest_queued_peer() {
-        // The live failure: a light class was minted while a heavy one sat queued,
-        // GitHub gave the heavy job to the light runner, and the kernel killed it.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        learned(&lim, "repo::1::warm", 200, 100); // → 300 / 256
-        learned(&lim, "repo::1::e2e", 2600, 400); // → 3900 / 600
-
-        let cohort = vec!["repo::1::warm".to_string(), "repo::1::e2e".to_string()];
-        let s = lim.sizing_for("repo::1::warm", &cohort, true);
-        assert_eq!(
-            s.limits.runner.memory_mib, 3900,
-            "capped for the heavy peer"
-        );
-        assert_eq!(s.limits.dind.memory_mib, 600);
-        // ...but the ledger still debits only our own class: reserving the ceiling
-        // per runner would count the one heavy job once per cohort member.
-        assert_eq!(s.reservation.mib, 556); // 300 + 256
-        assert_eq!(s.raised_by.as_deref(), Some("repo::1::e2e"));
-    }
-
-    #[test]
-    fn cohort_never_shrinks_a_class_below_its_own_cap() {
-        // The heavy class itself must keep its own (larger) cap when the cohort is
-        // otherwise light — the ceiling is a max, never an average or a swap.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        learned(&lim, "repo::1::lint", 200, 100);
-        learned(&lim, "repo::1::e2e", 2600, 400);
-
-        let cohort = vec!["repo::1::lint".to_string(), "repo::1::e2e".to_string()];
-        let s = lim.sizing_for("repo::1::e2e", &cohort, true);
-        assert_eq!(s.limits.runner.memory_mib, 3900);
-        assert_eq!(s.limits.dind.memory_mib, 600);
-        assert_eq!(s.reservation.mib, 4500);
-        assert!(s.raised_by.is_none(), "nobody raised us");
-    }
-
-    #[test]
-    fn cohort_sizes_the_two_containers_independently() {
-        // The dind OOM signature in the issue (`unexpected EOF` on an image pull) is
-        // its own failure: a heavy-dind peer must lift dind without dragging the
-        // runner up with it, and vice versa.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        learned(&lim, "repo::1::a", 200, 100); // 300 / 256
-        learned(&lim, "repo::1::big_runner", 2000, 100); // 3000 / 256
-        learned(&lim, "repo::1::big_dind", 200, 1400); // 300 / 2100
-
-        let cohort = vec![
-            "repo::1::a".to_string(),
-            "repo::1::big_runner".to_string(),
-            "repo::1::big_dind".to_string(),
-        ];
-        let s = lim.sizing_for("repo::1::a", &cohort, true);
-        assert_eq!(s.limits.runner.memory_mib, 3000);
-        assert_eq!(s.limits.dind.memory_mib, 2100);
-    }
-
-    #[test]
-    fn an_unprofiled_peer_lifts_the_cohort_to_the_profiling_ceiling() {
-        // A class that has never run would itself launch at the bounded profiling
-        // ceiling, so a runner that could be handed it must hold that much too.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        learned(&lim, "repo::1::lint", 200, 100);
-
-        let cohort = vec![
-            "repo::1::lint".to_string(),
-            "repo::1::brand_new".to_string(),
-        ];
-        let s = lim.sizing_for("repo::1::lint", &cohort, true);
-        assert_eq!(s.limits.runner.memory_mib, 4096);
-        assert_eq!(s.limits.dind.memory_mib, 4096);
-        assert_eq!(s.reservation.mib, 556, "reservation is still ours");
-        assert!(!s.profiling, "*we* are learned; the peer isn't");
-    }
-
-    #[test]
-    fn an_empty_cohort_sizes_exactly_as_before() {
-        // Startup, an idle repo, or a scan that hasn't landed yet: degrade to the
-        // minted-for class's own caps, never to something smaller.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        learned(&lim, "repo::1::lint", 200, 100);
-        let s = lim.sizing_for("repo::1::lint", &[], true);
-        assert_eq!(s.limits, lim.limits_for("repo::1::lint", true).0);
-        assert_eq!(s.reservation, lim.reservation_for("repo::1::lint", true));
-
-        // And an unknown class with no cohort still profiles at the ceiling.
-        let s = lim.sizing_for("repo::1::unknown", &[], true);
-        assert!(s.profiling);
-        assert_eq!(s.reservation.mib, 8192);
-    }
-
-    #[test]
-    fn cohort_cannot_re_inflate_a_cap_the_escalation_guard_clamped() {
-        // Prior art: a guard bug that assigned the ceiling to *both* containers
-        // doubled the reservations it meant to hold back. Cohort sizing maxes over
-        // each class's *stored* (post-clamp) cap, never over its raw `want`, so a
-        // flagged class can't smuggle its refused want into its neighbours.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(10240, Ordering::SeqCst); // budget 8192, threshold 4096
-        lim.recompute_budget();
-        learned(&lim, "repo::1::lint", 200, 100);
-        // Peak under the ceiling, as a capped run's must be (see ADR-0053).
-        lim.record_run("repo::1::hog", "hog", &report(4000, 40)); // want 6000 + 60
-        assert_eq!(lim.snapshot().classes[0].status, CapStatus::Warned);
-
-        let cohort = vec!["repo::1::lint".to_string(), "repo::1::hog".to_string()];
-        let s = lim.sizing_for("repo::1::lint", &cohort, true);
-        assert_eq!(s.limits.runner.memory_mib, 4096, "the clamp, not the want");
-        assert_eq!(
-            s.limits.dind.memory_mib, 256,
-            "hog's dind stayed at the floor"
-        );
-    }
-
-    #[test]
-    fn oom_censors_at_the_cap_the_container_actually_ran_under() {
-        // With cohort sizing the applied ceiling can exceed the class's own cap. An
-        // OOM is then evidence of a peak ≥ *that* ceiling; censoring at the class's
-        // own cap would "learn" a value the job has already been shown to exceed,
-        // and the very next run would OOM again.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.mem_total_mib.store(40960, Ordering::SeqCst);
-        lim.recompute_budget();
-        let k = "repo::1::light";
-        learned(&lim, k, 200, 100); // own cap 300 / 256
-        lim.record_run(
-            k,
-            "light",
-            &RunReport {
-                job_ok: false,
-                oom_runner: true,
-                runner_peak_mib: None,
-                dind_peak_mib: Some(100),
-                applied_runner_mib: 1200, // launched at the cohort ceiling
-                applied_dind_mib: 600,
-                ..Default::default()
-            },
-        );
-        // 1200 × OOM_BUMP 1.5 = 1800, × margin 1.5 = 2700. Censoring at our own
-        // 300 MiB cap would have landed on 675 — below the peak just demonstrated.
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 2700);
-    }
-
-    // --- ADR-0053: an OOM at the profiling ceiling grows the cap ------------
-
-    /// A run whose `runner` (or `dind`) was OOM-killed at the cap it ran under.
-    fn oom_run(runner_oom: bool, dind_oom: bool, runner: u64, dind: u64) -> RunReport {
-        RunReport {
-            job_ok: false,
-            oom_runner: runner_oom,
-            oom_dind: dind_oom,
-            runner_peak_mib: Some(runner),
-            dind_peak_mib: Some(dind),
-            ..Default::default()
-        }
-    }
-
-    /// A limiter whose budget is `budget_mib` (reserve 2048 on top), threshold half.
-    fn budgeted(c: AutoLimitConfig, budget_mib: u64) -> Arc<Limiter> {
-        let lim = Limiter::new(c, &HashMap::new());
-        lim.mem_total_mib.store(budget_mib + 2048, Ordering::SeqCst);
-        lim.recompute_budget();
-        assert_eq!(lim.budget_mib.load(Ordering::SeqCst), budget_mib);
-        lim
-    }
-
-    #[test]
-    fn an_oom_at_the_profiling_ceiling_grows_the_cap_past_it() {
-        // The live failure (#304): killed at the ceiling on every run, because the
-        // bumped want was clamped straight back to the ceiling it was killed at.
-        let lim = budgeted(cfg(), 20480); // threshold 10240
-        let k = "repo::1::ci";
-        lim.record_run(k, "ci", &report(3000, 100)); // want 4500 → clamped 4096
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 4096);
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 100));
-        // 4096 × OOM_BUMP 1.5 = 6144, × margin 1.5 = 9216: past the 4096 ceiling,
-        // within the 10240 threshold, so it is granted outright.
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.runner.memory_mib, 9216);
-        assert_eq!(
-            limits.dind.memory_mib, 256,
-            "dind is not dragged up with it"
-        );
-        let snap = lim.snapshot();
-        assert_eq!(snap.classes[0].status, CapStatus::Learned);
-        assert!(snap.oom_held.is_empty(), "nothing to ask: it fits");
-        assert!(snap.warnings.is_empty());
-    }
-
-    #[test]
-    fn a_want_above_the_ceiling_without_an_oom_still_clamps() {
-        // The dind-inflation guard stays: a measured peak is not evidence the
-        // ceiling is too low, only an OOM is.
-        let lim = budgeted(cfg(), 20480); // threshold 10240
-        let k = "repo::1::big";
-        lim.record_run(k, "big", &report(3000, 3000)); // wants 4500 + 4500, no OOM
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.runner.memory_mib, 4096);
-        assert_eq!(limits.dind.memory_mib, 4096);
-        let snap = lim.snapshot();
-        assert_eq!(snap.classes[0].status, CapStatus::Learned);
-        assert!(snap.oom_held.is_empty());
-    }
-
-    #[test]
-    fn the_held_pin_raises_only_proven_containers_and_stops_at_the_budget() {
-        // Runner proven: to its want; dind keeps its cap.
-        assert_eq!(
-            held_pin((5888, 256), (true, false), (9216, 150), 16384),
-            (9216, 256)
-        );
-        // Past the budget: the runner takes what dind leaves.
-        assert_eq!(
-            held_pin((5888, 256), (true, false), (20000, 150), 12288),
-            (12032, 256)
-        );
-        // Both proven and past it: the budget shared in proportion to the wants
-        // (9000 : 6000), never below either cap.
-        assert_eq!(
-            held_pin((4000, 2000), (true, true), (9000, 6000), 12288),
-            (7372, 4916)
-        );
-        // Dind proven alone: dind to its want.
-        assert_eq!(
-            held_pin((3000, 3000), (false, true), (100, 7000), 16384),
-            (3000, 7000)
-        );
-    }
-
-    #[test]
-    fn an_oom_past_the_threshold_holds_there_warns_and_asks_the_owner() {
-        let lim = budgeted(cfg(), 12288); // threshold 6144
-        let k = "repo::1::ci";
-        lim.record_run(k, "owner/demo · ci · test", &report(3000, 100));
-        lim.record_run(
-            k,
-            "owner/demo · ci · test",
-            &oom_run(true, false, 4090, 100),
-        );
-        // Wants 9216 + 150, past 6144: the runner is held at 6144 − dind's 256.
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.runner.memory_mib, 5888);
-        assert_eq!(limits.dind.memory_mib, 256);
-        assert_eq!(
-            lim.reservation_for(k, true).mib,
-            6144,
-            "exactly the threshold"
-        );
-        let snap = lim.snapshot();
-        assert_eq!(snap.classes[0].status, CapStatus::Warned);
-        assert!(
-            snap.warnings[0].contains("outgrew the profiling ceiling"),
-            "{:?}",
-            snap.warnings
-        );
-        assert!(snap.warnings[0].contains("pin it higher or make the job lighter"));
-        assert_eq!(
-            snap.oom_held,
-            vec![OomHeldView {
-                key: k.to_string(),
-                label: "owner/demo · ci · test".to_string(),
-                container: "runner",
-                cap_mib: 5888,
-                reservation_mib: 6144,
-                pin_runner_mib: 9216,
-                pin_dind_mib: 256,
-                ooms: 1,
-                runs: 2,
-            }]
-        );
-        // The next OOM, at the held cap, does not grow it further.
-        lim.record_run(
-            k,
-            "owner/demo · ci · test",
-            &oom_run(true, false, 5880, 100),
-        );
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 5888);
-        assert_eq!(lim.snapshot().oom_held[0].ooms, 2);
-        // An OOM at the held cap bumps the want past the whole budget; the Pin it
-        // offers stops at the budget, which no pin can be admitted past.
-        let held = &lim.snapshot().oom_held[0];
-        assert_eq!(held.pin_runner_mib + held.pin_dind_mib, 12288, "{held:?}");
-        // The popover's Pin takes the view's figures: the class runs at them, and
-        // the owner is no longer asked.
-        let held = lim.snapshot().oom_held[0].clone();
-        lim.pin(
-            k,
-            container_limits(held.pin_runner_mib, held.pin_dind_mib, 0.0),
-        );
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.runner.memory_mib, held.pin_runner_mib);
-        assert!(held.pin_runner_mib > 5888, "{held:?}");
-        assert!(lim.snapshot().oom_held.is_empty());
-    }
-
-    #[test]
-    fn an_oom_grown_cap_keeps_runner_and_dind_within_the_threshold() {
-        let lim = budgeted(cfg(), 20480); // threshold 10240
-        let k = "repo::1::ci";
-        // dind wants 3000 and stays under the ceiling; the runner OOMs at 4096.
-        lim.record_run(k, "ci", &report(3000, 2000));
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 2000));
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(limits.dind.memory_mib, 3000);
-        assert_eq!(limits.runner.memory_mib, 7240, "10240 − dind's 3000");
-        assert_eq!(lim.reservation_for(k, true).mib, 10240);
-
-        // Both containers OOM-proven: the threshold is shared by want, and the sum
-        // still fits it.
-        let both = "repo::1::both";
-        lim.record_run(both, "both", &report(3000, 3000));
-        lim.record_run(both, "both", &oom_run(true, true, 4090, 4090));
-        let (limits, _) = lim.limits_for(both, true);
-        assert_eq!(limits.runner.memory_mib, 5120);
-        assert_eq!(limits.dind.memory_mib, 5120);
-        assert!(lim.reservation_for(both, true).mib <= 10240);
-    }
-
-    #[test]
-    fn an_oom_grown_cap_never_drops_below_the_profiling_ceiling() {
-        // A threshold below 2 × the ceiling leaves an OOMing runner less room than
-        // the clamp already gave it: growth must not become a shrink.
-        let lim = budgeted(cfg(), 12288); // threshold 6144
-        let k = "repo::1::ci";
-        lim.record_run(k, "ci", &report(3000, 3000)); // 4096 / 4096
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 3000));
-        let (limits, _) = lim.limits_for(k, true);
-        assert_eq!(
-            limits.runner.memory_mib, 4096,
-            "held, never below the clamp"
-        );
-        assert_eq!(limits.dind.memory_mib, 4096);
-    }
-
-    #[test]
-    fn a_grown_cap_does_not_fall_back_once_its_ooms_age_out() {
-        // Review finding on ADR-0053: with only OOMs as proof, a grown cap snapped
-        // back to the ceiling once every OOM left the window, though the window
-        // then held measured peaks above it — so it OOMed again once per window.
-        let mut c = cfg();
-        c.window = 20;
-        let lim = budgeted(c, 20480); // threshold 10240
-        let k = "repo::1::ci";
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 100));
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 9216);
-        for _ in 0..25 {
-            lim.record_run(k, "ci", &report(5000, 100)); // above the 4096 ceiling
-        }
-        // Every OOM is out of the window; the measured 5000 × margin 1.5 holds.
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 7500);
-        let snap = lim.snapshot();
-        assert_eq!(snap.classes[0].status, CapStatus::Learned);
-        assert!(snap.oom_held.is_empty());
-    }
-
-    #[test]
-    fn only_a_recent_oom_asks_the_owner() {
-        // The cap stays held while the old OOM is in the window, but once the last
-        // RECENT_OOM_RUNS runs passed at the held cap there is nothing failing to
-        // put to anyone.
-        let mut c = cfg();
-        c.window = 10;
-        let lim = budgeted(c, 12288); // threshold 6144
-        let k = "repo::1::ci";
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 100));
-        assert_eq!(lim.snapshot().oom_held.len(), 1);
-        for _ in 0..RECENT_OOM_RUNS {
-            lim.record_run(k, "ci", &report(5000, 100));
-        }
-        let snap = lim.snapshot();
-        assert_eq!(
-            snap.classes[0].status,
-            CapStatus::Warned,
-            "the OOM still holds it up"
-        );
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 5888);
-        assert!(snap.oom_held.is_empty(), "{:?}", snap.oom_held);
-    }
-
-    #[test]
-    fn a_pin_clears_the_oom_hold() {
-        let lim = budgeted(cfg(), 12288);
-        let k = "repo::1::ci";
-        lim.record_run(k, "ci", &oom_run(true, false, 4090, 100));
-        assert_eq!(lim.snapshot().oom_held.len(), 1);
-        lim.pin(k, container_limits(9000, 256, 0.0));
-        assert!(lim.snapshot().oom_held.is_empty());
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 9000);
-        lim.record_run(k, "ci", &oom_run(true, false, 8990, 100));
-        assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 9000, "pinned");
-        assert!(lim.snapshot().oom_held.is_empty());
     }
 
     #[test]
@@ -6180,7 +5103,7 @@ mod tests {
     /// `cfg()` with CPU admission in `mode` and the default CPU knobs: overcommit
     /// 1.25, one core reserved, a four-core profiling share, pause at 40% pressure
     /// and resume at 25%.
-    fn cfg_cpu(mode: CpuMode) -> AutoLimitConfig {
+    pub(crate) fn cfg_cpu(mode: CpuMode) -> AutoLimitConfig {
         AutoLimitConfig {
             cpu: CpuConfig {
                 mode,
@@ -6205,10 +5128,11 @@ mod tests {
             mcpu,
             disk_mib: DISK_CHARGE_MIB,
             shadow_mib: mib,
+            shadow_p90_mib: mib,
         }
     }
 
-    fn usage(peak_mcpu: u64, throttled_ratio: f64) -> Option<CpuUsage> {
+    pub(crate) fn usage(peak_mcpu: u64, throttled_ratio: f64) -> Option<CpuUsage> {
         Some(CpuUsage {
             peak_mcpu,
             avg_mcpu: peak_mcpu / 2,
@@ -6217,7 +5141,7 @@ mod tests {
     }
 
     /// An unthrottled run with a small memory footprint and these CPU peaks.
-    fn cpu_report(runner_peak_mcpu: u64, dind_peak_mcpu: u64) -> RunReport {
+    pub(crate) fn cpu_report(runner_peak_mcpu: u64, dind_peak_mcpu: u64) -> RunReport {
         RunReport {
             job_ok: true,
             runner_peak_mib: Some(500),
@@ -6431,101 +5355,6 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_quota_is_the_cohort_max_only_in_auto_and_dind_never_gets_one() {
-        let learned_pair = |mode| {
-            let lim = cpu_limiter(mode, 12);
-            lim.record_run("repo::1::light", "light", &cpu_report(1000, 200)); // 1500 / 300
-            lim.record_run("repo::1::heavy", "heavy", &cpu_report(2400, 200)); // 3600 / 300
-            lim
-        };
-        let cohort = vec!["repo::1::light".to_string(), "repo::1::heavy".to_string()];
-
-        let lim = learned_pair(CpuMode::Auto);
-        let s = lim.sizing_for("repo::1::light", &cohort, true);
-        assert_eq!(s.limits.runner.cpus, 3.6, "sized for the heavy peer");
-        assert_eq!(s.limits.dind.cpus, 0.0);
-        assert_eq!(
-            s.reservation.mcpu, 1800,
-            "charged its own shares, not the peer's"
-        );
-        assert_eq!(
-            s.raised_by.as_deref(),
-            Some("heavy"),
-            "only the quota was raised"
-        );
-        // Our own share when we are the heaviest, and via `limits_for` too.
-        let (own, _) = lim.limits_for("repo::1::heavy", true);
-        assert_eq!(own.runner.cpus, 3.6);
-        assert_eq!(own.dind.cpus, 0.0);
-        // A class nobody has measured would profile at the ceiling, so a runner
-        // that could be handed it gets that quota.
-        let with_new = vec!["repo::1::light".to_string(), "repo::1::new".to_string()];
-        let s = lim.sizing_for("repo::1::light", &with_new, true);
-        assert_eq!(s.limits.runner.cpus, 4.0);
-
-        for mode in [CpuMode::Off, CpuMode::Unstated] {
-            let lim = learned_pair(mode);
-            let s = lim.sizing_for("repo::1::light", &cohort, true);
-            assert_eq!(s.limits.runner.cpus, 0.0, "{mode:?}: no quota");
-            assert_eq!(s.limits.dind.cpus, 0.0);
-            assert_eq!(s.reservation.mcpu, 1800, "{mode:?}: still reserved");
-            assert!(s.raised_by.is_none(), "{mode:?}: nothing was raised");
-        }
-    }
-
-    #[test]
-    fn the_runner_quota_never_exceeds_the_vm_and_needs_a_known_vm() {
-        // Docker refuses to start a container whose `--cpus` exceeds the VM's
-        // cores, so an oversized share must never reach `docker run` as one.
-        let lim = cpu_limiter(CpuMode::Auto, 2);
-        lim.pin("repo::1::big", pinned(8.0, 0.0));
-        assert_eq!(lim.limits_for("repo::1::big", true).0.runner.cpus, 2.0);
-        // An unknown VM gives nothing to bound the quota by: none at all.
-        lim.set_ncpu_for_test(0);
-        assert_eq!(lim.limits_for("repo::1::big", true).0.runner.cpus, 0.0);
-    }
-
-    #[test]
-    fn cpu_shares_learn_the_unthrottled_peak_times_margin_in_every_mode() {
-        // Learned with CPU admission off, so turning it on starts from history.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        let k = "repo::1::build";
-        lim.record_run(k, "build", &cpu_report(2000, 400));
-        let c = class_view(&lim, k);
-        assert_eq!(c.runner_mcpu, 3000, "2000 × 1.5");
-        assert_eq!(c.dind_mcpu, 600, "400 × 1.5");
-        assert_eq!(c.cpu_status, CapStatus::Learned);
-        assert_eq!(lim.reservation_for(k, true).mcpu, 3600);
-        assert_eq!(
-            lim.reservation_for(k, false).mcpu,
-            3000,
-            "no daemon, no dind share"
-        );
-    }
-
-    #[test]
-    fn cpu_shares_have_floors() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.record_run("repo::1::lint", "lint", &cpu_report(100, 10));
-        let c = class_view(&lim, "repo::1::lint");
-        assert_eq!(c.runner_mcpu, 1000, "150 → one core");
-        assert_eq!(c.dind_mcpu, 100, "15 → the dind floor");
-    }
-
-    #[test]
-    fn a_run_without_cpu_readings_keeps_the_profiling_shares() {
-        // No reading is not a reading of zero: collapsing to the floors here would
-        // throttle a heavy class the first time sampling missed.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.record_run("repo::1::build", "build", &report(1000, 400));
-        let c = class_view(&lim, "repo::1::build");
-        assert_eq!(c.runner_mcpu, 4000);
-        assert_eq!(c.dind_mcpu, 1000);
-        assert_eq!(c.cpu_status, CapStatus::Profiling);
-        assert_eq!(c.status, CapStatus::Learned, "memory learned regardless");
-    }
-
-    #[test]
     fn a_share_wanting_more_than_the_ceiling_is_held_there_and_warned() {
         let lim = cpu_limiter(CpuMode::Auto, 12);
         let k = "repo::1::e2e";
@@ -6621,48 +5450,8 @@ mod tests {
         assert!(warnings[0].contains("runner wants"), "{warnings:?}");
     }
 
-    #[test]
-    fn a_throttled_run_is_a_censored_sample() {
-        let lim = cpu_limiter(CpuMode::Auto, 12);
-        let k = "repo::1::test";
-        let throttled = |peak, ratio, applied| RunReport {
-            runner_cpu: usage(peak, ratio),
-            applied_runner_mcpu: applied,
-            ..cpu_report(0, 100)
-        };
-        lim.record_run(k, "test", &cpu_report(1000, 100)); // share 1500
-        assert_eq!(class_view(&lim, k).runner_mcpu, 1500);
-
-        // Throttled 25% at a 1500 quota: the peak is the quota's, not the job's.
-        // Censored at 1500 × 1.5 = 2250, × margin = 3375.
-        lim.record_run(k, "test", &throttled(1500, 0.25, 1500));
-        assert_eq!(class_view(&lim, k).runner_mcpu, 3375);
-
-        // Below the 10% line the peak stands (the window still holds 2250).
-        let lim2 = cpu_limiter(CpuMode::Auto, 12);
-        lim2.record_run(k, "test", &cpu_report(1000, 100));
-        lim2.record_run(k, "test", &throttled(1500, 0.05, 1500));
-        assert_eq!(class_view(&lim2, k).runner_mcpu, 2250, "1500 × 1.5");
-
-        // With no quota there was nothing to hit, whatever the counter says.
-        let lim3 = cpu_limiter(CpuMode::Off, 12);
-        lim3.record_run(k, "test", &cpu_report(1000, 100));
-        lim3.record_run(k, "test", &throttled(1500, 0.5, 0));
-        assert_eq!(class_view(&lim3, k).runner_mcpu, 2250);
-
-        // Censored at the quota the container actually ran under when cohort
-        // sizing raised it above the class's share: 3000 × 1.5 = 4500, × 1.5 =
-        // 6750, held at the four-core ceiling.
-        let lim4 = cpu_limiter(CpuMode::Auto, 12);
-        lim4.record_run(k, "test", &cpu_report(1000, 100));
-        lim4.record_run(k, "test", &throttled(2900, 0.2, 3000));
-        let c = class_view(&lim4, k);
-        assert_eq!(c.runner_mcpu, 4000);
-        assert_eq!(c.cpu_status, CapStatus::Warned);
-    }
-
     /// Operator limits as the pin endpoint builds them: memory plus these cores.
-    fn pinned(runner_cpus: f64, dind_cpus: f64) -> Limits {
+    pub(crate) fn pinned(runner_cpus: f64, dind_cpus: f64) -> Limits {
         Limits {
             runner: ResourceLimits {
                 cpus: runner_cpus,
@@ -6676,102 +5465,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_pin_freezes_cpu_learning() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        let k = "repo::1::pinned";
-        lim.pin(k, pinned(2.0, 0.5));
-        lim.record_run(k, "pinned", &cpu_report(6000, 3000));
-        let c = class_view(&lim, k);
-        assert!(c.cpu_pinned);
-        assert_eq!(c.cpu_status, CapStatus::Pinned);
-        assert_eq!((c.runner_mcpu, c.dind_mcpu), (2000, 500));
-        let caps = lim.pinned_caps();
-        assert_eq!(caps[k].runner.cpus, 2.0, "persisted for the next boot");
-        assert_eq!(caps[k].dind.cpus, 0.5);
-
-        // A sub-core runner pin is floored like a learned share.
-        lim.pin("repo::1::tiny", pinned(0.25, 0.0));
-        assert_eq!(class_view(&lim, "repo::1::tiny").runner_mcpu, 1000);
-
-        // Unpinning hands both back to the learner.
-        lim.unpin(k);
-        let c = class_view(&lim, k);
-        assert!(!c.cpu_pinned);
-        assert_eq!(c.cpu_status, CapStatus::Learned);
-        lim.record_run(k, "pinned", &cpu_report(2000, 400));
-        assert_eq!(class_view(&lim, k).runner_mcpu, 3000);
-    }
-
-    #[test]
-    fn a_memory_only_pin_leaves_cpu_learned() {
-        // Every pin in an overrides file written before ADR-0019 carries `cpus:
-        // 0.0`, and must mean what it meant: memory only.
-        let k = "repo::1::mem";
-        let legacy = HashMap::from([(k.to_string(), pinned(0.0, 0.0))]);
-        let lim = Limiter::new(cfg(), &legacy);
-        lim.record_run(k, "mem", &cpu_report(2000, 400));
-        let c = class_view(&lim, k);
-        assert!(c.pinned && !c.cpu_pinned);
-        assert_eq!(c.runner_mib, 1024, "memory stays pinned");
-        assert_eq!(c.runner_mcpu, 3000, "CPU still learns");
-        assert_eq!(c.cpu_status, CapStatus::Learned);
-        assert_eq!(
-            lim.pinned_caps()[k].runner.cpus,
-            0.0,
-            "and persists as none"
-        );
-
-        // Likewise through the live endpoint — and a memory-only re-pin of a
-        // CPU-pinned class does not quietly withdraw its CPU pin.
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        lim.pin(k, pinned(0.0, 0.0));
-        lim.record_run(k, "mem", &cpu_report(2000, 400));
-        assert_eq!(class_view(&lim, k).runner_mcpu, 3000);
-        lim.pin(k, pinned(3.0, 0.0));
-        lim.pin(k, pinned(0.0, 0.0));
-        let c = class_view(&lim, k);
-        assert!(c.cpu_pinned);
-        assert_eq!(c.runner_mcpu, 3000);
-        assert_eq!(
-            c.dind_mcpu, 600,
-            "an unset dind pin keeps the learned share"
-        );
-
-        // A CPU pin read back from overrides is a CPU pin.
-        let persisted = HashMap::from([(k.to_string(), pinned(3.0, 0.0))]);
-        let lim = Limiter::new(cfg(), &persisted);
-        assert!(class_view(&lim, k).cpu_pinned);
-    }
-
-    #[test]
-    fn seeding_replays_cpu_through_the_same_censoring_rule() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
+    fn a_replayed_hold_warns_nobody() {
+        // Held at the ceiling (see the learner's own test); replay restores state, so
+        // it raises nothing.
+        let lim = cpu_limiter(CpuMode::Auto, 12);
         let k = "repo::1::e2e";
-        lim.seed_cpu(k, "e2e", usage(1000, 0.0), 0, usage(200, 0.0));
-        let c = class_view(&lim, k);
-        assert_eq!((c.runner_mcpu, c.dind_mcpu), (1500, 300));
-        assert_eq!(c.cpu_status, CapStatus::Learned);
-
-        // A sample throttled at its 3000 quota replays as ≥ 4500, not as 3000:
-        // × margin 6750, held at the ceiling. Replay restores state, so it warns
-        // nobody.
         lim.seed_cpu(k, "e2e", usage(3000, 0.3), 3000, None);
-        let c = class_view(&lim, k);
-        assert_eq!(c.runner_mcpu, 4000);
-        assert_eq!(c.cpu_status, CapStatus::Warned);
-        assert_eq!(c.dind_mcpu, 300, "an unsampled container keeps its share");
+        assert_eq!(class_view(&lim, k).cpu_status, CapStatus::Warned);
         assert!(lim.snapshot().warnings.is_empty());
-
-        // Nothing replayed: still profiling.
-        lim.seed_cpu("repo::1::quiet", "quiet", None, 0, None);
-        let c = class_view(&lim, "repo::1::quiet");
-        assert_eq!(c.cpu_status, CapStatus::Profiling);
-        assert_eq!((c.runner_mcpu, c.dind_mcpu), (4000, 1000));
-
-        // A CPU-pinned class ignores its history.
-        lim.pin("repo::1::held", pinned(2.0, 0.0));
-        lim.seed_cpu("repo::1::held", "held", usage(9000, 0.0), 0, None);
-        assert_eq!(class_view(&lim, "repo::1::held").runner_mcpu, 2000);
     }
 
     #[tokio::test]
@@ -6792,15 +5493,6 @@ mod tests {
         assert_eq!(lim.snapshot().cpu.reserved_mcpu, 1500);
         drop(admitted);
         assert_eq!(lim.snapshot().cpu.reserved_mcpu, 0);
-    }
-
-    #[test]
-    fn an_unlabelled_adoption_is_charged_its_classs_current_share() {
-        let lim = Limiter::new(cfg(), &HashMap::new());
-        assert_eq!(lim.known_mcpu_for("repo::1::never", true), 0);
-        lim.record_run("repo::1::known", "known", &cpu_report(2000, 400));
-        assert_eq!(lim.known_mcpu_for("repo::1::known", true), 3600);
-        assert_eq!(lim.known_mcpu_for("repo::1::known", false), 3000);
     }
 
     #[test]
@@ -7018,6 +5710,9 @@ mod tests {
             Wait::Machine(MachineHold::Pressure(PressureLevel::Warn)),
             Wait::Machine(MachineHold::Swap { rise_mib: 1024 }),
             Wait::DockerUnreachable,
+            Wait::MemoryProbe {
+                why: "no image".to_string(),
+            },
             Wait::Disk {
                 free_mib: 0,
                 volume: crate::host::DiskVolume::Docker,
@@ -7068,6 +5763,7 @@ mod tests {
                 "machine-pressure",
                 "swap",
                 "docker",
+                "memory-probe",
                 "disk",
                 "adoption",
                 "ceiling",
@@ -7130,6 +5826,41 @@ mod tests {
     }
 
     #[test]
+    fn the_limiter_queues_a_machine_event_per_change_and_none_per_tick() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_machine_share(example_share());
+        let t0 = 1_000_000;
+        let read = |level, swap_mib| MachineReading {
+            swap_used_mib: Some(swap_mib),
+            swapouts_pages: Some(0),
+            anon_pages: Some(1_000),
+            compressed_pages: Some(1_000),
+            page_bytes: Some(4_096),
+            ..machine(Some(level))
+        };
+        let at = |i: u64, level, swap_mib| {
+            lim.set_machine_for_test(Some(read(level, swap_mib)), t0 + i * 60_000);
+            lim.take_machine_events()
+                .into_iter()
+                .map(|e| (e.action, e.reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(0, PressureLevel::Normal, 0), [("pressure", "normal")]);
+        assert!(at(1, PressureLevel::Normal, 0).is_empty());
+        // Swap grows past its threshold: the hold starts.
+        assert_eq!(at(2, PressureLevel::Normal, 2_048), [("swap", "started")]);
+        assert!(at(3, PressureLevel::Normal, 2_048).is_empty());
+        // Pressure is named first, so the swap hold ends as the level moves.
+        assert_eq!(
+            at(4, PressureLevel::Warn, 2_048),
+            [("pressure", "warn"), ("swap", "ended")]
+        );
+        // A failed reading changes nothing.
+        lim.set_machine_for_test(None, t0 + 5 * 60_000);
+        assert!(lim.take_machine_events().is_empty());
+    }
+
+    #[test]
     fn the_budgets_are_planned_within_the_machines_share() {
         let lim = cpu_limiter(CpuMode::Auto, 10);
         lim.set_vm_total_for_test(24 * 1024);
@@ -7189,6 +5920,20 @@ mod tests {
             .machine_warnings()
             .iter()
             .any(|w| w.contains("for macOS VMs")));
+    }
+
+    /// #21: the allowance charges the largest `macos-vm` profile, not only the
+    /// layout's figure.
+    #[test]
+    fn the_macos_allowance_charges_the_largest_profile() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_linux_vm_mib(8 * 1024);
+        lim.set_runs_macos_vms(true);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(4 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 16 * 1024);
+        lim.set_largest_macos_profile_mib(32 * 1024);
+        assert_eq!(lim.macos_allowance_mib(), 64 * 1024);
     }
 
     #[test]
@@ -7304,7 +6049,8 @@ mod tests {
                 PressureLevel::Critical
             )))
         );
-        // Swap has no floor: it clears once nothing adds to it.
+        // Growing swap keeps the same floor (ADR-0021, amendment of 2026-11-27):
+        // on a machine with other tenants, stopping CI does not stop the growth.
         let lim = Limiter::new(cfg(), &HashMap::new());
         lim.set_vm_total_for_test(1 << 20);
         lim.set_machine_share(example_share());
@@ -7314,15 +6060,258 @@ mod tests {
             ..machine(Some(PressureLevel::Normal))
         };
         lim.set_machine_for_test(Some(swap(3_000)), t0);
-        lim.set_machine_for_test(Some(swap(4_200)), t0 + 1);
+        lim.set_machine_for_test(Some(swap(5_000)), t0 + 1);
+        assert!(matches!(
+            lim.current_machine_hold(),
+            Some(MachineHold::Swap { .. })
+        ));
+        assert_eq!(lim.try_admit(NO_TICKET, 100), Ok(()));
         assert!(matches!(
             lim.try_admit(NO_TICKET, 100),
             Err(Wait::Machine(MachineHold::Swap { .. }))
         ));
     }
 
+    // --- light extras beside the floor (ADR-0021, amendment of 2026-11-28) ------
+
+    /// A limiter under a machine hold, `swap` growing or memory pressure
+    /// critical, with `[host] machine_hold_light_extras` on.
+    fn held_with_extras(c: AutoLimitConfig, swap: bool) -> Arc<Limiter> {
+        let lim = Limiter::new(c, &HashMap::new());
+        lim.set_vm_total_for_test(1 << 20);
+        lim.set_machine_share(example_share());
+        lim.set_light_extras(true);
+        let t0 = now_ms();
+        if swap {
+            let grow = |mib| MachineReading {
+                swap_used_mib: Some(mib),
+                ..machine(Some(PressureLevel::Normal))
+            };
+            lim.set_machine_for_test(Some(grow(3_000)), t0);
+            lim.set_machine_for_test(Some(grow(5_000)), t0 + 1);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Swap { .. })
+            ));
+        } else {
+            lim.set_machine_for_test(Some(machine(Some(PressureLevel::Critical))), t0);
+            assert!(matches!(
+                lim.current_machine_hold(),
+                Some(MachineHold::Pressure(_))
+            ));
+        }
+        lim
+    }
+
+    /// A limiter under pressure `warn` with one job of `repo` holding the floor.
+    fn floor_held_by(repo: &str) -> (Arc<Limiter>, AdmissionGuard) {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(12 * 1024);
+        lim.set_machine_share(example_share());
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        let floor = lim.try_admit_guard(4096).expect("the floor").for_repo(repo);
+        (lim, floor)
+    }
+
     #[test]
-    fn growing_swap_holds_even_under_pressure_with_nothing_admitted() {
+    fn a_claim_parked_long_at_the_floor_of_its_own_repo_names_the_cycle() {
+        let (lim, _floor) = floor_held_by("Owner/Demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        assert!(machine_parked(Err(wait.clone())));
+        let generic = wait.view();
+        // Before `PARKED_LONG_MS`: today's line, to the character.
+        assert_eq!(
+            lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS - 1)
+                .view(),
+            generic
+        );
+        let stalled = lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS + 60_000);
+        let view = stalled.view();
+        assert_eq!(view.gate, "machine-pressure");
+        assert!(
+            view.detail.starts_with(&generic.detail),
+            "the long-park detail must extend the generic line"
+        );
+        assert!(
+            view.detail
+                .contains("may be waiting on this one (parked 11 min)")
+                && view
+                    .detail
+                    .ends_with("cancel the run of the job that waits on this one"),
+            "the long-park detail must name the wait and the fix"
+        );
+        // Admission is the same either way.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 4096)));
+    }
+
+    #[test]
+    fn a_floor_job_of_another_repo_or_of_none_keeps_the_generic_line() {
+        let (lim, _floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        let long = PARKED_LONG_MS * 3;
+        assert_eq!(lim.stall(&wait, "owner/other", 4096, long), wait);
+        // A second job whose repo is not known shares the floor's slot count.
+        let _other = lim.adopt(100.into());
+        assert_eq!(lim.stall(&wait, "owner/demo", 4096, long), wait);
+        // No gate but the machine's is ever rewritten.
+        let ceiling = Wait::Ceiling {
+            inflight: 1,
+            max: 1,
+        };
+        assert_eq!(lim.stall(&ceiling, "owner/demo", 4096, long), ceiling);
+    }
+
+    #[test]
+    fn the_fix_named_is_the_light_extras_key_only_for_a_light_claim_with_it_off() {
+        let (lim, _floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        let fix = |cap| {
+            lim.stall(&wait, "owner/demo", cap, PARKED_LONG_MS)
+                .view()
+                .detail
+        };
+        assert!(fix(LIGHT_EXTRA_MAX_MIB).ends_with("so this light job can run beside it"));
+        assert!(fix(LIGHT_EXTRA_MAX_MIB + 1)
+            .ends_with("cancel the run of the job that waits on this one"));
+        lim.set_light_extras(true);
+        assert!(
+            fix(LIGHT_EXTRA_MAX_MIB).ends_with("cancel the run of the job that waits on this one")
+        );
+    }
+
+    #[test]
+    fn a_floor_job_counts_for_its_repo_until_it_ends() {
+        let (lim, floor) = floor_held_by("owner/demo");
+        let wait = lim.try_admit(NO_TICKET, 4096).unwrap_err();
+        assert_ne!(lim.stall(&wait, "owner/demo", 4096, PARKED_LONG_MS), wait);
+        drop(floor);
+        assert!(lim.inner.lock().unwrap().repo_running.is_empty());
+    }
+
+    /// Parked behind the machine hold, in either of its wordings.
+    fn machine_parked(w: Result<(), Wait>) -> bool {
+        matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }))
+    }
+
+    #[test]
+    fn a_hold_admits_two_light_extras_beside_a_heavy_job_under_pressure_and_swap() {
+        for swap in [false, true] {
+            let lim = held_with_extras(cfg(), swap);
+            // Nothing running: the floor takes a claim of any size, as before.
+            let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+            // A claim over 1 GiB is not light: it parks behind the hold.
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB + 1)),
+                "swap={swap}"
+            );
+            // Two at exactly 1 GiB run beside it; a third parks.
+            let _a = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("first extra");
+            let _b = lim
+                .try_admit_guard(LIGHT_EXTRA_MAX_MIB)
+                .expect("second extra");
+            assert!(
+                machine_parked(lim.try_admit(NO_TICKET, LIGHT_EXTRA_MAX_MIB)),
+                "swap={swap}"
+            );
+            assert_eq!(lim.snapshot().docker_inflight, 3, "swap={swap}");
+        }
+    }
+
+    #[test]
+    fn light_extras_stay_off_while_the_key_is_unset() {
+        let lim = held_with_extras(cfg(), false);
+        lim.set_light_extras(false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 100)));
+    }
+
+    #[test]
+    fn a_light_extra_is_judged_on_its_cap_not_its_p75_debit() {
+        let mut c = cfg();
+        c.reserve = crate::config::ReserveSetting::P75;
+        let lim = held_with_extras(c, false);
+        assert!(lim.reserving_p75(now_ms()), "p75 is in force");
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let capped = |mib, shadow_mib| Reservation {
+            mib,
+            mcpu: 0,
+            disk_mib: DISK_CHARGE_MIB,
+            shadow_mib,
+            shadow_p90_mib: shadow_mib,
+        };
+        // Its p75 figure is under 1 GiB, but its container may take 2 GiB.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, capped(2048, 512))));
+        // Capped at 1 GiB it is an extra, and the ledger debits its p75 figure.
+        let extra = lim
+            .try_admit_guard(capped(LIGHT_EXTRA_MAX_MIB, 512))
+            .expect("capped at 1 GiB");
+        assert_eq!(extra.reservation().mib, 512);
+    }
+
+    #[test]
+    fn once_only_extras_run_the_next_claim_waits_for_them_and_takes_the_floor() {
+        let lim = held_with_extras(cfg(), false);
+        let heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        let a = lim.try_admit_guard(512).expect("an extra");
+        let b = lim.try_admit_guard(512).expect("an extra");
+        drop(heavy);
+        // Only extras are left: a light claim does not join them, and a heavy
+        // one does not take the floor yet.
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 8 * 1024)));
+        drop(a);
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+        drop(b);
+        // The extras have finished: the next claim takes the floor, whatever its
+        // size, and light ones may run beside it again.
+        let _next = lim.try_admit_guard(8 * 1024).expect("the floor again");
+        let _c = lim.try_admit_guard(512).expect("an extra beside it");
+        assert_eq!(lim.snapshot().docker_inflight, 2);
+    }
+
+    #[test]
+    fn an_adopted_job_is_a_floor_job_that_extras_may_run_beside() {
+        let lim = held_with_extras(cfg(), false);
+        let _adopted = lim.adopt(8192.into());
+        let _a = lim.try_admit_guard(512).expect("beside the adopted job");
+        let _b = lim.try_admit_guard(512).expect("beside the adopted job");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
+    #[test]
+    fn a_light_extra_still_meets_the_disk_gate_and_the_hard_ceiling() {
+        // The hard ceiling: one slot, taken by the floor's job.
+        let mut c = cfg();
+        c.hard_ceiling = HardCeiling::Fixed(1);
+        let lim = held_with_extras(c, false);
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert_eq!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Ceiling {
+                inflight: 1,
+                max: 1
+            })
+        );
+        // The disk gate: room for the floor's job and nothing after it.
+        let lim = held_with_extras(cfg(), false);
+        lim.set_disk_admission(DiskAdmission::Floor(10));
+        lim.set_disk_free_for_test(Some(13 * 1024), now_ms());
+        let _heavy = lim.try_admit_guard(8 * 1024).expect("the floor");
+        assert!(matches!(
+            lim.try_admit(NO_TICKET, 512),
+            Err(Wait::Disk { .. })
+        ));
+        // A refused extra takes no place: with room again it is admitted.
+        lim.set_disk_free_for_test(Some(64 * 1024), now_ms());
+        let _a = lim.try_admit_guard(512).expect("room again");
+        let _b = lim.try_admit_guard(512).expect("the second place");
+        assert!(machine_parked(lim.try_admit(NO_TICKET, 512)));
+    }
+
+    #[test]
+    fn under_pressure_growing_swap_is_reported_as_pressure_and_keeps_the_floor() {
         let lim = Limiter::new(cfg(), &HashMap::new());
         lim.set_vm_total_for_test(12 * 1024);
         lim.set_machine_share(example_share());
@@ -7332,11 +6321,16 @@ mod tests {
             ..machine(Some(PressureLevel::Warn))
         };
         lim.set_machine_for_test(Some(both(3_000)), t0);
-        lim.set_machine_for_test(Some(both(4_200)), t0 + 1);
-        assert!(matches!(
+        lim.set_machine_for_test(Some(both(5_000)), t0 + 1);
+        assert_eq!(
+            lim.current_machine_hold(),
+            Some(MachineHold::Pressure(PressureLevel::Warn))
+        );
+        assert_eq!(lim.try_admit(NO_TICKET, 100), Ok(()));
+        assert_eq!(
             lim.try_admit(NO_TICKET, 100),
-            Err(Wait::Machine(MachineHold::Swap { .. }))
-        ));
+            Err(Wait::Machine(MachineHold::Pressure(PressureLevel::Warn)))
+        );
     }
 
     #[test]
@@ -7356,6 +6350,15 @@ mod tests {
                  machine share leaves for CI (16 GiB): resize the VM — running one job at a time"
             )
         );
+        // With light extras on, the wording says they may join.
+        lim.set_light_extras(true);
+        assert!(lim
+            .try_admit(NO_TICKET, 2000)
+            .unwrap_err()
+            .view()
+            .detail
+            .ends_with("running one job at a time, plus up to 2 light ones"));
+        lim.set_light_extras(false);
         // A VM that fits the share gets the plain wording.
         lim.set_vm_total_for_test(12 * 1024);
         assert_eq!(
@@ -7395,11 +6398,13 @@ mod tests {
             ..machine(Some(PressureLevel::Normal))
         };
         lim.set_machine_for_test(Some(swap(3_000)), t0);
-        lim.set_machine_for_test(Some(swap(4_200)), t0 + 1);
+        lim.set_machine_for_test(Some(swap(5_000)), t0 + 1);
+        // One job already running: the floor (#160) is spent.
+        let _running = lim.adopt(100.into());
         let refused = lim.try_admit(NO_TICKET, 100).unwrap_err();
         assert_eq!(
             refused,
-            Wait::Machine(MachineHold::Swap { rise_mib: 1_200 })
+            Wait::Machine(MachineHold::Swap { rise_mib: 2_000 })
         );
         assert_eq!(refused.view().gate, "swap");
         assert_eq!(lim.snapshot().machine.hold, Some("swap"));
@@ -8293,256 +7298,41 @@ mod tests {
     // Measured and shown, never debited. Each test below pins one clause of §1, or
     // the promise that admission is exactly what it was.
 
-    fn window_of(samples: &[u64]) -> VecDeque<u64> {
-        samples.iter().copied().collect()
-    }
-
-    fn clean(n: usize) -> VecDeque<bool> {
-        std::iter::repeat_n(false, n).collect()
-    }
-
     #[test]
-    fn p75_is_the_nearest_rank_of_the_window() {
-        assert_eq!(p75(&VecDeque::new()), 0);
-        assert_eq!(p75(&window_of(&[7])), 7);
-        // 20 samples: rank ceil(0.75 × 20) = 15.
-        let w: Vec<u64> = (1..=20).collect();
-        assert_eq!(p75(&window_of(&w)), 15);
-        // Order does not matter.
-        let mut rev = w.clone();
-        rev.reverse();
-        assert_eq!(p75(&window_of(&rev)), 15);
-    }
-
-    #[test]
-    fn the_reservation_is_the_cap_until_the_window_is_full() {
-        let w = window_of(&[1000; 19]);
-        assert_eq!(p75_reservation(&w, &clean(19), 5000, 1.4, 20, false), 5000);
-    }
-
-    #[test]
-    fn the_reservation_is_the_cap_while_the_window_holds_an_oom() {
-        let w = window_of(&[1000; 20]);
-        let mut censored = clean(20);
-        assert_eq!(p75_reservation(&w, &censored, 5000, 1.4, 20, false), 1400);
-        censored[3] = true;
-        assert_eq!(p75_reservation(&w, &censored, 5000, 1.4, 20, false), 5000);
-    }
-
-    #[test]
-    fn the_reservation_is_the_cap_for_a_pinned_class() {
-        let w = window_of(&[1000; 20]);
-        assert_eq!(p75_reservation(&w, &clean(20), 5000, 1.4, 20, true), 5000);
-    }
-
-    #[test]
-    fn a_full_window_reserves_min_of_cap_and_p75_times_margin() {
-        let w = window_of(&[1000; 20]);
-        assert_eq!(p75_reservation(&w, &clean(20), 5000, 1.4, 20, false), 1400);
-        // Never above the cap, whatever the margin does to a flat window.
-        assert_eq!(p75_reservation(&w, &clean(20), 1200, 1.4, 20, false), 1200);
-    }
-
-    /// The case the ADR is about: a class that is mostly ~2 GiB with one rare 9 GiB
-    /// run reserves its worst case today.
-    #[test]
-    fn a_skewed_class_reserves_far_less_than_its_cap() {
+    fn the_view_carries_the_window_size() {
+        // The dashboard says how far a filling window is ("12 of 20 runs") while
+        // the p75 and p90 figures still equal the cap, so the view names the size.
         let mut c = cfg();
-        c.window = 20;
-        c.margin = 1.4;
-        c.profiling_cap_mib = 16 * 1024;
+        c.window = 7;
         let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::visual";
-        for i in 0..20 {
-            let peak = if i == 7 { 9 * 1024 } else { 2 * 1024 };
-            lim.record_run(k, "visual", &report(peak, 100));
-        }
-        let view = class_view(&lim, k);
-        // Cap: 9 GiB × 1.4. Shadow: p75 = 2 GiB × 1.4.
-        assert_eq!(view.runner_mib, (9.0 * 1024.0 * 1.4_f64).ceil() as u64);
-        assert_eq!(
-            view.reserve_p75_runner_mib,
-            (2.0 * 1024.0 * 1.4_f64).ceil() as u64
-        );
-        assert!(
-            view.reserve_p75_runner_mib * 4 < view.runner_mib,
-            "{} vs {}",
-            view.reserve_p75_runner_mib,
-            view.runner_mib
-        );
-        assert_eq!(
-            view.reserve_p75_mib,
-            view.reserve_p75_runner_mib + view.reserve_p75_dind_mib
-        );
-        assert!(view.reserve_p75_mib < view.runner_mib + view.dind_mib);
-    }
-
-    #[test]
-    fn an_oom_run_holds_the_shadow_at_the_cap_until_it_ages_out() {
-        let mut c = cfg();
-        c.window = 4;
-        c.margin = 1.5;
-        let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::build";
-        for _ in 0..4 {
-            lim.record_run(k, "build", &report(1000, 100));
-        }
-        lim.record_run(
-            k,
-            "build",
-            &RunReport {
-                oom_runner: true,
-                ..report(1000, 100)
-            },
-        );
-        let v = class_view(&lim, k);
-        assert_eq!(
-            v.reserve_p75_runner_mib, v.runner_mib,
-            "an OOM is in the window"
-        );
-        // Four clean runs later it has aged out.
-        for _ in 0..4 {
-            lim.record_run(k, "build", &report(1000, 100));
-        }
-        let v = class_view(&lim, k);
-        assert_eq!(v.reserve_p75_runner_mib, 1500);
-    }
-
-    #[test]
-    fn the_view_carries_the_peak_window_and_censored_flags() {
-        let mut c = cfg();
-        c.window = 3;
-        let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::build";
-        lim.seed_censored(k, "build", (Some(900), false), (Some(100), false));
-        lim.seed_censored(k, "build", (Some(1000), true), (Some(110), false));
-        lim.seed_censored(k, "build", (Some(800), false), (Some(120), false));
-        let v = class_view(&lim, k);
-        assert_eq!(v.peaks_runner_mib, vec![900, 1000, 800]);
-        assert_eq!(v.peaks_dind_mib, vec![100, 110, 120]);
-        assert_eq!(v.censored_runner, vec![false, true, false]);
-        assert_eq!(v.censored_dind, vec![false, false, false]);
-        // The window bound is the limiter's own: the oldest sample ages out.
-        lim.seed_censored(k, "build", (Some(700), false), (Some(130), false));
-        let v = class_view(&lim, k);
-        assert_eq!(v.peaks_runner_mib, vec![1000, 800, 700]);
-        assert_eq!(v.censored_runner, vec![true, false, false]);
-        // A run with no dind sample adds to the runner's window only: the two
-        // windows are separate, each with its own flags.
-        lim.seed_censored(k, "build", (Some(600), true), (None, false));
-        let v = class_view(&lim, k);
-        assert_eq!(v.peaks_runner_mib, vec![800, 700, 600]);
-        assert_eq!(v.censored_runner, vec![false, false, true]);
-        assert_eq!(v.peaks_dind_mib, vec![110, 120, 130]);
-        assert_eq!(v.censored_dind, vec![false, false, false]);
-        // A class with no samples serves empty vectors.
-        let fresh = Limiter::new(cfg(), &HashMap::new());
-        fresh.seed_censored(k, "build", (None, false), (None, false));
-        let v = class_view(&fresh, k);
-        assert!(v.peaks_runner_mib.is_empty() && v.peaks_dind_mib.is_empty());
-        assert!(v.censored_runner.is_empty() && v.censored_dind.is_empty());
-    }
-
-    #[test]
-    fn a_restart_replays_the_censored_flag() {
-        let mut c = cfg();
-        c.window = 3;
-        c.margin = 1.5;
-        let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::build";
-        lim.seed_censored(k, "build", (Some(1000), false), (Some(100), false));
-        lim.seed_censored(k, "build", (Some(1000), true), (Some(100), false));
-        lim.seed_censored(k, "build", (Some(1000), false), (Some(100), false));
-        let v = class_view(&lim, k);
-        assert_eq!(
-            v.reserve_p75_runner_mib, v.runner_mib,
-            "a restart must not forget the OOM and drop straight to p75"
-        );
-    }
-
-    #[test]
-    fn a_class_pinned_from_config_shadows_its_pin_from_boot() {
-        let pins = HashMap::from([(
-            "owner/demo::1::build".to_string(),
-            container_limits(8000, 2000, 0.0),
-        )]);
-        let lim = Limiter::new(cfg(), &pins);
-        let v = class_view(&lim, "owner/demo::1::build");
-        assert_eq!(
-            (v.reserve_p75_runner_mib, v.reserve_p75_dind_mib),
-            (8000, 2000)
-        );
-        let res = lim.reservation_for("owner/demo::1::build", true);
-        assert_eq!((res.mib, res.shadow_mib), (10000, 10000));
-    }
-
-    #[test]
-    fn a_pinned_class_shadows_its_pin() {
-        let mut c = cfg();
-        c.window = 3;
-        let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::build";
-        for _ in 0..3 {
-            lim.record_run(k, "build", &report(1000, 100));
-        }
-        lim.pin(k, container_limits(8000, 2000, 0.0));
-        let v = class_view(&lim, k);
-        assert_eq!(
-            (v.reserve_p75_runner_mib, v.reserve_p75_dind_mib),
-            (8000, 2000)
-        );
-        lim.unpin(k);
-        let v = class_view(&lim, k);
-        assert!(v.reserve_p75_runner_mib <= v.runner_mib);
-    }
-
-    #[test]
-    fn the_view_counts_how_often_p75_would_have_tripped() {
-        let mut c = cfg();
-        c.window = 4;
-        c.margin = 1.0;
-        c.profiling_cap_mib = 16 * 1024;
-        let lim = Limiter::new(c, &HashMap::new());
-        let k = "owner/demo::1::visual";
-        // Fill the window: 3 × 1000 and one 9000. p75 = 1000 (rank 3), cap 9000.
-        for peak in [1000, 1000, 9000, 1000] {
-            lim.record_run(k, "visual", &report(peak, 100));
-        }
-        let v = class_view(&lim, k);
-        assert_eq!((v.runner_mib, v.reserve_p75_runner_mib), (9000, 1000));
-        let before = (v.p75_runs, v.p75_trips);
-        // Under the would-be reservation: judged, no trip.
-        lim.record_run(k, "visual", &report(900, 100));
-        let v = class_view(&lim, k);
-        assert_eq!((v.p75_runs, v.p75_trips), (before.0 + 1, before.1));
-        // Over it, though well under the cap: judged, and it would have tripped.
-        lim.record_run(k, "visual", &report(3000, 100));
-        let v = class_view(&lim, k);
-        assert_eq!((v.p75_runs, v.p75_trips), (before.0 + 2, before.1 + 1));
-        // The JSON carries the counters and fields additively.
+        assert_eq!(lim.snapshot().window, 7);
         let json = serde_json::to_value(lim.snapshot()).unwrap();
-        let class = &json["classes"][0];
-        for key in [
-            "reserve_p75_mib",
-            "reserve_p75_runner_mib",
-            "reserve_p75_dind_mib",
-            "p75_runs",
-            "p75_trips",
-        ] {
-            assert!(class.get(key).is_some(), "{key}");
-        }
-        assert!(json.get("reserved_p75_mib").is_some());
+        assert_eq!(json["window"], 7);
     }
 
     #[test]
-    fn a_class_still_at_its_cap_is_never_judged() {
+    fn the_state_view_names_the_shadow_totals() {
         let lim = Limiter::new(cfg(), &HashMap::new());
-        let k = "owner/demo::1::build";
-        // Window of 3 not yet full for the first runs: shadow == cap.
-        lim.record_run(k, "build", &report(1000, 100));
-        lim.record_run(k, "build", &report(5000, 100));
-        let v = class_view(&lim, k);
-        assert_eq!((v.p75_runs, v.p75_trips), (0, 0));
+        let json = serde_json::to_value(lim.snapshot()).unwrap();
+        for key in ["reserved_p75_mib", "reserved_p90_mib"] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_p90_shadow_total_leaves_with_its_job() {
+        let lim = Limiter::new(cfg(), &HashMap::new());
+        lim.set_vm_total_for_test(64 * 1024);
+        let guard = lim.adopt(Reservation {
+            mib: 3000,
+            shadow_mib: 1200,
+            shadow_p90_mib: 1300,
+            ..Default::default()
+        });
+        assert_eq!(lim.snapshot().reserved_p90_mib, 1300);
+        assert_eq!(lim.snapshot().reserved_mib, 3000);
+        drop(guard);
+        assert_eq!(lim.snapshot().reserved_p90_mib, 0);
     }
 
     /// The promise of step 1: admission debits exactly what it debited before, and
@@ -8587,6 +7377,7 @@ mod tests {
         let guard = lim.adopt(Reservation {
             mib: 3000,
             shadow_mib: 1200,
+            shadow_p90_mib: 1300,
             ..Default::default()
         });
         assert_eq!(lim.snapshot().reserved_p75_mib, 1200);
@@ -8723,6 +7514,7 @@ mod tests {
         let other = Reservation {
             mib: 12_000,
             shadow_mib: 12_000,
+            shadow_p90_mib: 12_000,
             ..Default::default()
         };
         // 12000 + the head's 1000 fits; under max the head would hold 9000.
@@ -8774,9 +7566,23 @@ mod tests {
         assert_eq!(readings.borrow().available_mib, Some(1537));
     }
 
+    #[test]
+    fn a_probe_failing_after_a_low_reading_trips_the_fallback_though_docker_answers() {
+        for docker_answers in [true, false] {
+            let (lim, _) = skewed(ReserveSetting::P75);
+            let now = now_ms();
+            lim.observe_probe("example-probe:1", probe_read(1000), now);
+            assert!(lim.take_reserve_events().is_empty());
+            let failed = probe_failed("cannot allocate memory", docker_answers);
+            lim.observe_probe("example-probe:1", failed, now + 8_000);
+            assert_eq!(lim.take_reserve_events().len(), 1, "{docker_answers}");
+            assert!(!lim.reserving_p75(now + 9_000));
+        }
+    }
+
     // §5 — the learner, under "p75" only.
 
-    fn host_killed_runner() -> RunReport {
+    pub(crate) fn host_killed_runner() -> RunReport {
         RunReport {
             oom_runner: true,
             runner_mem_events: Some(MemEvents {
@@ -8785,73 +7591,6 @@ mod tests {
             }),
             ..report(5000, 200)
         }
-    }
-
-    #[test]
-    fn under_max_a_host_oom_is_learned_exactly_as_today() {
-        let r = host_killed_runner();
-        let learned = learnable_under(ReserveMode::Max, &r).expect("learned");
-        assert!(learned.oom_runner, "still a censored OOM");
-        assert_eq!(learned.runner_peak_mib, Some(5000));
-    }
-
-    #[test]
-    fn under_p75_a_host_oom_is_kept_out_of_the_learner() {
-        assert!(learnable_under(ReserveMode::P75, &host_killed_runner()).is_none());
-        // A dind whose subtree saw a host kill, its own cap not breached.
-        let dind_host = RunReport {
-            dind_mem_events: Some(MemEvents {
-                oom: 0,
-                oom_kill: 2,
-            }),
-            ..report(1000, 900)
-        };
-        assert!(learnable_under(ReserveMode::P75, &dind_host).is_none());
-    }
-
-    #[test]
-    fn under_p75_a_raised_oom_stays_a_class_sample() {
-        // The runner's own cap: `oom` raised.
-        let breach = RunReport {
-            oom_runner: true,
-            runner_mem_events: Some(MemEvents {
-                oom: 1,
-                oom_kill: 1,
-            }),
-            ..report(5000, 200)
-        };
-        assert!(
-            learnable_under(ReserveMode::P75, &breach)
-                .unwrap()
-                .oom_runner
-        );
-        // No reading at all: an OOMKilled runner is a class OOM, as today.
-        let unread = RunReport {
-            oom_runner: true,
-            ..report(5000, 200)
-        };
-        assert!(
-            learnable_under(ReserveMode::P75, &unread)
-                .unwrap()
-                .oom_runner
-        );
-        // A host kill in the runner beside dind's own cap breach: dind is still
-        // learned as a censored OOM, the runner's truncated sample is dropped.
-        let both = RunReport {
-            oom_dind: true,
-            ..host_killed_runner()
-        };
-        let learned = learnable_under(ReserveMode::P75, &both).expect("dind's breach");
-        assert!(!learned.oom_runner && learned.oom_dind);
-        assert_eq!(learned.runner_peak_mib, None);
-        // A run with no OOM at all is untouched.
-        let plain = report(1000, 100);
-        assert_eq!(
-            learnable_under(ReserveMode::P75, &plain)
-                .unwrap()
-                .runner_peak_mib,
-            Some(1000)
-        );
     }
 
     #[test]
@@ -9002,6 +7741,62 @@ mod vm_admission_tests {
         assert_eq!(gate_of(l.vm_begin(None)), "macos_cap");
     }
 
+    /// #21: with no `[macos_vm] memory_mib`, a 32 GiB profile is charged 32 GiB.
+    #[test]
+    fn a_profile_larger_than_the_layout_is_charged_its_own_size() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        // A 64 GiB share (an 80 GiB machine keeping 16) beside a 16 GiB Linux VM.
+        l.set_machine_share(MachineShare {
+            keep_memory_gib: Some(16),
+            keep_cpus: Some(2),
+        });
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 80 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Normal),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        l.set_linux_vm_mib(16 * 1024);
+        let a = l
+            .vm_begin_sized(None, Some(32 * 1024))
+            .expect("32 GiB fits beside the Linux VM");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        assert_eq!(l.vm_view().macos_charged_mib, 32 * 1024);
+        // 16 + 32 held leaves 16: a second 32 GiB VM is refused on memory ...
+        assert_eq!(
+            gate_of(l.vm_begin_sized(None, Some(32 * 1024))),
+            "vm_memory"
+        );
+        // ... and a profile at or below the layout's figure is charged exactly it.
+        let b = l.vm_begin_sized(None, Some(4 * 1024)).expect("8 GiB fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(a);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(b);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
+        // No profile (a verification run): the layout's figure.
+        let _c = l.vm_begin(None).expect("fits");
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+    }
+
+    #[test]
+    fn an_adopted_vm_is_charged_its_profile_and_released_on_drop() {
+        let l = lim();
+        let known = l.vm_adopt_sized(Some(32 * 1024));
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 32 * 1024);
+        let unknown = l.vm_adopt_sized(None);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 40 * 1024);
+        drop(known);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 8 * 1024);
+        drop(unknown);
+        assert_eq!(l.snapshot().vm.macos_charged_mib, 0);
+    }
+
     #[test]
     fn an_adopted_vm_counts_against_the_cap_whatever_the_gates_say() {
         let l = lim();
@@ -9021,12 +7816,57 @@ mod vm_admission_tests {
         l.observe_wall(Judgement::Green);
         // One VM adoption holds (stopping, unmanaged or pre-instance): it is no
         // running job, but Apple's licence counts it.
-        let a = l.vm_begin_with_held(1, None).expect("one slot is left");
+        let a = l.vm_begin_reading(|| 1, None).expect("one slot is left");
         assert_eq!(l.snapshot().vm.macos_running, 1);
-        assert_eq!(gate_of(l.vm_begin_with_held(1, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 1, None)), "macos_cap");
         // The held VM stopped: its slot is back.
-        let _b = l.vm_begin_with_held(0, None).expect("the hold is gone");
+        let _b = l.vm_begin_reading(|| 0, None).expect("the hold is gone");
         drop(a);
+    }
+
+    #[test]
+    fn a_vm_moving_from_running_to_quarantined_is_never_counted_in_neither() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let quarantined = AtomicUsize::new(0);
+        let a = l.vm_begin(None).expect("first");
+        let _b = l.vm_begin(None).expect("second");
+        // The job's stop is unconfirmed: quarantined first, its run drops after.
+        quarantined.store(1, Ordering::SeqCst);
+        drop(a);
+        // The count is read with the limiter's lock held, so it cannot predate
+        // the drop it is combined with.
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            quarantined.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            gate_of(l.vm_begin_reading(read_under_lock, None)),
+            "macos_cap",
+            "one running and one quarantined fill the cap of two"
+        );
+        assert_eq!(l.snapshot().vm.macos_running, 1);
+    }
+
+    #[test]
+    fn the_vm_view_counts_held_vms_as_admission_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        let _a = l.vm_begin(None).expect("first");
+        let held = AtomicUsize::new(1);
+        let read_under_lock = || {
+            assert!(l.inner.try_lock().is_err(), "read outside `inner`");
+            held.load(Ordering::SeqCst)
+        };
+        let view = l.vm_view_reading(read_under_lock);
+        assert_eq!(view.refusal.map(|w| w.gate), Some("macos_cap".into()));
+        held.store(0, Ordering::SeqCst);
+        assert!(l
+            .vm_view_reading(|| held.load(Ordering::SeqCst))
+            .refusal
+            .is_none());
     }
 
     #[test]
@@ -9034,7 +7874,7 @@ mod vm_admission_tests {
         let l = lim();
         l.observe_wall(Judgement::Green);
         l.set_linux_vm_mib(8 * 1024);
-        assert_eq!(gate_of(l.vm_begin_with_held(2, None)), "macos_cap");
+        assert_eq!(gate_of(l.vm_begin_reading(|| 2, None)), "macos_cap");
     }
 
     #[test]
@@ -9045,6 +7885,55 @@ mod vm_admission_tests {
         l.set_linux_vm_mib(8 * 1024);
         let _a = l.vm_begin(None).expect("first");
         assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a lowered key does not free the share while the VM runs larger. The
+    /// share leaves 16 GiB, the key says 4, the running VM reads 12: a macOS VM
+    /// of 8 GiB is refused (12 + 8 > 16), though 4 + 8 would fit.
+    #[test]
+    fn a_lowered_linux_vm_size_is_charged_at_the_size_the_vm_runs_at() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(4 * 1024);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        let view = l.snapshot().vm;
+        assert_eq!(view.linux_vm_mib, 12 * 1024);
+        assert!(view.refusal.is_some_and(|r| r.gate == "vm_memory"));
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+    }
+
+    /// #81: a raised key charges the configured size; an unread `MemTotal`
+    /// charges the configured size; no held VM charges nothing.
+    #[test]
+    fn the_linux_vm_charge_follows_the_configured_size_when_it_is_larger_or_unread() {
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_linux_vm_mib(12 * 1024);
+        l.mem_total_mib.store(4 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_memory");
+        l.mem_total_mib.store(0, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 12 * 1024);
+        l.set_linux_vm_mib(0);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        assert_eq!(l.snapshot().vm.linux_vm_mib, 0);
+        assert!(l.vm_begin(None).is_ok());
+    }
+
+    /// #81: the Linux VM's `/api/state` row shows the figure the share charges.
+    #[test]
+    fn the_linux_vm_row_shows_the_charged_memory() {
+        let l = lim();
+        l.set_linux_vm_size(6, 4096);
+        l.set_linux_vm_mib(4096);
+        l.mem_total_mib.store(12 * 1024, Ordering::SeqCst);
+        l.observe_vms(&[vm_record(VmKind::Linux, 0, "linux-engine", 1_761_700_000)]);
+        let v = l.snapshot().vm;
+        assert_eq!(v.vms[0].memory_mib, Some(12 * 1024));
+        assert_eq!(
+            v.vms[0].memory_mib,
+            Some(u32::try_from(v.linux_vm_mib).unwrap())
+        );
     }
 
     #[test]
@@ -9082,12 +7971,27 @@ mod vm_admission_tests {
         drop(running);
     }
 
-    struct Probes(std::sync::Mutex<Vec<Result<(), String>>>);
+    struct Probes(std::sync::Mutex<Vec<Result<(), admit::ProbeFailure>>>);
 
     impl crate::vm::session::Handshake for Probes {
-        async fn reach(&self) -> Result<(), String> {
+        async fn reach(&self) -> Result<(), admit::ProbeFailure> {
             self.0.lock().unwrap().remove(0)
         }
+    }
+
+    /// Who is logged in, as the console users list would say.
+    struct Seen(admit::Presence);
+
+    impl crate::vm::session::SessionPresence for Seen {
+        async fn presence(&self) -> admit::Presence {
+            self.0.clone()
+        }
+    }
+
+    const NOBODY: Seen = Seen(admit::Presence::Absent);
+
+    fn other(why: &str) -> Result<(), admit::ProbeFailure> {
+        Err(admit::ProbeFailure::Other(why.into()))
     }
 
     /// ADR-0051's "no VM session" gate: absent until the record's session
@@ -9099,13 +8003,13 @@ mod vm_admission_tests {
         let l = lim();
         l.observe_wall(Judgement::Green);
         let probes = Probes(std::sync::Mutex::new(vec![
-            Err("ignored".into()),
-            Err("the supervisor's socket is not there".into()),
+            other("ignored"),
+            other("the supervisor's socket is not there"),
             Ok(()),
-            Err("connection refused".into()),
+            other("connection refused"),
         ]));
         // No session account recorded: no gate, and a probe changes nothing.
-        probe_once(&probes, &l).await;
+        probe_once(&probes, &NOBODY, 600, &l).await;
         assert_eq!(l.snapshot().vm.session, "not_required");
         let a = l
             .vm_begin(None)
@@ -9129,7 +8033,7 @@ mod vm_admission_tests {
             )
         );
 
-        probe_once(&probes, &l).await;
+        probe_once(&probes, &NOBODY, 600, &l).await;
         assert_eq!(gate_of(l.vm_begin(None)), "vm_session");
         let view = l.snapshot().vm;
         assert_eq!(view.session, "down");
@@ -9138,13 +8042,13 @@ mod vm_admission_tests {
             .unwrap()
             .ends_with("the supervisor's socket is not there"));
 
-        probe_once(&probes, &l).await;
+        probe_once(&probes, &NOBODY, 600, &l).await;
         assert_eq!(l.snapshot().vm.session, "up");
         let a = l.vm_begin(None).expect("the session answers");
 
         // Down again: the running job keeps its slot, new ones wait, and the
         // words still name the mode.
-        probe_once(&probes, &l).await;
+        probe_once(&probes, &NOBODY, 600, &l).await;
         assert_eq!(gate_of(l.vm_begin(None)), "vm_session");
         assert_eq!(l.snapshot().vm.macos_running, 1);
         assert!(l
@@ -9160,6 +8064,47 @@ mod vm_admission_tests {
         assert_eq!(gate_of(l.vm_begin(None)), "wall");
     }
 
+    /// #95: the session account is logged in and its supervisor's agent is
+    /// gone. Refused under the same gate, said as the agent's fault with the
+    /// command that brings it back, never the reboot mode's "unlock the disk";
+    /// and open again at the first probe that answers.
+    #[tokio::test]
+    async fn a_logged_in_session_with_its_agent_down_says_so() {
+        use crate::vm::session::probe_once;
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.require_vm_session(SessionMode::Unlock);
+        let probes = Probes(std::sync::Mutex::new(vec![
+            Err(admit::ProbeFailure::NoSocket),
+            Err(admit::ProbeFailure::NoSocket),
+            Ok(()),
+        ]));
+        let logged_in = Seen(admit::Presence::LoggedIn);
+
+        probe_once(&probes, &logged_in, 600, &l).await;
+        assert_eq!(gate_of(l.vm_begin(None)), "vm_session");
+        let view = l.snapshot().vm;
+        assert_eq!(view.session, "agent_down");
+        let detail = view.session_detail.unwrap();
+        assert!(detail.contains("launchctl bootstrap gui/600 "), "{detail}");
+        assert!(detail.contains("unsupervised"), "{detail}");
+        assert!(!detail.contains("unlock the disk"), "{detail}");
+        assert_eq!(view.refusal.map(|r| r.detail), Some(detail));
+
+        // The same failure with nobody logged in is the reboot mode's.
+        probe_once(&probes, &NOBODY, 600, &l).await;
+        let view = l.snapshot().vm;
+        assert_eq!(view.session, "down");
+        assert!(view
+            .session_detail
+            .unwrap()
+            .starts_with("unlock the disk as _faber_mac"));
+
+        probe_once(&probes, &logged_in, 600, &l).await;
+        assert_eq!(l.snapshot().vm.session, "up");
+        drop(l.vm_begin(None).expect("the agent is back"));
+    }
+
     /// The record names a session account this host lacks (a setup run that
     /// stopped after writing the record, or a removed account): faber neither
     /// connects nor says "log in", it says to re-run setup; once the account is
@@ -9173,7 +8118,7 @@ mod vm_admission_tests {
         l.require_vm_session(SessionMode::Manual);
         let probes = Probes(std::sync::Mutex::new(vec![Ok(())]));
 
-        probe_checked(&probes, account_check(600, None), &l).await;
+        probe_checked(&probes, &NOBODY, 600, account_check(600, None), &l).await;
         assert!(!account_trusted());
         assert_eq!(
             probes.0.lock().unwrap().len(),
@@ -9189,11 +8134,11 @@ mod vm_admission_tests {
         assert!(!detail.contains("log _faber_mac in"), "{detail}");
 
         // A uid the account no longer holds is refused the same way.
-        probe_checked(&probes, account_check(600, Some(601)), &l).await;
+        probe_checked(&probes, &NOBODY, 600, account_check(600, Some(601)), &l).await;
         assert_eq!(l.snapshot().vm.session, "no_account");
 
         // The account is there: the handshake decides.
-        probe_checked(&probes, account_check(600, Some(600)), &l).await;
+        probe_checked(&probes, &NOBODY, 600, account_check(600, Some(600)), &l).await;
         assert!(account_trusted());
         assert_eq!(l.snapshot().vm.session, "up");
         assert!(l.vm_begin(None).is_ok());
@@ -9233,6 +8178,7 @@ mod vm_admission_tests {
             claim: "c1".to_string().try_into().unwrap(),
             state: VmState::ProbeSent,
             stop_reason: None,
+            agent_violation: None,
             failed: None,
             started_unix: 1.try_into().unwrap(),
             disk_bytes: None,
@@ -9276,6 +8222,7 @@ mod vm_admission_tests {
             claim: claim.to_string().try_into().unwrap(),
             state: VmState::InService,
             stop_reason: None,
+            agent_violation: None,
             failed: None,
             started_unix: started.try_into().unwrap(),
             disk_bytes: None,
@@ -9438,9 +8385,9 @@ mod vm_admission_tests {
         );
         let (gate, text) = refusal(&l);
         assert_eq!(gate, "golden_image");
-        assert!(text.contains("(apple_id)"), "{text}");
-        assert!(text.contains("Apple ID is signed in"), "{text}");
-        assert!(text.contains("faber golden prepare --from img"), "{text}");
+        assert!(text.contains("(apple_id)"));
+        assert!(text.contains("Apple ID is signed in"));
+        assert!(text.contains("`faber golden prepare <new bundle dir> --from img`"));
         // Another image's pass does not open this one.
         l.observe_golden("other", Standing::Verified);
         assert!(l.vm_begin(Some("img")).is_err());
@@ -9572,6 +8519,32 @@ mod vm_admission_tests {
         // The floor of one job in total: the first runs, the second parks.
         let _a = l.vm_begin(None).expect("floor of one");
         assert!(matches!(l.vm_begin(None), Err(Wait::Machine(_))));
+    }
+
+    #[test]
+    fn a_macos_vm_job_still_parks_while_a_light_extra_runs() {
+        // ADR-0021, amendment of 2026-11-28: extras are Docker-only, and a VM
+        // still needs nothing running, extras included.
+        let l = lim();
+        l.observe_wall(Judgement::Green);
+        l.set_vm_total_for_test(1 << 20);
+        l.set_light_extras(true);
+        l.set_machine_for_test(
+            Some(MachineReading {
+                mem_mib: 32 * 1024,
+                cpus: 10,
+                pressure: Some(PressureLevel::Critical),
+                swap_used_mib: Some(0),
+                ..MachineReading::default()
+            }),
+            now_ms(),
+        );
+        let heavy = l.try_admit_guard(8 * 1024).expect("the floor");
+        let _extra = l.try_admit_guard(512).expect("an extra");
+        let parked = |w| matches!(w, Err(Wait::Machine(_) | Wait::MachineVm { .. }));
+        assert!(parked(l.vm_begin(None)));
+        drop(heavy);
+        assert!(parked(l.vm_begin(None)));
     }
 
     #[test]

@@ -121,6 +121,32 @@ pub fn unstated_warning(profile: &str, image: &str) -> String {
     )
 }
 
+/// Whether `image` is one of the images faber starts without `--pull=never` (the
+/// dind sidecar, the probes) and sits in a Docker Hub user namespace, so Docker
+/// itself pulls it from whoever holds that namespace. `[host]
+/// pull_unqualified_images` does not govern these pulls, so only `Some(true)`,
+/// the operator's stated acceptance, silences it.
+pub fn docker_pull_risk(image: &str, setting: Option<bool>) -> bool {
+    setting != Some(true) && origin(image) == Origin::HubUser
+}
+
+/// The line boot logs and the dashboard shows for [`docker_pull_risk`]. `what`
+/// names the setting (`dind_image`, `probe_image`) and `owner` the thing that
+/// runs it (`profile linux`, `the autolimit probes`).
+pub fn docker_pull_warning(owner: &str, what: &str, image: &str, setting: Option<bool>) -> String {
+    let ns = image.trim().split('/').next().unwrap_or_default();
+    let note = if setting == Some(false) {
+        " [host] pull_unqualified_images = false does not stop this pull, which Docker makes itself."
+    } else {
+        ""
+    };
+    format!(
+        "{owner}: {what} {image} names no registry host, so Docker pulls it from Docker Hub's \
+         {ns:?} namespace when it is absent, which may be someone else's image.{note} Prefix it \
+         with its registry (ghcr.io/…, or localhost/… for a local-only tag), or pin it by digest"
+    )
+}
+
 /// A profile whose image is confirmed missing: absent locally, and a pull could
 /// not bring it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +442,31 @@ mod tests {
         let w = unstated_warning("docker", "owner/my-runner:1");
         assert!(w.contains("\"owner\" namespace"), "{w}");
         assert!(w.contains("pull_unqualified_images"), "{w}");
+    }
+
+    #[test]
+    fn docker_pulled_images_warn_unless_the_key_is_true() {
+        for (img, setting, risk) in [
+            ("owner/dind:27", None, true),
+            ("owner/dind:27", Some(false), true),
+            ("owner/dind:27", Some(true), false),
+            ("docker:dind", None, false),
+            ("docker.io/owner/dind:27", None, false),
+            ("ghcr.io/owner/dind:27", Some(false), false),
+            ("owner/dind@sha256:abc", None, false),
+        ] {
+            assert_eq!(docker_pull_risk(img, setting), risk, "{img} {setting:?}");
+        }
+        let off = docker_pull_warning("profile docker", "dind_image", "owner/dind:27", Some(false));
+        assert!(off.contains("\"owner\" namespace"), "{off}");
+        assert!(off.contains("does not stop this pull"), "{off}");
+        assert!(off.contains("Prefix it with its registry"), "{off}");
+        let unstated = docker_pull_warning("the probes", "probe_image", "owner/bb", None);
+        assert!(!unstated.contains("does not stop"), "{unstated}");
+        assert!(
+            unstated.contains("Prefix it with its registry"),
+            "{unstated}"
+        );
     }
 
     #[test]

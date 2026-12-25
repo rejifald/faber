@@ -186,7 +186,7 @@ menu-bar app                                  ! 1 warning
                                        faber-app-aarch64-apple-darwin.tar.gz in the launcher's
                                        directory. Re-run setup with the release's assets in one
                                        directory, or, for a source build, with its app archive
-                                       beside the launcher (docs/manual-update.md)
+                                       beside the launcher (guide/manual-update.md)
 
 Linux VM image                                ok 1
   ok         /var/db/faber/images/linux/disk.raw

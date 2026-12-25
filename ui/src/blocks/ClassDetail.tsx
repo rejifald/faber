@@ -1,8 +1,9 @@
 import { X } from 'lucide-react';
 import { useState } from 'react';
 import { Button, Field, IconButton, Input, PeakHistogram, RunStrip, StatusBadge } from '../kit';
-import { gibText, idleLine, peakText, pinRequest, type ClassView } from '../dashboard/memory';
+import { gibText, idleLine, peakText, pinRequest, reservationNote, reservationValue, type ClassView, type Reservation } from '../dashboard/memory';
 import { fmtAgo } from '../popover/format';
+import { KeyValueList } from './KeyValueList';
 import { StatTile } from './StatTile';
 
 export interface ClassDetailProps {
@@ -23,11 +24,28 @@ export interface ClassDetailProps {
 const Heading = ({ children }: { children: string }) => <h3 className="text-caption font-semibold text-muted">{children}</h3>;
 
 /**
+ * What each `[autolimit] reserve` mode would debit for the class (max, p75, p90), each with how
+ * often runs outgrew it. A percentile the cap holds reads "= cap" with why, never as learned.
+ */
+function Reservations({ items }: { items: Reservation[] }) {
+  return (
+    <div className="flex flex-col gap-sm">
+      <Heading>What each reserve mode would debit</Heading>
+      <KeyValueList
+        mono="both"
+        items={items.map((r) => ({ key: r.mode, label: r.mode, value: reservationValue(r), note: r.inForce ? `Debited now, ${reservationNote(r)}` : reservationNote(r) }))}
+      />
+    </div>
+  );
+}
+
+/**
  * Memory's side panel for the selected class: its caps and measured peak, why the cap is what it
- * is, how its peaks spread and how the last runs went, and a form to pin its caps.
+ * is, what each reserve mode would debit and how often runs outgrew it, how its peaks spread and
+ * how the last runs went, and a form to pin its caps.
  *
  * @useWhen Memory has a class selected. Not a general detail view: it reads one class's view model.
- * @states learned, pinned, warned, bimodal, still learning, saving a pin, pin failed
+ * @states learned, reservations measured, pinned, warned, bimodal, still learning, saving a pin, pin failed
  */
 export function ClassDetail({ cls, onClose, onPin, onUnpin, pending = false, error }: ClassDetailProps) {
   const [runner, setRunner] = useState(gibText(cls.runnerMib));
@@ -98,6 +116,8 @@ export function ClassDetail({ cls, onClose, onPin, onUnpin, pending = false, err
           note={cls.pinned ? 'set by a person' : 'Not pinned: set one below'}
         />
       </div>
+
+      <Reservations items={cls.reservations} />
 
       {cls.explanation.length > 0 && (
         <div className="flex flex-col gap-sm rounded-md bg-surface-2 px-lg py-md text-small text-fg">

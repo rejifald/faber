@@ -162,6 +162,133 @@ impl SessionMode {
     }
 }
 
+/// Why the session supervisor's handshake failed, as far as the probe can tell
+/// (#95). The socket is the agent's: it binds it when launchd starts it and
+/// removes it when it exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// The socket is not there: the agent is not loaded (or not started yet).
+    NoSocket,
+    /// The socket is there and nothing answers on it (refused, the handshake
+    /// timed out, or closed): the agent is loaded but not serving, or it died
+    /// without removing its socket. The client's words.
+    NotServing(String),
+    /// Anything else, in the client's words: another uid holds the socket, or
+    /// the supervisor speaks another protocol. A setup matter.
+    Other(String),
+}
+
+impl ProbeFailure {
+    /// Which failure the client's `why` is, given whether the socket file is
+    /// missing (`Some(true)`), present (`Some(false)`) or could not be checked
+    /// (`None`). `unreachable` is whether the client never got a handshake
+    /// through (its `Unreachable` error). Pure.
+    pub fn classify(socket_missing: Option<bool>, unreachable: bool, why: String) -> Self {
+        match (socket_missing, unreachable) {
+            (Some(true), _) => ProbeFailure::NoSocket,
+            (_, true) => ProbeFailure::NotServing(why),
+            (_, false) => ProbeFailure::Other(why),
+        }
+    }
+
+    /// The failure as a clause: what is wrong with the supervisor.
+    pub fn sentence(&self) -> String {
+        match self {
+            ProbeFailure::NoSocket => {
+                "its socket is missing, so its agent is not loaded".to_string()
+            }
+            ProbeFailure::NotServing(why) => format!(
+                "its socket is there but nothing answers on it ({why}), so its agent is loaded \
+                 and not serving"
+            ),
+            ProbeFailure::Other(why) => why.clone(),
+        }
+    }
+}
+
+/// Whether the session account has a GUI session now, as the console users
+/// list says (utmpx, read without root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    LoggedIn,
+    Absent,
+    /// The list could not be read; why.
+    Unknown(String),
+}
+
+/// What the session is, given its reboot `mode`, the probe's result, whether
+/// the account is logged in, and its uid. Pure (#95): a failed probe with the
+/// account logged in is the agent's fault, not a missing session, and is told
+/// apart, since the reboot-mode action ("unlock the disk…") does nothing then.
+pub fn session_state(
+    mode: SessionMode,
+    probe: Result<(), ProbeFailure>,
+    presence: Presence,
+    uid: u32,
+) -> VmSession {
+    let Err(probe) = probe else {
+        return VmSession::Up;
+    };
+    match presence {
+        Presence::LoggedIn => VmSession::AgentDown { uid, probe },
+        Presence::Absent => VmSession::Down {
+            mode,
+            why: probe.sentence(),
+        },
+        Presence::Unknown(about) => VmSession::Down {
+            mode,
+            why: format!(
+                "{}; whether {} is logged in is not known ({about})",
+                probe.sentence(),
+                crate::platform::layout::FABER_MAC_ACCOUNT
+            ),
+        },
+    }
+}
+
+/// The session after a VM start found its supervisor gone (`why`), given the
+/// session as the last probe left it. Pure. A session last seen with its agent
+/// down stays so (the account is still logged in, and the reboot-mode words
+/// would be wrong again, #95); any other closes as a down session until the
+/// next probe, which asks who is logged in, says which.
+pub fn session_lost(before: &VmSession, mode: SessionMode, why: String) -> VmSession {
+    match before {
+        VmSession::AgentDown { .. } => before.clone(),
+        _ => VmSession::Down { mode, why },
+    }
+}
+
+/// What the operator runs to bring a logged-in session's agent back. Pure.
+pub fn agent_action(uid: u32, probe: &ProbeFailure) -> String {
+    let label = crate::platform::service::SESSION_AGENT_LABEL;
+    match probe {
+        ProbeFailure::NoSocket => format!(
+            "run `sudo launchctl bootstrap gui/{uid} {}`, or `sudo faber setup`",
+            crate::setup::session::agent_path().display()
+        ),
+        // A socket an agent that died left behind looks the same: launchd no
+        // longer has the service then, and kickstart fails where bootstrap works.
+        ProbeFailure::NotServing(_) => format!(
+            "run `sudo launchctl kickstart -k gui/{uid}/{label}` (if launchd no longer has \
+             it, `sudo launchctl bootstrap gui/{uid} {}`), or `sudo faber setup`",
+            crate::setup::session::agent_path().display()
+        ),
+        ProbeFailure::Other(_) => "run `sudo faber setup`".to_string(),
+    }
+}
+
+/// The whole sentence for a logged-in session whose agent does not answer:
+/// what is wrong, what to run, and that a VM may be running unsupervised.
+pub fn agent_down_detail(uid: u32, probe: &ProbeFailure) -> String {
+    format!(
+        "{} is logged in, but its VM supervisor does not answer: {}; {}. A macOS VM it was \
+         running may still run, unsupervised, until it is back, and is swept then",
+        crate::platform::layout::FABER_MAC_ACCOUNT,
+        probe.sentence(),
+        agent_action(uid, probe)
+    )
+}
+
 /// Whether the macOS VM session's supervisor answers (ADR-0051), as the
 /// session probe last found it ([`crate::vm::session`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -173,8 +300,12 @@ pub enum VmSession {
     Unprobed(SessionMode),
     /// Its supervisor answered the last handshake.
     Up,
-    /// It did not; `why` is the client's error.
+    /// It did not, and the account is not logged in (or that is not known):
+    /// the session itself is down. `why` says how the probe failed.
     Down { mode: SessionMode, why: String },
+    /// It did not, and the account is logged in: its LaunchAgent is not loaded
+    /// or not serving (#95). Bringing the session back would change nothing.
+    AgentDown { uid: u32, probe: ProbeFailure },
     /// The recorded account does not resolve to `_faber_mac` (never made, or
     /// removed, or another uid): faber does not connect, and setup is the fix.
     NoAccount(String),
@@ -185,14 +316,28 @@ impl VmSession {
         matches!(self, VmSession::NotRequired | VmSession::Up)
     }
 
-    /// `"not_required"`, `"unprobed"`, `"up"` or `"down"`, for `/api/state`.
+    /// `"not_required"`, `"unprobed"`, `"up"`, `"down"`, `"agent_down"` or
+    /// `"no_account"`, for `/api/state`.
     pub fn as_str(&self) -> &'static str {
         match self {
             VmSession::NotRequired => "not_required",
             VmSession::Unprobed(_) => "unprobed",
             VmSession::Up => "up",
             VmSession::Down { .. } => "down",
+            VmSession::AgentDown { .. } => "agent_down",
             VmSession::NoAccount(_) => "no_account",
+        }
+    }
+
+    /// What `/api/state` says of it: what is wrong and what to do, `None`
+    /// while it admits.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            VmSession::NoAccount(why) => Some(why.clone()),
+            VmSession::Unprobed(mode) => Some(format!("not probed yet: {}", mode.action())),
+            VmSession::Down { mode, why } => Some(format!("{}: {why}", mode.action())),
+            VmSession::AgentDown { uid, probe } => Some(agent_down_detail(*uid, probe)),
+            VmSession::NotRequired | VmSession::Up => None,
         }
     }
 }
@@ -208,6 +353,12 @@ pub enum VmRefusal {
     NoVmSession {
         mode: SessionMode,
         why: Option<String>,
+    },
+    /// The session account is logged in and its supervisor agent does not
+    /// answer (#95).
+    SessionAgentDown {
+        uid: u32,
+        probe: ProbeFailure,
     },
     /// The job's golden image has not passed verification on this host
     /// (ADR-0049 §7), or one is running.
@@ -229,6 +380,9 @@ pub enum VmRefusal {
         need_mib: u64,
         held_mib: u64,
         linux_mib: u64,
+        /// The Linux VM's configured size, below `linux_mib` when the running VM
+        /// still holds an older, larger one (#81).
+        linux_configured_mib: u64,
         left_mib: u64,
     },
 }
@@ -269,6 +423,9 @@ impl VmRefusal {
                         .unwrap_or_default()
                 ),
             ),
+            VmRefusal::SessionAgentDown { uid, probe } => {
+                ("vm_session", agent_down_detail(*uid, probe))
+            }
             VmRefusal::ImageUnverified { image, standing } => (
                 "golden_image",
                 standing
@@ -288,19 +445,45 @@ impl VmRefusal {
                 need_mib,
                 held_mib,
                 linux_mib,
+                linux_configured_mib,
                 left_mib,
             } => (
                 "vm_memory",
                 format!(
                     "a macOS VM needs {} GiB, and the share leaves {} GiB, of which the Linux \
-                     VM holds {} GiB and running macOS VMs {} GiB",
+                     VM holds {} GiB and running macOS VMs {} GiB: lower [linux_vm] \
+                     memory_mib, host.keep_memory_gib or the macOS VM size{}",
                     fmt_gib(*need_mib),
                     fmt_gib(*left_mib),
                     fmt_gib(*linux_mib),
-                    fmt_gib(*held_mib)
+                    fmt_gib(*held_mib),
+                    if linux_mib > linux_configured_mib {
+                        format!(
+                            ". The Linux VM still runs at {} GiB, above the {} GiB configured, \
+                             until it restarts (drain faber, then faber engine stop as _faber)",
+                            fmt_gib(*linux_mib),
+                            fmt_gib(*linux_configured_mib)
+                        )
+                    } else {
+                        ", then restart the Linux VM (drain faber, then faber engine stop \
+                         as _faber) if you lowered its size"
+                            .to_string()
+                    }
                 ),
             ),
         }
+    }
+}
+
+/// What the share charges for the Linux VM while one is held: the larger of the
+/// configured size and the `MemTotal` the running VM reads (`running_mib`, 0 when
+/// unread), because the VM takes a new size only when it next starts (#81). Zero
+/// when no VM is held (`configured_mib` 0).
+pub fn linux_vm_charge_mib(configured_mib: u64, running_mib: u64) -> u64 {
+    if configured_mib == 0 {
+        0
+    } else {
+        configured_mib.max(running_mib)
     }
 }
 
@@ -331,7 +514,21 @@ pub struct MacosInput<'a> {
     /// The long-lived Linux VM's memory, reserved inside the share. Zero while
     /// Docker Desktop's VM serves Docker: it is outside the share.
     pub linux_vm_mib: u64,
+    /// The size `[linux_vm] memory_mib` asks for: `linux_vm_mib` unless the
+    /// running VM still holds a larger one (#81). Zero with no VM held.
+    pub linux_vm_configured_mib: u64,
+    /// What the running macOS VMs are charged against the share, in total: the
+    /// sum of their own charges, which differ when profiles do (#21).
+    pub macos_charged_mib: u64,
+    /// What the VM asking is charged ([`vm_charge_mib`]).
     pub vm_mib: u64,
+}
+
+/// What one macOS VM is charged against the machine share (#21): its profile's
+/// `memory_mib` or the layout's per-VM figure, whichever is larger. A VM with no
+/// profile (a verification run) or a smaller one is charged the layout's figure.
+pub fn vm_charge_mib(layout_mib: u64, profile_mib: Option<u64>) -> u64 {
+    profile_mib.map_or(layout_mib, |p| p.max(layout_mib))
 }
 
 /// May one more macOS VM job start?
@@ -356,6 +553,12 @@ pub fn decide_macos(i: &MacosInput) -> Result<(), VmRefusal> {
                 why: Some(why.clone()),
             })
         }
+        VmSession::AgentDown { uid, probe } => {
+            return Err(VmRefusal::SessionAgentDown {
+                uid: *uid,
+                probe: probe.clone(),
+            })
+        }
         VmSession::NoAccount(why) => return Err(VmRefusal::NoSessionAccount(why.clone())),
     }
     if let Some((image, standing)) = i.image {
@@ -376,13 +579,14 @@ pub fn decide_macos(i: &MacosInput) -> Result<(), VmRefusal> {
     let Some(left_mib) = i.share_left_mib else {
         return Err(VmRefusal::ShareUndeclared);
     };
-    let held_mib = (i.macos_running as u64).saturating_mul(i.vm_mib);
+    let held_mib = i.macos_charged_mib;
     let used = held_mib.saturating_add(i.linux_vm_mib);
     if used.saturating_add(i.vm_mib) > left_mib {
         return Err(VmRefusal::Memory {
             need_mib: i.vm_mib,
             held_mib,
             linux_mib: i.linux_vm_mib,
+            linux_configured_mib: i.linux_vm_configured_mib,
             left_mib,
         });
     }
@@ -415,6 +619,8 @@ mod tests {
             macos_cap: MACOS_VM_CAP,
             share_left_mib: Some(32 * GIB),
             linux_vm_mib: 16 * GIB,
+            linux_vm_configured_mib: 16 * GIB,
+            macos_charged_mib: 0,
             vm_mib: MACOS_VM_MIB,
         }
     }
@@ -464,6 +670,167 @@ mod tests {
         let red = WallGate::Red("pf is off".into());
         let mut i = input(&red);
         i.session = VmSession::Unprobed(SessionMode::Manual);
+        assert!(matches!(decide_macos(&i), Err(VmRefusal::Wall(_))));
+    }
+
+    /// #95: which failure a probe is. A missing socket means the agent is not
+    /// loaded, whatever the client said; a socket nobody answers on means it is
+    /// loaded and not serving; the rest is the client's own words.
+    #[test]
+    fn a_probe_failure_is_classified_by_the_socket_then_the_error() {
+        let why = || "the VM supervisor is not reachable: connecting: entity not found".to_string();
+        assert_eq!(
+            ProbeFailure::classify(Some(true), true, why()),
+            ProbeFailure::NoSocket
+        );
+        assert_eq!(
+            ProbeFailure::classify(Some(true), false, why()),
+            ProbeFailure::NoSocket,
+            "no socket is no socket, whatever the client said"
+        );
+        for missing in [Some(false), None] {
+            assert_eq!(
+                ProbeFailure::classify(missing, true, "the handshake timed out".into()),
+                ProbeFailure::NotServing("the handshake timed out".into())
+            );
+            assert_eq!(
+                ProbeFailure::classify(missing, false, "speaks protocol 9".into()),
+                ProbeFailure::Other("speaks protocol 9".into())
+            );
+        }
+        assert!(ProbeFailure::NoSocket
+            .sentence()
+            .contains("socket is missing, so its agent is not loaded"));
+        let refused = ProbeFailure::NotServing("connecting: connection refused".into()).sentence();
+        assert!(
+            refused.contains("(connecting: connection refused)"),
+            "{refused}"
+        );
+        assert!(refused.contains("loaded and not serving"), "{refused}");
+    }
+
+    /// #95: the state of the session for every combination the probe can see.
+    #[test]
+    fn the_session_state_tells_a_down_agent_from_a_missing_session() {
+        let m = SessionMode::Unlock;
+        for presence in [
+            Presence::LoggedIn,
+            Presence::Absent,
+            Presence::Unknown("x".into()),
+        ] {
+            assert_eq!(
+                session_state(m, Ok(()), presence.clone(), 600),
+                VmSession::Up,
+                "{presence:?}"
+            );
+        }
+        // Logged in: the agent's fault, whatever the reboot mode says.
+        assert_eq!(
+            session_state(m, Err(ProbeFailure::NoSocket), Presence::LoggedIn, 600),
+            VmSession::AgentDown {
+                uid: 600,
+                probe: ProbeFailure::NoSocket
+            }
+        );
+        // Not logged in: the reboot mode's action, with how the probe failed.
+        let down = session_state(m, Err(ProbeFailure::NoSocket), Presence::Absent, 600);
+        assert_eq!(down.as_str(), "down");
+        let detail = down.detail().unwrap();
+        assert!(
+            detail.starts_with("unlock the disk as _faber_mac"),
+            "{detail}"
+        );
+        assert!(detail.contains("socket is missing"), "{detail}");
+        // Not known: the reboot mode's words too, saying it is not known.
+        let unknown = session_state(
+            m,
+            Err(ProbeFailure::NotServing("timed out".into())),
+            Presence::Unknown("who: did not finish".into()),
+            600,
+        );
+        assert_eq!(unknown.as_str(), "down");
+        let detail = unknown.detail().unwrap();
+        assert!(
+            detail.contains("is not known (who: did not finish)"),
+            "{detail}"
+        );
+    }
+
+    /// #95: a VM start that finds the supervisor gone keeps an agent-down
+    /// session as it is, rather than putting back the reboot mode's words.
+    #[test]
+    fn a_lost_supervisor_keeps_an_agent_down_session() {
+        let agent = VmSession::AgentDown {
+            uid: 600,
+            probe: ProbeFailure::NoSocket,
+        };
+        let m = SessionMode::Unlock;
+        assert_eq!(session_lost(&agent, m, "lost".into()), agent);
+        for before in [VmSession::Up, VmSession::Unprobed(m)] {
+            assert_eq!(
+                session_lost(&before, m, "lost".into()),
+                VmSession::Down {
+                    mode: m,
+                    why: "lost".into()
+                }
+            );
+        }
+    }
+
+    /// #95: a logged-in session whose agent is down is refused under the same
+    /// gate, in words that name the right command, never the reboot mode's.
+    #[test]
+    fn a_down_agent_refuses_with_the_command_that_brings_it_back() {
+        let w = WallGate::Open;
+        let mut i = input(&w);
+        i.session = VmSession::AgentDown {
+            uid: 600,
+            probe: ProbeFailure::NoSocket,
+        };
+        assert!(!i.session.admits());
+        assert_eq!(i.session.as_str(), "agent_down");
+        let (gate, detail) = decide_macos(&i).unwrap_err().describe();
+        assert_eq!(gate, "vm_session");
+        assert!(detail.starts_with("_faber_mac is logged in"), "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "`sudo launchctl bootstrap gui/600 {}`",
+                crate::setup::session::agent_path().display()
+            )),
+            "{detail}"
+        );
+        assert!(detail.contains("unsupervised"), "{detail}");
+        assert!(!detail.contains("unlock the disk"), "{detail}");
+        assert_eq!(i.session.detail(), Some(detail));
+
+        // Loaded and not serving: bootstrap would fail ("already loaded").
+        i.session = VmSession::AgentDown {
+            uid: 600,
+            probe: ProbeFailure::NotServing("the handshake timed out".into()),
+        };
+        let (_, detail) = decide_macos(&i).unwrap_err().describe();
+        assert!(
+            detail.contains(
+                "`sudo launchctl kickstart -k gui/600/io.github.rejifald.faber.mac-vm-supervisor`"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("if launchd no longer has it, `sudo launchctl bootstrap gui/600 "),
+            "a socket left behind by a dead agent: {detail}"
+        );
+
+        // Something else (a wrong peer, another protocol): setup.
+        let other = agent_action(600, &ProbeFailure::Other("held by uid 0".into()));
+        assert_eq!(other, "run `sudo faber setup`");
+
+        // Still behind the wall.
+        let red = WallGate::Red("pf is off".into());
+        let mut i = input(&red);
+        i.session = VmSession::AgentDown {
+            uid: 600,
+            probe: ProbeFailure::NoSocket,
+        };
         assert!(matches!(decide_macos(&i), Err(VmRefusal::Wall(_))));
     }
 
@@ -613,6 +980,7 @@ mod tests {
         let w = WallGate::Open;
         let mut i = input(&w);
         i.macos_running = 1;
+        i.macos_charged_mib = 8 * GIB;
         assert_eq!(decide_macos(&i), Ok(()));
         i.share_left_mib = Some(32 * GIB - 1);
         assert!(matches!(
@@ -621,6 +989,77 @@ mod tests {
                 held_mib, linux_mib, ..
             }) if held_mib == 8 * GIB && linux_mib == 16 * GIB
         ));
+    }
+
+    /// #81: the charge is the larger of the configured size and what the running
+    /// VM reads; none while no VM is held, the configured size while unread.
+    #[test]
+    fn the_linux_vm_charge_is_the_larger_of_configured_and_running() {
+        assert_eq!(linux_vm_charge_mib(28 * GIB, 36 * GIB), 36 * GIB);
+        assert_eq!(linux_vm_charge_mib(36 * GIB, 28 * GIB), 36 * GIB);
+        assert_eq!(linux_vm_charge_mib(28 * GIB, 0), 28 * GIB);
+        assert_eq!(linux_vm_charge_mib(0, 36 * GIB), 0);
+    }
+
+    /// #81: the refusal says the restart, and when the VM still runs larger.
+    #[test]
+    fn the_vm_memory_refusal_names_the_restart() {
+        let refusal = |linux_mib, linux_configured_mib| VmRefusal::Memory {
+            need_mib: 8 * GIB,
+            held_mib: 0,
+            linux_mib,
+            linux_configured_mib,
+            left_mib: 40 * GIB,
+        };
+        let (gate, detail) = refusal(36 * GIB, 28 * GIB).describe();
+        assert_eq!(gate, "vm_memory");
+        assert!(
+            detail.contains("lower [linux_vm] memory_mib"),
+            "unexpected refusal text"
+        );
+        assert!(
+            detail.contains("still runs at 36 GiB, above the 28 GiB configured, until it restarts"),
+            "unexpected refusal text"
+        );
+        assert!(
+            detail.contains("faber engine stop"),
+            "unexpected refusal text"
+        );
+        let (_, detail) = refusal(36 * GIB, 36 * GIB).describe();
+        assert!(!detail.contains("still runs at"), "unexpected refusal text");
+        assert!(
+            detail.contains("restart the Linux VM"),
+            "unexpected refusal text"
+        );
+    }
+
+    /// #21: the charges of the VMs running add up, whatever size each is.
+    #[test]
+    fn running_vms_of_different_sizes_sum_their_own_charges() {
+        // A share of 64 GiB beside a 16 GiB Linux VM leaves 48 for macOS.
+        let w = WallGate::Open;
+        let mut i = input(&w);
+        i.share_left_mib = Some(64 * GIB);
+        i.macos_running = 2;
+        i.macos_cap = 3;
+        // A 32 GiB and an 8 GiB VM: 40 held, so another 8 fits exactly.
+        i.macos_charged_mib = 32 * GIB + 8 * GIB;
+        assert_eq!(decide_macos(&i), Ok(()));
+        // Two times the layout figure would read 16 and admit a 16 GiB one.
+        i.vm_mib = 16 * GIB;
+        assert!(matches!(
+            decide_macos(&i),
+            Err(VmRefusal::Memory { held_mib, need_mib, .. })
+                if held_mib == 40 * GIB && need_mib == 16 * GIB
+        ));
+    }
+
+    #[test]
+    fn a_vm_is_charged_the_larger_of_its_profile_and_the_layout() {
+        assert_eq!(vm_charge_mib(8 * GIB, None), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(4 * GIB)), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(8 * GIB)), 8 * GIB);
+        assert_eq!(vm_charge_mib(8 * GIB, Some(32 * GIB)), 32 * GIB);
     }
 
     #[test]

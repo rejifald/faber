@@ -25,6 +25,8 @@ export interface BudgetRailProps {
   parked: number;
   /** The autolimiter's safety margin, the factor learned caps are multiplied by; shown as `margin 1.15`. */
   safetyMargin?: number;
+  /** What the running jobs would hold under the other reserve modes, beside the reserved figure: `p75 9.5`. */
+  alternatives?: Array<{ mode: string; mib: number }>;
 }
 
 /** Width of the gap between segments, in px (SVG user units). */
@@ -39,7 +41,7 @@ const MERGE_BELOW = 0.01;
  * one "N more" segment.
  *
  * @useWhen the dashboard Overview shows who is using the memory budget. For the Limits strip's four-part bar use MemoryBar.
- * @states default, no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
+ * @states default, with alternatives (Memory: what p75 and p90 would hold, beside the reserved figure), no jobs (rail is free and reserve, legend omits jobs), over budget (free absent, reserved figure amber), many jobs (legend wraps, tiny jobs merge into "N more")
  */
 export function BudgetRail({
   budgetMib,
@@ -48,6 +50,7 @@ export function BudgetRail({
   admitted,
   parked,
   safetyMargin,
+  alternatives = [],
 }: BudgetRailProps) {
   const mask = useId();
   const reservedMib = jobs.reduce((s, j) => s + j.mib, 0);
@@ -138,6 +141,12 @@ export function BudgetRail({
             reserved
             <Pipe />
             <span className="font-mono tabular-nums">{pct} %</span>
+            {alternatives.map((a) => (
+              <span key={a.mode}>
+                <Pipe />
+                {a.mode} would hold <span className="font-mono tabular-nums">{gib(a.mib)}</span>
+              </span>
+            ))}
           </span>
         </p>
         <p className="flex items-baseline gap-lg text-small text-muted">

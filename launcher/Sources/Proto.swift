@@ -10,8 +10,9 @@ import Foundation
 
 /// The one faber-supervisor protocol version this build speaks. There is no negotiation.
 /// Version 3 added the stop reason `runner_exited_without_job`; version 4 added `start.disk_bytes`
-/// and a Linux record's `disk_bytes` / `disk_allocated_bytes` (ADR-0061 §4).
-let supervisorProtocol = 4
+/// and a Linux record's `disk_bytes` / `disk_allocated_bytes` (ADR-0061 §4); version 5 added an
+/// `agent_error` record's `agent_violation` (rejifald/faber#83).
+let supervisorProtocol = 5
 /// The most claims or records any list carries.
 let maxList = 16
 /// The latest timestamp a record carries, in seconds: the year 2100.
@@ -207,6 +208,9 @@ struct VmRecord: Equatable, Sendable {
     var state: VmState
     /// Present exactly when `state` is `stopped`.
     var stopReason: StopReason?
+    /// How the guest agent broke its protocol (v5): only with `agent_error`, and optional even
+    /// then. The launcher's own closed set, never a guest's word.
+    var agentViolation: AgentViolation? = nil
     /// Present exactly when `state` is `verified`, and only for macOS: the failed checks' codes.
     var failed: [CheckCode]? = nil
     var startedUnix: UInt64
@@ -216,12 +220,14 @@ struct VmRecord: Equatable, Sendable {
     var diskAllocatedBytes: UInt64? = nil
 
     init(slot: Int, kind: VmKind, claim: String, state: VmState, stopReason: StopReason?,
-         failed: [CheckCode]? = nil, startedUnix: UInt64, disk: (bytes: UInt64, allocated: UInt64)? = nil) {
+         agentViolation: AgentViolation? = nil, failed: [CheckCode]? = nil, startedUnix: UInt64,
+         disk: (bytes: UInt64, allocated: UInt64)? = nil) {
         self.slot = slot
         self.kind = kind
         self.claim = claim
         self.state = state
         self.stopReason = stopReason
+        self.agentViolation = agentViolation
         self.failed = failed
         self.startedUnix = startedUnix
         diskBytes = disk?.bytes
@@ -248,6 +254,7 @@ extension VmRecord {
     func validate() throws {
         guard (0...15).contains(slot), isClaim(claim), startedUnix <= maxUnix else { throw ProtoError.invalid("vm") }
         guard (state == .stopped) == (stopReason != nil) else { throw ProtoError.invalid("vm: stop_reason") }
+        guard agentViolation == nil || stopReason == .agentError else { throw ProtoError.invalid("vm: agent_violation") }
         guard (state == .verified) == (failed != nil) else { throw ProtoError.invalid("vm: failed") }
         if let failed { guard kind == .macos, isCheckList(failed) else { throw ProtoError.invalid("vm: failed") } }
         guard (diskBytes == nil) == (diskAllocatedBytes == nil) else { throw ProtoError.invalid("vm: disk fields") }
@@ -265,6 +272,7 @@ extension VmRecord {
         w.field("claim", claim)
         w.field("state", state.rawValue)
         if let stopReason { w.field("stop_reason", stopReason.rawValue) }
+        if let agentViolation { w.field("agent_violation", agentViolation.rawValue) }
         if let failed {
             w.raw(",")
             w.key("failed")

@@ -9,9 +9,10 @@
 //!    definition moved aside. On a set-up host whose daemon binary or service
 //!    definition changes, the SYSTEM daemon is drained and stopped instead.
 //! 3. **Swap.** The daemon copy (the one it replaces kept aside), migrated or
-//!    seeded config and state, the log files, the config checked by the CLI
-//!    copy running `check-config` as `_faber`, and the setup record, written
-//!    last.
+//!    seeded config and state, a migrated `overrides.json` rid of the tuning
+//!    sized for the old VM by the CLI copy running `drop-vm-tuning` as
+//!    `_faber` (#33), the log files, the config checked by the CLI copy
+//!    running `check-config` as `_faber`, and the setup record, written last.
 //! 4. **Start.** The service definition installed and started, and the
 //!    daemon's API answering on loopback. Only then is the replaced daemon
 //!    binary deleted.
@@ -42,8 +43,9 @@ use super::plan::{
 };
 use super::tools::{self, Cmd, Runner, Tool};
 use super::{api_answers, system_socket, SetupOpts};
+use crate::config;
 use crate::control::Fallback;
-use crate::platform::layout::{Os, FABER_ACCOUNT, FABER_VM_ACCOUNT};
+use crate::platform::layout::{Os, SystemLayout, FABER_ACCOUNT, FABER_VM_ACCOUNT};
 use crate::platform::record::{self, MigratedFile, MigratedFrom};
 use crate::platform::service::{self, launchd, systemd};
 
@@ -693,11 +695,19 @@ async fn stop_swap_start(c: &Ctx<'_>, runner: &mut dyn Runner, p: &mut Progress)
     let mut files = Vec::new();
     let mut source = None;
     let mut config_written = false;
+    let mut overrides_migrated = false;
     for st in c.steps {
         if let Some(Action::Migrate(item)) = &st.action {
             files.push(migrate_one(c, item, p)?);
             source = Some(item.account.clone());
             config_written |= item.kind == FileKind::Config;
+            overrides_migrated |= item.kind == FileKind::Overrides;
+        }
+    }
+    if overrides_migrated {
+        let report = drop_vm_tuning(&c.s.layout, c.faber, c.faber_operator())?;
+        for line in report.lines() {
+            println!("  {line}");
         }
     }
     if c.has(&Action::SeedConfig) {
@@ -815,27 +825,99 @@ fn seed_config(c: &Ctx<'_>, p: &mut Progress) -> Result<()> {
     Ok(())
 }
 
-/// The root-owned CLI copy checks the config as `_faber`, in a session of its
-/// own and with its output piped ([`tools::run_as`]): root never parses the
-/// config, and nothing the check prints reaches the terminal unsanitized.
+/// A faber subcommand root's setup runs through the root-owned CLI copy as
+/// one of faber's accounts, in a session of its own and with its output piped
+/// ([`tools::run_as`]): root never parses a file `_faber` can write, so the
+/// subcommand reads it instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FaberRun {
+    args: Vec<std::ffi::OsString>,
+    account: Account,
+}
+
+impl FaberRun {
+    fn run(&self, layout: &SystemLayout) -> Result<tools::Output> {
+        let args: Vec<&OsStr> = self.args.iter().map(|a| a.as_os_str()).collect();
+        tools::run_as(
+            &layout.cli_bin,
+            &args,
+            None,
+            Some(self.account),
+            &layout.state_dir,
+            Duration::from_secs(60),
+        )
+    }
+}
+
+/// `check-config` on the SYSTEM config, as `_faber`.
+fn check_config_run(layout: &SystemLayout, faber: Account) -> FaberRun {
+    FaberRun {
+        args: vec![
+            "check-config".into(),
+            "--config".into(),
+            layout.config_path().into_os_string(),
+            // As for the source config's check in `probe` (ADR-0050).
+            "--color".into(),
+            "never".into(),
+        ],
+        account: faber,
+    }
+}
+
+/// The rewrite that drops the VM-sized tuning from the migrated
+/// `overrides.json`, as `_faber` (#33).
+fn drop_vm_tuning_run(layout: &SystemLayout, faber: Account) -> FaberRun {
+    FaberRun {
+        args: config::drop_vm_tuning_args(&FileKind::Overrides.dest(layout)),
+        account: faber,
+    }
+}
+
+/// Drop the tuning sized for the per-user install's VM from the migrated
+/// `overrides.json` (#33). The CLI copy rewrites it as `_faber`, since root
+/// never parses what it copies; root then gives the new file the copy's owner
+/// and mode through the directory's descriptor, and removes what a failed
+/// rewrite left beside it. A failure fails setup, whose rollback removes the
+/// copy. Returns what the rewrite printed, sanitized.
+fn drop_vm_tuning(layout: &SystemLayout, faber: Account, owner: Account) -> Result<String> {
+    let dest = FileKind::Overrides.dest(layout);
+    let (parent, name) = fsx::split(&dest)?;
+    let dir =
+        fsx::open_leaf_dir(parent).with_context(|| format!("opening {}", parent.display()))?;
+    let failed = match drop_vm_tuning_run(layout, faber).run(layout) {
+        Ok(out) if out.success => {
+            dir.fix_file(name, owner, 0o640, &[faber.uid])
+                .with_context(|| format!("preparing {}", dest.display()))?;
+            return Ok(out.sanitized(4000));
+        }
+        Ok(out) => anyhow!(
+            "{} could not drop its VM-sized tuning, run as {FABER_ACCOUNT}:\n{}",
+            dest.display(),
+            out.sanitized(4000)
+        ),
+        Err(e) => e.context(format!(
+            "running {} as {FABER_ACCOUNT}",
+            config::DROP_VM_TUNING_COMMAND
+        )),
+    };
+    // A rewrite killed half-way leaves its temporary file behind: remove it,
+    // so nothing half written stays.
+    match dir.unlink(&config::vm_tuning_tmp_name(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(failed.context(format!("removing its temporary file failed too: {e}")))
+        }
+        _ => Err(failed),
+    }
+}
+
+/// The root-owned CLI copy checks the config as `_faber` ([`FaberRun`]): root
+/// never parses the config, and nothing the check prints reaches the terminal
+/// unsanitized.
 fn validate_config(c: &Ctx<'_>) -> Result<()> {
     let config = c.s.layout.config_path();
-    let out = tools::run_as(
-        &c.s.layout.cli_bin,
-        &[
-            OsStr::new("check-config"),
-            OsStr::new("--config"),
-            config.as_os_str(),
-            // As for the source config's check in `probe` (ADR-0050).
-            OsStr::new("--color"),
-            OsStr::new("never"),
-        ],
-        None,
-        Some(c.faber),
-        &c.s.layout.state_dir,
-        Duration::from_secs(60),
-    )
-    .with_context(|| format!("running check-config as {FABER_ACCOUNT}"))?;
+    let out = check_config_run(&c.s.layout, c.faber)
+        .run(&c.s.layout)
+        .with_context(|| format!("running check-config as {FABER_ACCOUNT}"))?;
     if !out.success {
         bail!(
             "{} does not pass `faber check-config` run as {FABER_ACCOUNT}:\n{}",
@@ -1296,5 +1378,81 @@ mod tests {
             .unwrap()
             .file_type()
             .is_file());
+    }
+
+    /// A SYSTEM layout whose state directory is the scratch directory, and
+    /// whose CLI copy is a script there printing its arguments and then
+    /// running `body`.
+    fn scratch_layout(s: &Scratch, body: &str) -> SystemLayout {
+        use std::os::unix::fs::PermissionsExt;
+        let mut layout = SystemLayout::for_os(Os::MacOs);
+        layout.state_dir = s.0.clone();
+        layout.cli_bin = s.path("faber");
+        std::fs::write(&layout.cli_bin, format!("#!/bin/sh\necho \"$@\"\n{body}\n")).unwrap();
+        std::fs::set_permissions(&layout.cli_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        layout
+    }
+
+    /// #33: root's copy of a migrated `overrides.json` stays opaque. What
+    /// rewrites it is the CLI copy, run as `_faber` with the argv the hidden
+    /// subcommand parses, exactly as the config is checked.
+    #[test]
+    fn the_overrides_rewrite_runs_as_faber_like_the_config_check() {
+        let layout = SystemLayout::for_os(Os::MacOs);
+        let faber = Account { uid: 451, gid: 451 };
+        let check = check_config_run(&layout, faber);
+        let rewrite = drop_vm_tuning_run(&layout, faber);
+        assert_eq!((check.account, rewrite.account), (faber, faber));
+        assert_eq!(
+            rewrite.args,
+            config::drop_vm_tuning_args(&layout.overrides_path())
+        );
+        assert_eq!(rewrite.args[0], config::DROP_VM_TUNING_COMMAND);
+        assert_eq!(check.args[0], "check-config");
+        assert_eq!(check.args[2], layout.config_path().into_os_string());
+    }
+
+    /// #33: a rewrite that succeeds is reported, and the file it wrote gets
+    /// the copy's owner and mode back.
+    #[test]
+    fn a_successful_overrides_rewrite_is_reported_and_owned_like_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new("drop-vm-ok");
+        let owner = me(&s);
+        let layout = scratch_layout(&s, "echo \"$3: dropped reserve_mib = 40960\"");
+        let dest = layout.overrides_path();
+        std::fs::write(&dest, b"{}").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let said = drop_vm_tuning(&layout, owner, owner).unwrap();
+        assert!(
+            said.contains(&format!("drop-vm-tuning --overrides {}", dest.display())),
+            "{said}"
+        );
+        assert!(said.contains("dropped reserve_mib = 40960"), "{said}");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o640);
+    }
+
+    /// #33: a rewrite that fails fails setup, as a failed config check does,
+    /// and the temporary file a rewrite killed half-way left is removed.
+    #[test]
+    fn a_failed_overrides_rewrite_fails_setup_and_leaves_no_partial_file() {
+        let s = Scratch::new("drop-vm-fail");
+        let owner = me(&s);
+        let layout = scratch_layout(
+            &s,
+            "printf 'half a fi' > \"$3.rewrite\"\necho boom >&2\nexit 1",
+        );
+        let dest = layout.overrides_path();
+        std::fs::write(&dest, b"{\"reserve_mib\": 40960}").unwrap();
+        let err = drop_vm_tuning(&layout, owner, owner).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("could not drop its VM-sized tuning"),
+            "{text}"
+        );
+        assert!(text.contains("boom"), "{text}");
+        assert!(!s.path("overrides.json.rewrite").exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{\"reserve_mib\": 40960}");
     }
 }

@@ -27,10 +27,12 @@ pub fn now_ms() -> u64 {
 /// `"freeze"` (the critical disk floor or the memory freeze
 /// freezing or thawing a running job — see [`Record::freeze`]), `"reserve"` (the
 /// ADR-0033 p75 fallback tripping or re-arming — see [`Record::reserve`]), `"mint"` (the
-/// name of a runner faber is about to register — see [`Record::mint`]), `"control"`
+/// name of a runner faber is about to register — see [`Record::mint`]), `"job_start"`
+/// (a job got past its job-started hook — see [`Record::job_start`]), `"control"`
 /// (a trust-widening settings change through the control API, allowed or refused —
 /// see [`Record::control`]), `"grant"` (a change to the VM wall's grants, made
-/// as root — see [`Record::grant`]), or `"waste"` (a claim found likely wasted —
+/// as root — see [`Record::grant`]), `"machine"` (the machine's pressure level
+/// changing, or a swap hold starting or ending — see [`Record::machine`]), or `"waste"` (a claim found likely wasted —
 /// see [`Record::waste`]). Fields not relevant to a kind are omitted.
 ///
 /// Every field is optional but `ts_ms` / `kind` / `repo` / `job_id`, so build one
@@ -44,6 +46,11 @@ pub struct Record {
     pub repo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
+    /// GitHub's attempt number of `run_id` (`job_start` records only): with
+    /// the run, what a delivered allow was for. Not `attempt`, which counts
+    /// faber's own provision attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
     pub job_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
@@ -74,8 +81,8 @@ pub struct Record {
     pub class: Option<String>,
     /// Human job label (`repo · workflow · job`) — on an `outcome`, the class the
     /// sample belongs to (so the dashboard can name it after a restart); on a
-    /// `decision`, the job the verdict was about. Same shape either way, so one
-    /// grep finds a job's whole story.
+    /// `decision`, the job the verdict was about; on a `mint`, the job the runner
+    /// was minted for. Same shape every time, so one grep finds a job's whole story.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Observed runner-container memory peak (MiB).
@@ -84,6 +91,15 @@ pub struct Record {
     /// Observed dind-container memory peak (MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_peak_dind_mib: Option<u64>,
+    /// The runner cgroup's own `memory.peak` (MiB), page cache included
+    /// (`outcome` records only; rejifald/faber#57). Measurement beside
+    /// `mem_peak_runner_mib`, which stays the sampled `docker stats` peak the
+    /// learner reads. Omitted when the file was never readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_runner_mib: Option<u64>,
+    /// The dind cgroup's `memory.peak` (MiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_cgroup_peak_dind_mib: Option<u64>,
     /// Whether *either* container was OOM-killed (a censored peak → force-bump).
     ///
     /// Kept as-is now that `oom_runner`/`oom_dind` record the two separately: it is
@@ -265,6 +281,17 @@ pub struct Record {
     /// checkpoint how much has accrued since).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub armed_ms: Option<u64>,
+    /// The machine's memory demand in MiB (`machine` lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demand_mib: Option<u64>,
+    /// The swap-out rate now, MiB per minute over the last minute (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_rate_mib_per_min: Option<u64>,
+    /// The highest swap-out rate since the previous `machine` line (`machine`
+    /// lines only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapout_peak_mib_per_min: Option<u64>,
     /// How the caller reached the control API: `socket` or `session` (`control`
     /// lines only; ADR-0028).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,6 +322,12 @@ pub struct Record {
     /// only; ADR-0046 §9). Absent when it had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// `true` on the `outcome` of a runner faber stopped at job start without
+    /// ever finding which job GitHub had handed it (#103). `job_id` is then only
+    /// the job it was minted for, which ran on another runner: the line names
+    /// the runner, and no job ran on it that faber knows of. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_unknown: Option<bool>,
     /// Where the run's time and resources went (`outcome` records only;
     /// ADR-0056). Flattened, so each of its fields is a field of the line.
     #[serde(flatten)]
@@ -318,6 +351,7 @@ impl Record {
             kind,
             repo: repo.to_string(),
             run_id: None,
+            run_attempt: None,
             job_id,
             event: None,
             actor: None,
@@ -330,6 +364,8 @@ impl Record {
             label: None,
             mem_peak_runner_mib: None,
             mem_peak_dind_mib: None,
+            mem_cgroup_peak_runner_mib: None,
+            mem_cgroup_peak_dind_mib: None,
             oom: None,
             oom_runner: None,
             oom_dind: None,
@@ -359,6 +395,9 @@ impl Record {
             cooloff_ms: None,
             until_ms: None,
             armed_ms: None,
+            demand_mib: None,
+            swapout_rate_mib_per_min: None,
+            swapout_peak_mib_per_min: None,
             caller: None,
             caller_class: None,
             uid: None,
@@ -367,6 +406,7 @@ impl Record {
             to: None,
             port: None,
             services: None,
+            job_unknown: None,
             footprint: Default::default(),
         }
     }
@@ -505,6 +545,23 @@ impl Record {
         }
     }
 
+    /// Build a `machine` record (ADR-0021, observe phase): the pressure level
+    /// changed (`action` is `pressure`, `reason` the level entered), or a swap hold
+    /// started or ended (`action` is `swap`, `reason` `started` or `ended`). It
+    /// carries the machine's demand and the swap-out rate now and at its highest
+    /// since the previous `machine` line, so a host's own log can choose
+    /// thresholds. Written only on a change, never every tick.
+    pub fn machine(event: &crate::machine::MachineEvent) -> Self {
+        Self {
+            action: Some(event.action.to_string()),
+            reason: Some(event.reason.to_string()),
+            demand_mib: event.demand_mib,
+            swapout_rate_mib_per_min: event.swapout_rate_mib_per_min,
+            swapout_peak_mib_per_min: event.swapout_peak_mib_per_min,
+            ..Self::new("machine", "", 0)
+        }
+    }
+
     /// Build a `host_oom` record (ADR-0033 §5): a container's cgroup counters showed
     /// a process killed (`oom_kill` rose) with no memory limit in its subtree
     /// breached (`oom` did not), so the kill came from the VM-wide OOM killer, not
@@ -535,7 +592,9 @@ impl Record {
     }
 
     /// Build a `mint` record: faber chose `runner` as the name of the runner it is
-    /// about to register on `repo` for `job_id`, under `profile`.
+    /// about to register on `repo` for `job_id`, under `profile`. `label` is that
+    /// job's, which is how a later process knows the workflow's name: a container
+    /// carries only its id, and a macOS VM not even that.
     ///
     /// Written before the runner registers, by the process that mints it, so a
     /// later process can tell this host's own runners from any other (#105). A
@@ -550,11 +609,46 @@ impl Record {
     /// binary and config). ADR-0026's VMs close it on a set-up host: none shares a
     /// host folder (`checkWall`, in `launcher/Sources/Wall.swift`, refuses any
     /// directory-sharing device), so no guest can write to this log through one.
-    pub fn mint(repo: &str, job_id: u64, runner: &str, profile: &str) -> Self {
+    pub fn mint(repo: &str, job_id: u64, runner: &str, profile: &str, label: &str) -> Self {
         Self {
+            label: Some(label.to_string()),
             runner: Some(runner.to_string()),
             profile: Some(profile.to_string()),
             ..Self::new(MINT, repo, job_id)
+        }
+    }
+
+    /// Build a `job_start` record (ADR-0059 §2): the job on `runner` got past
+    /// its job-started hook while faber watched. `action` is how
+    /// ([`crate::job_start::Passed::word`]): `allowed` or
+    /// `allowed_under_record`, when faber delivered an allow for `run` (a run
+    /// id and its attempt) to the hook it saw waiting, the second for a trust
+    /// refusal let through because the host records; or `unverified`, when
+    /// the hook left at its own deadline under an allow outcome. `job_id` and
+    /// `verdict` are the job faber judged and what the gate said of it; `0`
+    /// and absent when it judged none.
+    ///
+    /// Written by the process that watched the hook, because that watch does
+    /// not outlive it. A later process adopts the runner mid-job (ADR-0011)
+    /// and finds its worker running with no hook waiting, which is also all it
+    /// could see of a job whose hook never ran. This line is what tells the
+    /// two apart, and like a `mint` line it is faber's own: see
+    /// [`Record::mint`] for what that rests on.
+    pub fn job_start(
+        repo: &str,
+        job_id: u64,
+        runner: &str,
+        action: &str,
+        run: Option<(u64, u64)>,
+        verdict: Option<String>,
+    ) -> Self {
+        Self {
+            runner: Some(runner.to_string()),
+            action: Some(action.to_string()),
+            run_id: run.map(|(id, _)| id),
+            run_attempt: run.map(|(_, attempt)| attempt),
+            verdict,
+            ..Self::new(JOB_START, repo, job_id)
         }
     }
 }
@@ -651,6 +745,9 @@ pub const HOST_OOM: &str = "host_oom";
 /// The `kind` of a [`Record::mint`] line.
 pub const MINT: &str = "mint";
 
+/// The `kind` of a [`Record::job_start`] line.
+pub const JOB_START: &str = "job_start";
+
 /// One replayed `outcome` record carrying autolimiter learning data. Rebuilt into
 /// the per-class rolling windows on startup so caps survive a restart.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -684,6 +781,12 @@ pub struct OutcomeReplay {
     pub oom_runner: Option<bool>,
     #[serde(default)]
     pub oom_dind: Option<bool>,
+    /// The memory limit each container ran under, so a censored sample replays
+    /// bumped from it as the live run learned it. Absent on older lines.
+    #[serde(default)]
+    pub mem_limit_runner_mib: Option<u64>,
+    #[serde(default)]
+    pub mem_limit_dind_mib: Option<u64>,
     /// The CPU learning inputs (ADR-0019). Absent on lines older than the fields.
     #[serde(default)]
     pub cpu_peak_runner_mcpu: Option<u64>,
@@ -752,6 +855,8 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
@@ -801,6 +906,16 @@ pub struct Entry {
     pub armed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// See [`Record::job_unknown`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_unknown: Option<bool>,
+}
+
+impl Entry {
+    /// The job that ran on an `outcome` line's runner.
+    pub fn ran(&self) -> crate::attribution::RanJob {
+        crate::attribution::RanJob::from_line(self.job_id, self.executed_job_id, self.job_unknown)
+    }
 }
 
 /// A tolerant view of any audit line, for replay filtering.
@@ -827,6 +942,10 @@ struct RawLine {
     oom_runner: Option<bool>,
     #[serde(default)]
     oom_dind: Option<bool>,
+    #[serde(default)]
+    mem_limit_runner_mib: Option<u64>,
+    #[serde(default)]
+    mem_limit_dind_mib: Option<u64>,
     #[serde(default)]
     cpu_peak_runner_mcpu: Option<u64>,
     #[serde(default)]
@@ -957,6 +1076,8 @@ impl Audit {
                     oom: r.oom,
                     oom_runner: r.oom_runner,
                     oom_dind: r.oom_dind,
+                    mem_limit_runner_mib: r.mem_limit_runner_mib,
+                    mem_limit_dind_mib: r.mem_limit_dind_mib,
                     cpu_peak_runner_mcpu: r.cpu_peak_runner_mcpu,
                     cpu_peak_dind_mcpu: r.cpu_peak_dind_mcpu,
                     cpu_throttled_runner: r.cpu_throttled_runner,
@@ -1415,6 +1536,70 @@ mod tests {
         assert_eq!(replayed.len(), 1, "only the learned outcome is replayed");
         assert_eq!(replayed[0].class, "o/r::1::build");
         assert_eq!(replayed[0].mem_peak_runner_mib, Some(900));
+    }
+
+    #[tokio::test]
+    async fn the_cgroup_peak_rides_the_outcome_line_and_old_lines_replay() {
+        let dir = TempDir::new();
+        let audit = Audit::at(dir.path.join("audit.jsonl"));
+        let read = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            mem_cgroup_peak_runner_mib: Some(1_400),
+            mem_cgroup_peak_dind_mib: Some(60),
+            ..rec(1)
+        };
+        // Neither file readable: the keys are absent, not null or zero.
+        let unread = Record {
+            kind: "outcome",
+            class: Some("o/r::1::build".to_string()),
+            mem_peak_runner_mib: Some(900),
+            ..rec(2)
+        };
+        for r in [&read, &unread] {
+            audit.append(r).await.expect("append");
+        }
+        let text = std::fs::read_to_string(&audit.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("\"mem_cgroup_peak_runner_mib\":1400"));
+        assert!(lines[0].contains("\"mem_cgroup_peak_dind_mib\":60"));
+        assert!(!lines[1].contains("mem_cgroup_peak"));
+
+        // A line written before the fields existed still replays, learner fields intact.
+        let old = r#"{"ts_ms":1,"kind":"outcome","job_id":3,"class":"o/r::1::build","mem_peak_runner_mib":700}"#;
+        std::fs::write(&audit.path, format!("{old}\n{}\n", lines[0])).unwrap();
+        let replayed = audit.replay_outcomes();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].mem_peak_runner_mib, Some(700));
+        assert_eq!(replayed[1].mem_peak_runner_mib, Some(900));
+    }
+
+    #[test]
+    fn replay_reads_the_limit_each_container_ran_under() {
+        // The limit a censored sample is bumped from; a line older than the field
+        // replays without one.
+        let dir = TempDir::new();
+        let audit = Audit::at(dir.path.join("audit.jsonl"));
+        let new = r#"{"ts_ms":2,"kind":"outcome","job_id":4,"class":"o/r::1::build","mem_peak_runner_mib":500,"oom_runner":true,"mem_limit_runner_mib":512,"mem_limit_dind_mib":256}"#;
+        let old = r#"{"ts_ms":1,"kind":"outcome","job_id":3,"class":"o/r::1::build","mem_peak_runner_mib":500,"oom_runner":true}"#;
+        std::fs::write(&audit.path, format!("{old}\n{new}\n")).unwrap();
+        let replayed = audit.replay_outcomes();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(
+            (
+                replayed[0].mem_limit_runner_mib,
+                replayed[0].mem_limit_dind_mib
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            (
+                replayed[1].mem_limit_runner_mib,
+                replayed[1].mem_limit_dind_mib
+            ),
+            (Some(512), Some(256))
+        );
     }
 
     #[tokio::test]

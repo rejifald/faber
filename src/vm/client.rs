@@ -270,6 +270,11 @@ impl SupervisorClient {
         }
     }
 
+    /// The socket this client connects to.
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.endpoint.path
+    }
+
     /// The supervisor version the last successful handshake reported.
     pub fn supervisor_version(&self) -> Option<SupervisorVersion> {
         self.seen.lock().unwrap().clone()
@@ -803,6 +808,7 @@ mod tests {
             claim: claim(claim_id),
             state,
             stop_reason: None,
+            agent_violation: None,
             failed: None,
             started_unix: 1_760_700_000u64.try_into().unwrap(),
             disk_bytes: None,

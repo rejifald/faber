@@ -334,6 +334,11 @@ impl UStep {
                 use super::session::{list_crypto_users, update_preboot, SessionUndo, KCPASSWORD};
                 use crate::platform::layout::FABER_MAC_ACCOUNT;
                 match undo {
+                    SessionUndo::StopWatcher { uid } => format!(
+                        "stop        {FABER_MAC_ACCOUNT}'s agent watcher, before its agent \
+                         (launchctl bootout gui/{uid}/{})",
+                        crate::platform::service::SESSION_WATCH_LABEL
+                    ),
                     SessionUndo::Logout { uid } => format!(
                         "log out     {FABER_MAC_ACCOUNT}'s login session (launchctl bootout \
                          gui/{uid})"
@@ -717,6 +722,8 @@ fn session_steps(
     let ours = session_account(s);
     if let Some(Ok(uid)) = ours {
         if s.session_up {
+            // The watcher first, or it loads the agent again within a minute.
+            steps.push(UStep::Session(SessionUndo::StopWatcher { uid }));
             steps.push(UStep::Session(SessionUndo::Logout { uid }));
         }
     }
@@ -1372,8 +1379,18 @@ pub async fn execute(
                 super::session::apply::undo(undo, &u.layout, runner)?;
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = undo;
-                    println!("  skipped (macOS only): {}", step.render(u.os));
+                    // A fixed label, not the plan's line: that one carries the
+                    // account's uid or its crypto-user UUID.
+                    use super::session::SessionUndo;
+                    let what = match undo {
+                        SessionUndo::StopWatcher { .. } => "stop the agent watcher",
+                        SessionUndo::Logout { .. } => "log out the login session",
+                        SessionUndo::AutoLoginOff => "turn off auto-login",
+                        SessionUndo::RestoreShowOther => "restore the login window setting",
+                        SessionUndo::UpdatePreboot => "update the FileVault screen's users",
+                        SessionUndo::CheckCryptoUser { .. } => "verify the disk's crypto users",
+                    };
+                    println!("  skipped (macOS only): {what}");
                 }
             }
             UStep::Leave(why) => println!("  left alone: {why}"),
@@ -2355,6 +2372,7 @@ mod tests {
                 .position(|s| s == want)
                 .unwrap_or_else(|| panic!("{want:?} missing: {steps:#?}"))
         };
+        let watcher = at(&UStep::Session(SessionUndo::StopWatcher { uid: 600 }));
         let logout = at(&UStep::Session(SessionUndo::Logout { uid: 600 }));
         let autologin = at(&UStep::Session(SessionUndo::AutoLoginOff));
         let other = at(&UStep::Session(SessionUndo::RestoreShowOther));
@@ -2369,6 +2387,14 @@ mod tests {
         ));
         let etc = at(&UStep::RemoveEtcDir(u.layout.etc_dir.clone()));
         let faber = at(&UStep::DeleteUser(FABER_ACCOUNT.into()));
+        assert!(
+            watcher < logout,
+            "the watcher goes before the agent, or it resurrects it"
+        );
+        assert!(
+            watcher < home,
+            "the watcher is stopped before its plist goes"
+        );
         assert!(logout < autologin && autologin < other && other < home);
         assert!(other < etc, "the kept setting lives in /etc/faber");
         assert!(home < etc && etc < user, "files before accounts");

@@ -22,7 +22,7 @@ hold is `Σ(per-job memory) ≤ budget`; **concurrency becomes emergent**, not a
   over-committed and uncapped (the existing manual `cpus` knob remains available
   as an optional latency-smoother, but the autolimiter never sets or gates on it).
 
-  **Superseded by [ADR-0019](adrs/0019-cpu-is-a-deadline-resource.md).** That
+  **Superseded by [ADR-0019](../docs/adrs/0019-cpu-is-a-deadline-resource.md).** That
   held at the VM's first size, where memory alone already bounded concurrency
   to a few heavy jobs. Grown to about twice the memory but barely more cores,
   memory admits enough jobs that every one of them still sizing its worker pool
@@ -157,7 +157,7 @@ The residual is a class this repo has *never* had queued within `COHORT_TTL` —
 brand-new job name, or one dormant longer than a week. Sizing can't cover that one,
 so the mismatch log line names the shortfall explicitly instead of leaving an
 unexplained OOM in the job log, and the retry sweep re-runs the job on faber's own
-record of the kill ([ADR-0003](adrs/0003-auto-retry-faber-caused-failures.md)) — the
+record of the kill ([ADR-0003](../docs/adrs/0003-auto-retry-faber-caused-failures.md)) — the
 annotation GitHub publishes for it does not say "memory", and may not exist at all,
 which is why faber no longer reads it.
 
@@ -171,7 +171,8 @@ to meet the job** across runs:
 - **Margin** — cap = observed peak × `margin` (~1.4), so "a bit heavier than usual"
   is already inside.
 - **Learning** — the cap tracks the job's own recent history (below).
-- **Force-bump** — an actual OOM immediately raises that class's cap.
+- **Force-bump** — an actual OOM immediately raises that class's cap, to the
+  profiling ceiling at once when it was killed below it.
 
 The trade accepted: a job that spikes above its learned cap on a single anomalous
 run dies that run (then the cap adjusts) — a contained, predictable failure bought
@@ -206,8 +207,20 @@ kill, an idle reclaim, or an infra failure.
 
 ### Cap update rule — rolling window, raise-fast/lower-slow
 
-Read `memory.peak` (cgroup v2) at teardown of **every** job, not just profiling
-runs. `cap = rolling-max(last ~20 peaks for this class) × margin`.
+Sample each job's memory peak, **every** job, not just profiling runs: the
+largest `docker stats` reading taken each `STATS_POLL` while it ran, which
+excludes inactive page cache. `cap = rolling-max(last ~20 peaks for this class)
+× margin`. The learner reads that sampled peak alone.
+
+`docker stats` shows current usage, so a spike between two polls is missed and
+the sampled peak is a lower bound. The cgroup's own `memory.peak` (cgroup v2)
+has no such gap, but it counts page cache, so an I/O-heavy job sits at its cap
+without any memory pressure. faber therefore reads `memory.peak` from the runner
+and dind cgroups on the same cadence and records the highest value as
+`mem_cgroup_peak_runner_mib` / `mem_cgroup_peak_dind_mib` on the `outcome` line,
+beside the sampled `mem_peak_*_mib`. It is measurement only: nothing learns from
+it until outcome lines show how far the two differ (rejifald/faber#57). The
+runner's cgroup is gone at teardown, so it is read while the job runs.
 
 - **Raise fast:** a bigger peak or an OOM bumps the cap immediately (protect
   first).
@@ -232,6 +245,22 @@ profile it: run at a **generous bounded ceiling** and read the real peak.
 - A class that genuinely needs more than the ceiling OOMs → force-bump. So
   profiling and force-bump are **one mechanism from two directions**: profiling
   learns the peak *under* the ceiling, force-bump learns it *at* the ceiling.
+- **An OOM below the ceiling profiles the container again.** Its next runs get
+  the ceiling, as a new class would, until one of them measures a peak above the
+  cap it was killed at, or the OOM is no longer among its last 5 runs
+  (`RECENT_OOM_RUNS`). Bumping the learned cap instead climbs by `OOM_BUMP ×
+  margin` per OOM, one failed run per step. That is slow from a cap learned off
+  runs that did far less work than the job does now, such as runs that skipped
+  their heavy steps: from the 256 MiB floor it took four failed runs to reach
+  about 3 GiB, and a restart (below) slowed it further. A light run in between
+  measures nothing about the killed one, so it does not end the profiling. A job
+  that needs more than the ceiling is killed there once more, and ADR-0053
+  grows it.
+- **A restart keeps each OOM's bump.** The outcome line records the limit each
+  container ran under (`mem_limit_runner_mib`, `mem_limit_dind_mib`), and the
+  startup replay bumps a censored sample from it as the live run did. A line
+  without the limit replays its raw peak, a lower bound under the cap it was
+  killed at, so after a restart that cap rose by the margin alone.
 - First-ever rollout has a one-time dip (everything profiles ~2-at-a-time until
   each class has run once), then self-heals. No bootstrap is possible — the old
   audit recorded duration, never memory. Best-fit admission softens it: once a
@@ -249,7 +278,7 @@ job by silently feeding it bigger caps.
 
 ### The shadow p75 reservation (ADR-0033, rollout step 1)
 
-[ADR-0033](adrs/0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md)
+[ADR-0033](../docs/adrs/0033-a-reservation-is-the-typical-peak-the-cap-stays-the-worst.md)
 proposes debiting a smaller number than the cap. This step **measures** it, on
 every host and in every mode; [rollout step 2](#reserve--p75-adr-0033-rollout-step-2)
 below is the `[autolimit] reserve` switch that debits it.
@@ -272,13 +301,22 @@ The state view adds, all additively (an older client ignores them):
 | Where | Field | Meaning |
 |---|---|---|
 | `budget` | `reserved_p75_mib` | what the running jobs would hold under p75, beside `reserved_mib` |
+| `budget` | `window` | `[autolimit] window`: the runs a full window holds |
 | `budget.classes[]` | `reserve_p75_runner_mib`, `reserve_p75_dind_mib`, `reserve_p75_mib` | the would-be reservation, beside `runner_mib` / `dind_mib` |
 | `budget.classes[]` | `p75_runs`, `p75_trips` | finished runs judged against a p75 reservation below the cap, and how many peaked above it or were OOM-killed |
 
 `p75_trips / p75_runs` is how often `"p75"` would have been outgrown. A run is
 judged only where a p75 reservation was below the cap, since otherwise the two
-modes debit alike. The web dashboard shows both columns and the budget-level total;
-the menu-bar app does not yet.
+modes debit alike. `budget.window` is `[autolimit] window`, the runs a full window
+holds, so a reader can tell how far a filling window is.
+
+The web dashboard's Memory view shows them. A class's panel lists what each mode
+would debit (`max`, the cap; `p75`; `p90`), each with how often runs outgrew it
+(for `max`, the OOM kills in the window). A percentile figure the cap holds reads
+"= cap" with the reason: the class is pinned, its window holds an OOM, or the
+window is still filling ("window 12 of 20 runs"). The budget rail shows, beside
+what is debited now, what the running jobs would hold under the modes not in
+force. The menu-bar app does not show them yet.
 
 **Host OOM versus cap breach (ADR-0033 §5).** faber latches each container's
 hierarchical `memory.events` (`docker exec ... cat /sys/fs/cgroup/memory.events`,
@@ -292,6 +330,29 @@ was. Under `"p75"` it is kept out of the learner (step 2, below). Gap: the runne
 cgroup is gone once the runner exits, so a kill in the last sampling interval
 before exit is not seen, and a runner with no reading at all is never classified
 (it stays a class OOM, as today). dind gets a final read just before teardown.
+
+**The shadow p90 reservation (ADR-0066 §1).** Beside the p75 figure faber works
+out, on every host and in every mode, the reservation `reserve = "p90"` would debit:
+
+```text
+reserve_p90 = min(cap, p90(window) × 1.1)
+```
+
+with `p90` the nearest-rank 90th percentile of the same window: the smallest sample
+with at least 90% of the window at or below it. The 1.1 is a constant of its own;
+it does not follow `margin`. The figure equals the cap in the same three cases as
+the p75 one (window not full, a censored sample in it, a pinned class). It is
+measured only, and rebuilt from the audit log at startup with the caps. Each field
+means what its p75 sibling means:
+
+| Where | Field | Meaning |
+|---|---|---|
+| `budget` | `reserved_p90_mib` | what the running jobs would hold under p90 |
+| `budget.classes[]` | `reserve_p90_runner_mib`, `reserve_p90_dind_mib`, `reserve_p90_mib` | the would-be p90 reservation |
+| `budget.classes[]` | `p90_runs`, `p90_trips` | finished runs judged against a p90 reservation below the cap, and how many peaked above it or were OOM-killed |
+
+A job's per-job services are added to its p90 figure as to its p75 one. Admission
+debits exactly what it did before.
 
 ### `priority_repos` (ADR-0036)
 
@@ -398,7 +459,7 @@ does not yet.
   replay (`seed`) goes through the same guard, so a restart cannot seed a cap no
   live run would have been granted.
 - **An OOM or a peak above the ceiling lifts the ceiling to the threshold**
-  ([ADR-0053](adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)). The
+  ([ADR-0053](../docs/adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)). The
   profiling ceiling clamps a want built from peaks below it (peak × margin). A
   container whose window holds an OOM, or a measured peak above the ceiling, has
   proven that ceiling too low. Held there, it is killed on every run. Such a peak
@@ -482,7 +543,7 @@ reason given and the stall was diagnosed as something else. So:
 ## Pausing
 
 Pause is the other stop, wider and shorter than a hold
-([ADR-0023](adrs/0023-pause-stops-what-starts.md)). Two things set it: the operator
+([ADR-0023](../docs/adrs/0023-pause-stops-what-starts.md)). Two things set it: the operator
 (`POST /api/pause`, or **Pause** on the dashboard or in the tray) and the janitor,
 for the length of a reclamation (ADR-0007). While faber is paused **nothing new
 starts**, Docker or native: the loop claims no jobs, a parked Docker claim stays
@@ -511,9 +572,10 @@ refreshed at every retry. Admission's gates, in the order they are checked:
 |---|---|
 | `held` | The operator's hold, with its reason. |
 | `paused` | faber is paused — by the operator, or by the janitor for the length of a reclamation; the detail says which. |
-| `machine-pressure` | The machine itself reports memory pressure `warn` or `critical` (ADR-0021 §2c; macOS, once `[host] keep_memory_gib` is above 0). With no Docker job admitted, one is let through anyway (#160), and the detail names a Docker VM larger than the share. |
-| `swap` | The machine's swap use grew by 1 GiB within 5 minutes, and has not yet been flat for 5 (ADR-0032 §3; same condition). |
-| `docker` | Gate 0: the availability probe has missed enough times that Docker counts as down. |
+| `machine-pressure` | The machine itself reports memory pressure `warn` or `critical` (ADR-0021 §2c; macOS, once `[host] keep_memory_gib` is above 0). With no Docker job admitted, one is let through anyway (#160), and the detail names a Docker VM larger than the share. With `[host] machine_hold_light_extras = true`, up to 2 Docker claims capped at 1 GiB or less also run beside a job that is not one of them (ADR-0021's amendment of 2026-11-28). |
+| `swap` | The machine's swap use grew, net, by 5% of its memory (1 GiB at least) within 5 minutes, and has not yet been flat for 2, while macOS pressure is `normal` (under `warn` or `critical` the gate is `machine-pressure`) (ADR-0032 §3, ADR-0021's amendment of 2026-11-27; same condition). It keeps the same floor of one job, and the same light extras when that key is on. |
+| `docker` | Gate 0: the availability probe has failed three times in a row and Docker itself did not answer either, so it counts as down. |
+| `memory-probe` | Gate 0: the same probe has failed three times in a row although Docker answers, so nothing reads the VM's memory. The detail names the probe image and the error. faber does not restart Docker for it. |
 | `disk` | The disk gate: free space on the Docker volume, less what the Docker jobs still held (admitted in the last ten minutes and not yet ended) were charged and less this job's own charge (10 GiB with dind, 3 GiB without), is under `[host] disk_admission_floor_gib` (ADR-0024, ADR-0032; only when that floor is set). The detail names the job's charge. |
 | `ceiling` | The hard ceiling: *N of N Docker jobs running*. |
 | `adoption` | Gate 0b: containers from before the restart are still being enumerated (ADR-0011). |
@@ -557,7 +619,7 @@ throughput.
 ## CPU admission (ADR-0019)
 
 CPU is admitted, enforced and learned the same way memory is, on a design
-[ADR-0019](adrs/0019-cpu-is-a-deadline-resource.md) lays out in full. This
+[ADR-0019](../docs/adrs/0019-cpu-is-a-deadline-resource.md) lays out in full. This
 section is the terse version, kept in sync with it.
 
 - **Shares.** Every class carries a CPU share in millicores for each
@@ -594,7 +656,7 @@ section is the terse version, kept in sync with it.
 - **Config.** `[autolimit] cpu = "auto" | "off"`; absent is `unstated`, which
   behaves as `off` but is warned at boot and shown as its own state — the
   same grant shape as `dind`
-  ([ADR-0013](adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)),
+  ([ADR-0013](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md)),
   because turning this on tightens admission and reaches follower hosts
   unattended. Knobs: `cpu_overcommit` (1.25), `reserve_cpus` (1.0),
   `profiling_cpus` (4.0 cores), `cpu_pause_pressure` (40%),
@@ -611,7 +673,7 @@ section is the terse version, kept in sync with it.
 Memory and CPU say nothing about disk. In September 2026 they admitted a handful of
 jobs into a Docker volume with little room left, and the jobs filled it until
 containerd's own writes failed.
-[ADR-0024](adrs/0024-a-full-disk-stops-admission-not-docker.md) lays out the
+[ADR-0024](../docs/adrs/0024-a-full-disk-stops-admission-not-docker.md) lays out the
 design. Here is the short version.
 
 - **The floor.** `[host] disk_admission_floor_gib`: while the volume backing Docker
@@ -625,7 +687,7 @@ design. Here is the short version.
   the job ends, whichever is sooner ([#161](https://github.com/rejifald/faber-legacy/issues/161)), and is
   admitted only if free space stays at or above the floor once its own charge and
   the window's are taken off
-  ([ADR-0032](adrs/0032-the-disk-gate-charges-the-job-it-admits.md) §1). The
+  ([ADR-0032](../docs/adrs/0032-the-disk-gate-charges-the-job-it-admits.md) §1). The
   charge is 10 GiB for a job whose profile grants dind (`unstated` included) and
   3 GiB for any other: over a 10 GiB floor a dind job needs 20 GiB free and a
   light one 13. A parked claim says which charge it waits on, and so does
@@ -663,6 +725,11 @@ design. Here is the short version.
   disk that cannot be read is not acted on: the gate falls back to the Mac's
   volume, `budget.disk.vm_unreadable` says why, and the janitor raises a
   `vm-disk` fault. macOS VM jobs and revival weigh the Mac's volume alone.
+- **Revival needs a Docker that does not answer.** The probe is a container, so it
+  can fail on a healthy engine: a missing or broken `probe_image`, say. After each
+  failed probe faber asks the daemon itself (`docker version`). Only a Docker that
+  does not answer is restarted; otherwise the fault is `memory-probe` and names the
+  image.
 - **Revival waits for room.** With the floor set, faber does not restart a wedged
   Docker onto a disk below it; the Docker fault says why. In every mode, a restart
   counts as having worked only once Docker has then stayed up for
@@ -681,17 +748,30 @@ design. Here is the short version.
 Every budget above is sized from `docker info`. On macOS that is a VM carved out
 of the operator's Mac, which never gives memory back once the guest has touched
 it, so the VM's size is the Mac's only memory reservation.
-[ADR-0021](adrs/0021-the-machine-share-is-declared-not-left-over.md) adds the
+[ADR-0021](../docs/adrs/0021-the-machine-share-is-declared-not-left-over.md) adds the
 machine itself. Here is the short version.
 
 - **The reading.** A loop of its own reads the machine every 10 s, on every host:
   `hw.memsize`, `hw.ncpu` (with the performance/efficiency split),
   `kern.memorystatus_vm_pressure_level`, `vm.swapusage` and
   `vm.compressor_bytes_used` on macOS; `/proc/meminfo`, the process's CPU affinity
-  and `/proc/pressure/memory` on Linux. `/api/state` shows it as `budget.machine`,
+  and `/proc/pressure/memory` on Linux. It also reads the swap-out counter
+  (`vm_stat`'s *Swapouts* on macOS, `/proc/vmstat`'s `pswpout` on Linux) and, on
+  macOS, the memory demand: anonymous pages from `vm_stat` plus
+  `vm.compressor_segment_pages_compressed`, in the page size it reports. A figure
+  that cannot be read costs only itself. `/api/state` shows it as `budget.machine`,
   with the VM's size and what it leaves the machine, in every mode. A VM
   boundary is the daemon having fewer bytes or cores than the machine, whatever
-  the platform.
+  the platform. Two fields are observed, not gated on: `swapout_rate_mib_per_min`
+  (MiB swapped out per minute over the last minute) and `demand_mib` (anonymous
+  plus compressed pages; macOS only), each `null` while unread or not fresh.
+- **The `machine` line.** The audit log gets one `machine` line at each change of
+  macOS's pressure level and at each start and end of a swap hold (never one per
+  tick). `action` is `pressure` or `swap`, `reason` the level entered or
+  `started` / `ended`; it carries `demand_mib`, `swapout_rate_mib_per_min` and
+  `swapout_peak_mib_per_min`, the highest rate since the previous `machine` line.
+  A host's own log is what thresholds for a swap-out-rate gate will be chosen
+  from (ADR-0021).
 - **The share.** `[host] keep_memory_gib` and `keep_cpus` are what the Docker VM
   and CI must leave the machine. Gate 1 plans against
   `min(MemTotal, machine RAM − keep_memory_gib)` and the CPU budget against
@@ -699,14 +779,38 @@ machine itself. Here is the short version.
   memory it limits CI's share of the VM, not the VM's footprint.
 - **The VM check.** A VM larger than the share leaves CI is warned about at boot
   and on every re-probe, shown on the dashboard and in the tray, and worded as
-  its fix, for example "set [linux_vm] memory_mib to 16384 or less". faber never
-  resizes the VM.
-- **The pressure gate.** With `keep_memory_gib` above 0, nothing new starts —
-  Docker or native — while macOS reports `warn` or `critical`, or while swap use
-  has grown by 1 GiB within 5 minutes (ADR-0032 §3). It resumes at `normal`, and
-  once swap has been flat (risen less than 256 MiB) for 5 minutes. On Linux the
+  its fix, for example "set [linux_vm] memory_mib to 16384 or less, then restart the
+  Linux VM". faber never resizes the VM: a running VM keeps its size until it restarts
+  (`faber drain`, then `faber engine stop` as `_faber`), and until then the macOS VM
+  gate charges the larger of the configured size and the VM's own `MemTotal`.
+- **The pressure gate.** With `keep_memory_gib` above 0, no more than one job
+  runs — Docker or native, counted together — while macOS reports `warn` or
+  `critical`, or while swap use has grown, net, by 5% of the machine's memory
+  (1 GiB at least) within 5 minutes (ADR-0032 §3, ADR-0021's amendment of
+  2026-11-27). Under `warn` or `critical` the hold is reported as pressure
+  whatever swap does. It resumes at `normal`, and once swap has been flat (risen,
+  net, less than an eighth of the growth threshold) for 2 minutes. On Linux the
   level is not gated on until thresholds are chosen from a Linux host; growing
   swap is. A reading over 2 minutes old holds nothing shut.
+- **Light extras.** With `[host] machine_hold_light_extras = true` (ADR-0021's
+  amendment of 2026-11-28), a hold also admits, while a job that is not an extra
+  runs, up to 2 Docker claims whose cap (the container's `--memory`, never the
+  p75 figure) is at most 1 GiB. Once only extras are left none is added, and the
+  next claim takes the floor when they have finished. Every gate after the
+  machine's still binds them, and a macOS VM job still needs nothing running.
+  Absent or `false`: one job, as before.
+- **A long park (#80).** A job that waits on another job of the same host (a deploy
+  gate polling for a check faber must run) can hold the floor while the job it polls
+  for is parked behind it. Admission does not change: the waiter's own timeout still
+  ends it. But a claim parked at `machine-pressure` or `swap` for 10 minutes
+  (`PARKED_LONG`, a constant) while every job holding the floor is of its own
+  repository adds to its `waiting.detail` that a running job of that repository may be
+  waiting on it, how many minutes it has been parked, and the fix: cancel the run of
+  the job that waits on this one, or, for a claim capped at 1 GiB or less while `machine_hold_light_extras` is
+  off, turn that key on. Before 10 minutes, or with a floor job of another repository
+  (or one whose repository is not known, such as an adopted one), the detail is the
+  generic hold line. Any claim, at any gate, parked for 10 minutes logs one `warn`
+  line with its gate and detail, once however long it stays.
 - **Three states.** Absent is *unstated*: no share and no pressure gate, the
   behaviour before ADR-0021, warned about at every boot with the measured split
   (e.g. "the Docker VM holds 20 of this machine's 32 GiB, leaving it 12"), shown as
@@ -788,7 +892,7 @@ store to keep coherent, and caps become **auditable** — "why is this class at
 | `margin` | 1.4 | rolling-max → cap |
 | `escalation_frac` | 0.5 | of budget; auto-apply → warn+hold above |
 | `window` | 20 | runs per class |
-| force-bump step | ×1.5 (→ ceiling → warn) | OOM is censored at the cap |
+| force-bump step | ×1.5 (→ ceiling → warn) | OOM is censored at the cap; below the ceiling, the next runs get the ceiling |
 | `native_concurrency` | 2 | non-budgeted |
 | `reserve` | `"max"` | `"p75"` debits the typical peak (ADR-0033); restart-applied |
 | Gate 2 re-probe | 5–10 s | admission memory-tick |
@@ -800,8 +904,10 @@ This table is memory-only; CPU's knobs (`cpu_overcommit`, `reserve_cpus`,
 
 ## Verify at implementation (facts, not decisions)
 
-- cgroup v2 `memory.peak` present on the Docker VM kernel (≥ 5.19); else poll
-  `memory.current` / `docker stats`. OOM via `docker inspect .State.OOMKilled`.
+- cgroup v2 `memory.peak` present on the Docker VM kernel (≥ 5.19). It is
+  recorded beside the sampled `docker stats` peak, which stays the learner's
+  input; where the file is absent the recorded value is omitted, never zero.
+  OOM via `docker inspect .State.OOMKilled`.
 - `docker info --format '{{.MemTotal}}'` parses cleanly.
 - Exact stable class-key fields in the GitHub run/job payload (workflow
   name/path + `job.name`).
