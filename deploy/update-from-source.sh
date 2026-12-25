@@ -383,6 +383,9 @@ copy_for_root() {
   ROOT_OUT="$(sudo /usr/bin/mktemp -d "$ROOT_BASE.XXXXXX")" || die "could not make a directory for root's copy"
   sudo /usr/bin/install -o root -g wheel -m 755 "$OUT/faber" "$OUT/faber-vm" "$OUT/faber-agent" "$ROOT_OUT/"
   sudo /usr/bin/install -o root -g wheel -m 644 "$OUT/$APP_TGZ" "$ROOT_OUT/"
+  # `install` brings a file's access list along, and one that lets you write would
+  # outlive the check below.
+  sudo /bin/chmod -R -N "$ROOT_OUT"
   # shellcheck disable=SC2016  # $1 is the inner shell's
   sudo /bin/bash -c 'cd "$1" && /usr/bin/shasum -a 256 -c - >/dev/null' faber-update "$ROOT_OUT" \
     <<<"$SUMS" || die "the build in $OUT changed after it was checked: build again"
