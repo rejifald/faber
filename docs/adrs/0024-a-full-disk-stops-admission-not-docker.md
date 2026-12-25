@@ -10,6 +10,10 @@ owner: rejifald
 
 ## Status
 
+**Amended 2026-12-25.** An entry's own owner cannot make it look used, and a cache
+volume whose entries faber repeatedly cannot list or measure is removed whole when it
+breaks its size limit or the disk floor. See the addendum at the end.
+
 **Amended 2026-10-29 by
 [ADR-0055](0055-a-cache-volume-is-bounded-by-size-and-age.md).** §4's age limit
 gains a size limit beside it, and an absent key no longer means faber never
@@ -285,3 +289,55 @@ What changes:
   the floor clears the fault, as before.
 
 No new key. A host whose reclamation really frees room is unchanged.
+
+## Addendum (2026-12-25): a cache volume stays bounded whatever its entries look like
+
+§4 and [ADR-0055](0055-a-cache-volume-is-bounded-by-size-and-age.md) choose entries by
+their timestamps and names, and keep what they cannot judge. Both come from the job that
+wrote the entry, so a volume could hold entries no limit would ever choose. Its space
+then came out of every other repository's jobs. Three changes:
+
+- **Only a plausible time is evidence of use.** An atime or mtime before 1970, or more
+  than an hour later than the scan's own clock, is ignored. The hour is the tolerance §4
+  already allows between two clocks. The ctime always counts: the kernel sets it, and it
+  moves whenever the other two are set. The scan and the re-check before a delete share
+  this measure. The cost: a file read daily that carries such an atime can age out.
+- **An interrupted delete is finished under disk pressure too,** before anything else is
+  picked, on a host with neither cache key set.
+- **A volume whose entries stay out of reach is removed whole.** Out of reach means a
+  scan finds an entry it cannot name or measure, or fails by its size (its time or output
+  limit, or killed for memory). All of these must hold:
+  - **Three scans in a row** say so, counted at least 10 minutes apart, the last one in
+    the pass that removes it. One scan that reads everything ends the count, and so does a
+    restart of faber. A scan of a mounted volume does not count, nor one that failed for
+    another reason, such as an image whose tools do not work.
+  - **A limit asks for it.** Either Docker's own size of the volume is over
+    `cache_max_gib` while the entries within reach are not, or free space is still under
+    `disk_floor_gib` after everything else the pressure pass does. In the second case the
+    volumes go one at a time, with free space read in between.
+  - **It carries `org.faber.kind=cache`,** read again right before the removal. A volume
+    from before labels, which §4 trims by its exact name, is never removed: faber logs
+    that the operator must.
+  - **Nothing mounts it.** Admission is paused, the settle wait has passed, and the mount
+    is checked again right before the removal. The removal is not forced, so Docker
+    refuses it while any container, even a stopped one, refers to the volume. faber takes
+    that as "not now".
+
+The volume is rebuildable: ADR-0005 already lets it be removed at any time, and the next
+job starts it empty. The `host` `disk` fault that a fruitless pass raises names the
+volumes that are out of reach, from the first scan that finds one.
+
+**What does not change.** With no size limit and no disk floor, faber removes no volume.
+An age limit alone removes none on a healthy disk. With both cache keys set to `0`, or
+one at `0` and the other absent, faber scans no cache volume, so it removes none under
+pressure either. With a limit in force, the floor can now remove an unreachable volume
+that is under `cache_max_gib`. This is the one exception to ADR-0055 §2's "nothing more".
+
+Docker's size counts the length of the files, not the space they take, so it can read low
+or high. Low, the size limit does not act and the floor does. Docker cannot size every
+volume, and one without a size is over no limit.
+
+The scripts run in the probe image, `busybox` unless the operator names another, which may
+carry GNU tools. They use only what both have: `stat -c` with `%X %Y %Z %b %h %f`,
+`find … -exec … {} +`, `date +%s` and `awk -v`. The scan measures `/dev/null` first and
+fails when it cannot, so an image without working tools removes nothing.
