@@ -11006,7 +11006,8 @@ impl Orchestrator {
 
     /// Park until no copy of faber's GitHub token is left on the Docker engine
     /// ([`crate::mirror_beside_dind::Hold`]), saying why through `waiting`.
-    /// `false` means the claim was reclaimed while it waited.
+    /// `false` means the claim was reclaimed while it waited, or that nothing will
+    /// look again (`run --once`), so waiting would never end.
     async fn await_token_gone(
         &self,
         cancel: &mut watch::Receiver<bool>,
@@ -11019,6 +11020,9 @@ impl Orchestrator {
                 return true;
             };
             publish_wait(waiting, WaitView::new("credential", held.why()));
+            if matches!(held, crate::mirror_beside_dind::Held::GaveUp(_)) {
+                return false;
+            }
             tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel) => return false,
@@ -19522,6 +19526,22 @@ pub(crate) mod tests {
             .expect("it runs on to its registration")
             .expect("provision task");
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_dind_is_released_once_nothing_will_look_again() {
+        // `run --once` waits for its claims, so one that parked for good would
+        // hang it.
+        let (orch, _tmp, waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Granted).await;
+        parked_at(&waiting).await;
+        orch.token_hold().give_up();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("it does not park for good")
+            .expect("provision task");
+        assert!(orch.inflight.lock().await.is_empty());
+        assert!(requests.lock().unwrap().is_empty(), "nothing registers");
     }
 
     #[tokio::test]

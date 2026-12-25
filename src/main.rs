@@ -1037,6 +1037,21 @@ async fn cli() -> anyhow::Result<()> {
                     }
                 }
             }
+            // While the mirrors that carry faber's token are off beside dind, the
+            // volumes that held or steered it are deleted, by their labels, once
+            // Docker answers and nothing mounts them. Ahead of either loop below, so
+            // before anything is claimed: no job with dind starts until the token is
+            // known to be off the engine.
+            if beside_dind.refused() && sweeps_docker {
+                faber::mirror_beside_dind::prepare(
+                    faber::mirror_beside_dind::DockerVolumes {
+                        images: wanted_images.clone(),
+                    },
+                    orch.token_hold(),
+                    once,
+                )
+                .await;
+            }
             if once {
                 faber::reconcile::run_loop(orch, true).await?;
             } else {
@@ -1184,7 +1199,7 @@ async fn cli() -> anyhow::Result<()> {
                     && faber::vm::engine::spawn_for_this_host(
                         orch.limiter().clone(),
                         engine_cfg,
-                        wanted_images.clone(),
+                        wanted_images,
                     );
                 // ADR-0051: with the Linux VM switched off, a VM a previous boot
                 // left running is stopped once no docker job it still runs is left
@@ -1304,20 +1319,6 @@ async fn cli() -> anyhow::Result<()> {
                 // docker profile set `git_mirror = true`; absent, nothing runs.
                 if faber::git_mirror::global().enabled() {
                     tokio::spawn(faber::git_mirror::run_loop(orch.clone()));
-                }
-                // While those mirrors are off beside dind, the volumes that held
-                // or steered faber's token are deleted, by their labels, once
-                // Docker answers and nothing mounts them. Armed before the loop
-                // below claims anything: no job with dind starts until the token
-                // is known to be off the engine.
-                if beside_dind.refused() && sweeps_docker {
-                    orch.token_hold().arm();
-                    tokio::spawn(faber::mirror_beside_dind::clean(
-                        faber::mirror_beside_dind::DockerVolumes {
-                            images: wanted_images,
-                        },
-                        orch.token_hold().clone(),
-                    ));
                 }
                 // The pull-through mirror's janitor. Only with `[mirror]`;
                 // absent, nothing runs and no Docker call is made for it.

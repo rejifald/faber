@@ -1056,6 +1056,14 @@ pub(crate) async fn running_with_credential() -> anyhow::Result<Vec<String>> {
     Ok(lingering_names(&lines))
 }
 
+/// Remove every mirror container started with faber's GitHub credential, and the
+/// credential's volumes, whether or not the mirror's image is here: for
+/// `run --once` with the credential off, where no janitor pass follows that would
+/// replace one.
+pub(crate) async fn remove_with_credential() {
+    withdraw_credential(global(), false, &DockerContainers, false).await;
+}
+
 #[derive(serde::Deserialize)]
 struct Inspected {
     #[serde(rename = "Running")]
@@ -1855,13 +1863,8 @@ async fn retire_once(m: &Mirror, docker: &impl Containers) -> bool {
 /// a mirror without the credential. Without the image nothing would replace it,
 /// so it goes now, and the jobs on it lose the mirror. Docker is asked again
 /// every pass until it answers that none is left.
-async fn withdraw_credential(
-    m: &Mirror,
-    policy: &MirrorPolicy,
-    docker: &impl Containers,
-    image_here: bool,
-) {
-    if policy.lfs.is_some() || m.credential_gone.load(Ordering::Relaxed) {
+async fn withdraw_credential(m: &Mirror, lfs_on: bool, docker: &impl Containers, image_here: bool) {
+    if lfs_on || m.credential_gone.load(Ordering::Relaxed) {
         return;
     }
     let names = match docker.labelled(true).await {
@@ -1989,7 +1992,8 @@ struct Credential {
 async fn tend(m: &Mirror, policy: &MirrorPolicy) {
     let want = image();
     // faber's token, only while LFS is on: nothing else in the service needs it.
-    let token = match (policy.lfs.is_some(), m.gh.get()) {
+    let lfs_on = policy.lfs.is_some();
+    let token = match (lfs_on, m.gh.get()) {
         (true, Some(gh)) => Some(gh.token_for_git().await),
         _ => None,
     };
@@ -2011,17 +2015,19 @@ async fn tend(m: &Mirror, policy: &MirrorPolicy) {
                 s.image_present = Some(false);
                 s.reading_ok = false;
             }
-            withdraw_credential(m, policy, &DockerContainers, false).await;
+            withdraw_credential(m, lfs_on, &DockerContainers, false).await;
             return;
         }
         Err(e) => {
             m.state.lock().unwrap().image_present = None;
+            // Not "missing": the image may well be here, and then a later pass
+            // replaces a container with the credential and its jobs keep a
+            // mirror. Claims with dind wait for that pass.
             m.note_unhealthy(format!("checking the image: {e}"));
-            withdraw_credential(m, policy, &DockerContainers, false).await;
             return;
         }
     };
-    withdraw_credential(m, policy, &DockerContainers, true).await;
+    withdraw_credential(m, lfs_on, &DockerContainers, true).await;
 
     let found = match docker::docker_stdout(&inspect_args(), CLI_TIMEOUT, PROBE_CAP).await {
         Ok(text) => parse_inspect(&text),
@@ -3168,23 +3174,22 @@ mod tests {
         let m = Mirror::default();
         let docker = old();
         docker.down.store(true, Ordering::Relaxed);
-        withdraw_credential(&m, &policy(None), &docker, false).await;
+        withdraw_credential(&m, false, &docker, false).await;
         assert_eq!(docker.names().len(), 2);
         docker.down.store(false, Ordering::Relaxed);
-        withdraw_credential(&m, &policy(None), &docker, false).await;
+        withdraw_credential(&m, false, &docker, false).await;
         assert_eq!(docker.names(), ["other"], "only the one with the token");
         assert_eq!(docker.auth_removals(), 1);
         assert!(!m.credential_gone.load(Ordering::Relaxed));
-        withdraw_credential(&m, &policy(None), &docker, false).await;
+        withdraw_credential(&m, false, &docker, false).await;
         assert!(m.credential_gone.load(Ordering::Relaxed), "and that is all");
 
         // With the image here the replace takes it, and gives its jobs a mirror.
         let docker = old();
-        withdraw_credential(&Mirror::default(), &policy(None), &docker, true).await;
+        withdraw_credential(&Mirror::default(), false, &docker, true).await;
         assert_eq!(docker.names().len(), 2);
         // And with LFS on the credential is the one that is asked for.
-        let on = policy(Some(faber_mirror::Fill::Relaxed));
-        withdraw_credential(&Mirror::default(), &on, &docker, false).await;
+        withdraw_credential(&Mirror::default(), true, &docker, false).await;
         assert_eq!(docker.names().len(), 2);
     }
 

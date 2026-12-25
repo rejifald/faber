@@ -166,9 +166,11 @@ it does, faber keeps both away from dind:
   hold no copy of the token, a job that would get dind waits, and its row on the
   dashboard says so. Jobs without dind never wait for this. On an engine that never
   held one it takes a few Docker listings. A credential volume that Docker will not
-  delete is emptied instead, and the wait ends. If faber can do neither, or a mirror
-  container cannot be removed, dind jobs keep waiting, a notice on the dashboard
-  names what is left, and faber tries again every few seconds.
+  delete is emptied instead, and the wait ends. If faber can do neither, or a
+  container that runs with the token cannot be removed, dind jobs keep waiting, a
+  notice on the dashboard names what is left, and faber tries again every few
+  seconds. `faber run --once` tries once, for at most two minutes, and then starts
+  no dind job in its cycle and logs why.
 
 ### Grants from before the marker
 

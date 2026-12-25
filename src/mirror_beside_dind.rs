@@ -83,6 +83,10 @@ const RETRY: Duration = Duration::from_secs(60);
 /// The same while claims with dind may be waiting for it ([`Hold`]).
 const HELD_RETRY: Duration = Duration::from_secs(5);
 
+/// How long `run --once` waits for its one cleanup pass ([`prepare`]). A few
+/// Docker calls on an engine that answers.
+const ONCE_LIMIT: Duration = Duration::from_secs(120);
+
 /// Where the docs explain all of this, for the operator-facing sentences.
 const DOCS: &str = "guide/git-mirror.md, \"Not beside dind\"";
 
@@ -349,6 +353,9 @@ pub enum Held {
     Unchecked,
     /// These containers and volumes hold one.
     Left(Vec<String>),
+    /// `run --once` looked, and could not make sure that none is left. Nothing
+    /// looks again, so a claim with dind is released rather than parked.
+    GaveUp(String),
 }
 
 impl Held {
@@ -363,14 +370,15 @@ impl Held {
                  removing it, and starts no job with dind until it is gone",
                 untrusted::for_log(&names.join(", "), 300)
             ),
+            Held::GaveUp(why) => why.clone(),
         }
     }
 }
 
 /// Whether claims with dind wait for the token to leave the engine. Open unless
-/// boot armed it, which it does only while the mirrors are off and [`clean`]
-/// runs. [`clean`] alone opens it, and nothing in the process puts the token
-/// back on the engine after that, so an open hold stays open.
+/// boot armed it ([`prepare`]), which it does only while the mirrors are off.
+/// The cleanup alone opens it, and nothing in the process puts the token back on
+/// the engine after that, so an open hold stays open.
 ///
 /// A volume Docker keeps refusing to delete does not hold for good: it is
 /// emptied instead, and an empty one holds nothing. What can still hold is an
@@ -403,6 +411,26 @@ impl Hold {
             }
             changed
         });
+    }
+
+    /// Nothing looks again after this: a hold that is still closed says why, in
+    /// the log too, and turns claims with dind away.
+    pub(crate) fn give_up(&self) {
+        let held = self.0.borrow().clone();
+        let why = match held {
+            None | Some(Held::GaveUp(_)) => return,
+            Some(Held::Unchecked) => {
+                "Docker did not say whether the engine holds a copy of faber's GitHub token"
+                    .to_string()
+            }
+            Some(Held::Left(names)) => format!(
+                "a copy of faber's GitHub token is still on the Docker engine ({})",
+                untrusted::for_log(&names.join(", "), 300)
+            ),
+        };
+        let why = format!("{why}, so this cycle starts no job with dind ({DOCS})");
+        warn!("{why}");
+        self.settle(Some(Held::GaveUp(why)));
     }
 
     /// Armed, with `name` found on the engine.
@@ -449,9 +477,12 @@ pub trait Volumes: Send + Sync {
     /// Delete the volume `name`: `Ok(false)` when it was already gone.
     fn remove(&self, name: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
 
-    /// The mirror containers that run with the token. [`crate::mirror`] removes
-    /// them; here they are only waited for.
+    /// The mirror containers that run with the token. The daemon's mirror loops
+    /// ([`crate::mirror`]) remove them; its cleanup only waits for them.
     fn running_mirrors(&self) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+
+    /// Remove those containers now, for `run --once`, which runs no mirror loop.
+    fn withdraw_mirrors(&self) -> impl Future<Output = ()> + Send;
 
     /// Remove faber's own leftover containers ([`HOLDER_KINDS`]) that mount the
     /// volume `name`.
@@ -479,6 +510,10 @@ impl Volumes for DockerVolumes {
 
     async fn running_mirrors(&self) -> anyhow::Result<Vec<String>> {
         crate::mirror::running_with_credential().await
+    }
+
+    async fn withdraw_mirrors(&self) {
+        crate::mirror::remove_with_credential().await;
     }
 
     async fn release(&self, name: &str) -> anyhow::Result<()> {
@@ -632,8 +667,9 @@ fn warn_once(step: &str, name: &str, what: String) {
 /// mirror is then left for the next pass, so nothing a running job holds is
 /// pulled from under it. A credential volume is mounted by no job of faber's: the
 /// leftover containers that mount it go first ([`Volumes::release`]), and one
-/// that still cannot be deleted, with no mirror running that could hold its
-/// token, is emptied. `emptied` remembers those, so each is emptied once.
+/// that still cannot be deleted is emptied, but only once those containers and
+/// every mirror are gone, since a process may have read the token already.
+/// `emptied` remembers those, so each is emptied once.
 pub async fn clean_once(
     volumes: &impl Volumes,
     hold: &Hold,
@@ -656,9 +692,14 @@ pub async fn clean_once(
             continue;
         };
         for name in names {
-            if let Err(e) = volumes.release(&name).await {
-                debug!("mirrors beside dind: removing what mounts {name}: {e}");
-            }
+            let released = match volumes.release(&name).await {
+                Ok(()) => true,
+                Err(e) => {
+                    let what = format!("removing the containers that mount {name}: {e}");
+                    warn_once("release", &name, what);
+                    false
+                }
+            };
             if delete(volumes, kind, &name).await {
                 emptied.remove(&name);
                 continue;
@@ -667,7 +708,7 @@ pub async fn clean_once(
             if emptied.contains(&name) {
                 continue;
             }
-            if mirrors_gone {
+            if mirrors_gone && released {
                 match volumes.empty(kind, &name).await {
                     Ok(()) => {
                         warn!(
@@ -712,11 +753,33 @@ pub async fn clean_once(
     left + unknown
 }
 
+/// Boot's step before anything is claimed, while the mirrors are off: close
+/// `hold`, then clean. The daemon cleans in the background until nothing is left
+/// ([`clean`]), and claims with dind park meanwhile. `run --once` has no
+/// background: it waits for one pass, at most [`ONCE_LIMIT`], and if that leaves
+/// the hold closed, claims with dind are turned away for its one cycle rather
+/// than parked for good.
+pub async fn prepare(volumes: impl Volumes + 'static, hold: &Arc<Hold>, once: bool) {
+    hold.arm();
+    if !once {
+        tokio::spawn(clean(volumes, hold.clone()));
+        return;
+    }
+    let mut emptied = HashSet::new();
+    let pass = async {
+        volumes.withdraw_mirrors().await;
+        clean_once(&volumes, hold, &mut emptied).await
+    };
+    if tokio::time::timeout(ONCE_LIMIT, pass).await.is_err() {
+        warn!("mirrors beside dind: the cleanup did not finish within {ONCE_LIMIT:?}");
+    }
+    hold.give_up();
+}
+
 /// Delete what the token touched, pass after pass until one leaves nothing, and
-/// open `hold` once no copy of the token is left. Spawned at boot while the
-/// mirrors are off, with `hold` armed; on a host that never ran one, a single
-/// pass of four listings.
-pub async fn clean(volumes: impl Volumes, hold: Arc<Hold>) {
+/// open `hold` once no copy of the token is left. On a host that never ran a
+/// mirror, a single pass of four listings.
+async fn clean(volumes: impl Volumes, hold: Arc<Hold>) {
     let mut emptied = HashSet::new();
     while clean_once(&volumes, &hold, &mut emptied).await > 0 {
         let held = hold.0.borrow().is_some();
@@ -983,6 +1046,9 @@ mod tests {
         removed: Mutex<Vec<String>>,
         emptied: Mutex<Vec<String>>,
         no_empty: Mutex<bool>,
+        no_release: Mutex<bool>,
+        /// A Docker that takes the call and never answers.
+        hangs: Mutex<bool>,
         down: Mutex<bool>,
     }
 
@@ -1034,7 +1100,18 @@ mod tests {
             Ok(self.mirrors.lock().unwrap().clone())
         }
 
+        async fn withdraw_mirrors(&self) {
+            let hangs = *self.hangs.lock().unwrap();
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            if !*self.down.lock().unwrap() {
+                self.mirrors.lock().unwrap().clear();
+            }
+        }
+
         async fn release(&self, name: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(!*self.no_release.lock().unwrap(), "docker exited 1");
             self.held_by_leftover.lock().unwrap().retain(|n| n != name);
             Ok(())
         }
@@ -1056,6 +1133,9 @@ mod tests {
         }
         async fn running_mirrors(&self) -> anyhow::Result<Vec<String>> {
             (**self).running_mirrors().await
+        }
+        async fn withdraw_mirrors(&self) {
+            (**self).withdraw_mirrors().await
         }
         async fn release(&self, name: &str) -> anyhow::Result<()> {
             (**self).release(name).await
@@ -1261,6 +1341,96 @@ mod tests {
             .expect("soon after Docker answers")
             .unwrap();
         cleaning.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_leftover_container_that_will_not_go_keeps_the_hold() {
+        // It may run with the token in hand, so emptying the volume would open
+        // the hold beside it.
+        let docker = FakeVolumes::with(&[("faber-gitauth-refresh-1-0", KIND_GIT_AUTH)]);
+        docker
+            .held_by_leftover
+            .lock()
+            .unwrap()
+            .push("faber-gitauth-refresh-1-0".into());
+        *docker.no_release.lock().unwrap() = true;
+        let (hold, mut emptied) = (armed(), HashSet::new());
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 1);
+        assert_eq!(held(&hold), left(&["faber-gitauth-refresh-1-0"]));
+        assert!(docker.emptied.lock().unwrap().is_empty());
+
+        *docker.no_release.lock().unwrap() = false;
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 0);
+        assert_eq!(held(&hold), None);
+    }
+
+    // --- the daemon parks, one cycle turns away ----------------------------------
+
+    fn gave_up(hold: &Hold) -> bool {
+        matches!(held(hold), Some(Held::GaveUp(_)))
+    }
+
+    #[tokio::test]
+    async fn one_cycle_removes_the_mirror_itself_before_it_claims() {
+        let docker = Arc::new(FakeVolumes::with(&[(
+            "faber-mirror-auth",
+            KIND_MIRROR_AUTH,
+        )]));
+        docker.mirrors.lock().unwrap().push("faber-mirror".into());
+        let hold = Arc::new(Hold::default());
+        prepare(docker.clone(), &hold, true).await;
+        assert!(docker.mirrors.lock().unwrap().is_empty());
+        assert!(docker.volumes.lock().unwrap().is_empty());
+        assert_eq!(held(&hold), None, "settled before it returns");
+    }
+
+    #[tokio::test]
+    async fn one_cycle_that_cannot_clear_the_token_turns_dind_away() {
+        let docker = Arc::new(FakeVolumes::with(&[(
+            "faber-mirror-auth",
+            KIND_MIRROR_AUTH,
+        )]));
+        docker
+            .in_use
+            .lock()
+            .unwrap()
+            .push("faber-mirror-auth".into());
+        *docker.no_empty.lock().unwrap() = true;
+        let hold = Arc::new(Hold::default());
+        prepare(docker.clone(), &hold, true).await;
+        assert!(gave_up(&hold), "{:?}", held(&hold));
+        assert!(held(&hold).unwrap().why().contains("faber-mirror-auth"));
+
+        *docker.down.lock().unwrap() = true;
+        let hold = Arc::new(Hold::default());
+        prepare(docker, &hold, true).await;
+        assert!(gave_up(&hold), "no answer is not \"none left\"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_cycle_does_not_wait_for_a_docker_that_hangs() {
+        let docker = Arc::new(FakeVolumes::default());
+        *docker.hangs.lock().unwrap() = true;
+        let hold = Arc::new(Hold::default());
+        tokio::time::timeout(ONCE_LIMIT * 2, prepare(docker, &hold, true))
+            .await
+            .expect("bounded");
+        assert!(gave_up(&hold));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_holds_at_once_and_cleans_behind_it() {
+        let docker = Arc::new(FakeVolumes::default());
+        *docker.down.lock().unwrap() = true;
+        let hold = Arc::new(Hold::default());
+        prepare(docker.clone(), &hold, false).await;
+        assert_eq!(held(&hold), Some(Held::Unchecked), "closed, not given up");
+        *docker.down.lock().unwrap() = false;
+        let mut watch = hold.watch();
+        tokio::time::timeout(HELD_RETRY * 2, watch.wait_for(Option::is_none))
+            .await
+            .expect("opened by itself")
+            .unwrap();
     }
 
     #[test]
