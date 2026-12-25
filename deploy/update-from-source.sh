@@ -36,7 +36,7 @@
 #      --restart-vm was not given.
 #   3. sudo, once, kept alive for the rest of the run. The build is copied into a
 #      directory only root can write, and has to match what step 1 checked; every
-#      later sudo runs that copy. The plan is checked again as root.
+#      later `sudo faber` runs that copy. The plan is checked again as root.
 #   4. Drain with `faber drain`. Then confirm through the control socket that no
 #      claim is admitted, and through GitHub that none of this host's runners is
 #      busy: a runner is not pinned to the job it was claimed for.
@@ -58,6 +58,12 @@
 # Environment: FABER_RELEASE_REPO is the repository whose published releases set
 # the version stamp (default: rejifald/faber).
 set -Eeuo pipefail
+
+# Bash reads a script while it runs it, and a run takes hours. It reads all of a group
+# before it runs any of it, so a change to this file cannot reach a run under way. The
+# group ends on the last line, with an exit of its own.
+# shellcheck disable=SC2329  # on_exit is the EXIT trap, and calls the others
+{
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -201,7 +207,7 @@ recover() {
   if s="$(state)"; then
     [[ "$(jq -r '.draining' <<<"$s")" == true ]] || return 0
     say "the run stopped after the drain: restarting the daemon, which ends the drain"
-    if sudo -n launchctl kickstart -k "$SERVICE"; then
+    if sudo -n /bin/launchctl kickstart -k "$SERVICE"; then
       info "restarted: it claims jobs again, on the build it runs"
     else
       warn "could not restart it. Run: sudo launchctl kickstart -k $SERVICE"
@@ -210,12 +216,12 @@ recover() {
   fi
   if ! wait_unloaded 120; then
     say "the daemon is loaded but does not answer: asking launchd to start it"
-    sudo -n launchctl kickstart "$SERVICE" \
+    sudo -n /bin/launchctl kickstart "$SERVICE" \
       || warn "could not. Read /Library/Logs/faber/stderr.log, then: sudo launchctl kickstart -k $SERVICE"
     return 0
   fi
   say "the run stopped with the daemon stopped: starting it again"
-  if sudo -n launchctl bootstrap system "$PLIST"; then
+  if sudo -n /bin/launchctl bootstrap system "$PLIST"; then
     info "started, on the build it had (and the Linux VM at its configured size, if it was stopped)"
   else
     warn "could not start it. Run: sudo launchctl bootstrap system $PLIST"
@@ -225,7 +231,7 @@ recover() {
 # The copy of the build that root runs from (step 3).
 drop_root_copy() {
   [[ "$ROOT_OUT" == "$ROOT_BASE".* ]] || return 0
-  sudo -n rm -rf "$ROOT_OUT" 2>/dev/null \
+  sudo -n /bin/rm -rf "$ROOT_OUT" 2>/dev/null \
     || warn "could not remove the build's copy. Run: sudo rm -rf $ROOT_OUT"
   ROOT_OUT=""
 }
@@ -369,15 +375,19 @@ check_versions() {
 
 # The drain can take hours, and until it ends the build sits in a directory of
 # yours. So root gets its own copy now, in a directory only root can write. Setup
-# takes the other three from beside faber, so all four move together.
+# takes the other three from beside faber, so all four move together. The copy is
+# compared before anyone else can enter the directory: what root just read is not
+# known to be the build until then. Whatever sudo runs is named in full, here and
+# below, since sudo may keep your PATH.
 copy_for_root() {
-  ROOT_OUT="$(sudo mktemp -d "$ROOT_BASE.XXXXXX")" || die "could not make a directory for root's copy"
-  sudo install -o root -g wheel -m 755 "$OUT/faber" "$OUT/faber-vm" "$OUT/faber-agent" "$ROOT_OUT/"
-  sudo install -o root -g wheel -m 644 "$OUT/$APP_TGZ" "$ROOT_OUT/"
+  ROOT_OUT="$(sudo /usr/bin/mktemp -d "$ROOT_BASE.XXXXXX")" || die "could not make a directory for root's copy"
+  sudo /usr/bin/install -o root -g wheel -m 755 "$OUT/faber" "$OUT/faber-vm" "$OUT/faber-agent" "$ROOT_OUT/"
+  sudo /usr/bin/install -o root -g wheel -m 644 "$OUT/$APP_TGZ" "$ROOT_OUT/"
+  # shellcheck disable=SC2016  # $1 is the inner shell's
+  sudo /bin/bash -c 'cd "$1" && /usr/bin/shasum -a 256 -c - >/dev/null' faber-update "$ROOT_OUT" \
+    <<<"$SUMS" || die "the build in $OUT changed after it was checked: build again"
   # Setup runs probes as _faber, which has to be able to enter it.
-  sudo chmod 755 "$ROOT_OUT"
-  ( cd "$ROOT_OUT" && /usr/bin/shasum -a 256 -c - >/dev/null ) <<<"$SUMS" \
-    || die "the build in $OUT changed after it was checked: build again"
+  sudo /bin/chmod 755 "$ROOT_OUT"
 }
 
 if [[ -n "$FROM" ]]; then
@@ -511,7 +521,7 @@ fi
 # --- 3. sudo, once -------------------------------------------------------------------------
 say "sudo: asked once, and kept alive for the rest of the run"
 sudo -v || die "no sudo"
-( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null || true; sleep 50; done ) &
+( while kill -0 "$$" 2>/dev/null; do sudo -n -v 2>/dev/null || true; sleep 50; done ) &
 KEEPALIVE=$!
 # A sleeping Mac suspends the run too. setup turns sleep off, unless it was told not to.
 caffeinate -i -w "$$" &
@@ -595,7 +605,7 @@ T_STOP=0
 if [[ "$RESTART_VM" == 1 ]]; then
   if [[ "$UP" == 1 ]]; then
     say "stop the daemon"
-    sudo launchctl bootout "$SERVICE" || info "(launchctl bootout said so; checking whether launchd let go)"
+    sudo /bin/launchctl bootout "$SERVICE" || info "(launchctl bootout said so; checking whether launchd let go)"
     wait_unloaded 120 || die "the daemon is still loaded 2 min after bootout"
     info "stopped"
   fi
@@ -620,7 +630,7 @@ for _ in $(seq 1 20); do S="$(state)" && break; sleep 3; done
 [[ -n "$S" ]] || die "the daemon does not answer after setup"
 if [[ "$(jq -r '.draining' <<<"$S")" == true ]]; then
   say "setup left the running daemon in place: restarting it, since only a restart ends a drain"
-  sudo launchctl kickstart -k "$SERVICE" || die "could not restart the daemon"
+  sudo /bin/launchctl kickstart -k "$SERVICE" || die "could not restart the daemon"
 fi
 
 # --- 7. verify -----------------------------------------------------------------------------
@@ -692,3 +702,5 @@ wait_for 120 "$what" "$HEALTH" || die "the daemon is not $what: see faber status
 DONE=1
 say "done: this host runs $NEW"
 "$CLI" status 2>&1 | sed -n '1,12p' || true
+exit 0
+}
