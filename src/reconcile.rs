@@ -15973,6 +15973,7 @@ pub(crate) mod tests {
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
+            token_hold: Arc::default(),
             profile_images: std::sync::Mutex::new(profile_images),
             retirements: std::sync::Mutex::new(Retirements::default()),
             verdicts_running: Arc::new(AtomicBool::new(false)),
