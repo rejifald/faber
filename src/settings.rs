@@ -1480,6 +1480,7 @@ mod tests {
         c.host.instance = "builder".into();
         c.host.pull_unqualified_images = Some(false);
         c.host.dind_requires_label = Some(true);
+        c.host.dind_repos = Some(vec!["owner/demo".into()]);
         c.host.prevent_sleep = Some(crate::config::SleepPolicy::Always);
         c.linux_vm.enabled = Some(false);
         c.linux_vm.cpus = Some(6);
