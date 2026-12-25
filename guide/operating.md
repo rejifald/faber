@@ -112,7 +112,10 @@ on_bypass = "record"
   log and on the dashboard. `"enforce"` also acts on a bypass whose code may be hostile,
   which is any but an event this Mac merely chose not to run: it kills that runner,
   deletes the repo's build cache, and holds the repo, so faber starts no runner for it
-  until you run `sudo faber repo-hold clear owner/demo`.
+  until you run `sudo faber repo-hold clear owner/demo`. It also starts no runner that a
+  refused job waiting in the same repo could be given, until that job leaves the queue.
+  That includes a job faber wouldn't pick up itself, because it asks for only some of a
+  profile's labels.
 
 Only your own config can say any of this. A repo's own `.faber/config.toml` is reachable
 from a pull request, so it can never name a gate key, and a test pins that. The boundary
