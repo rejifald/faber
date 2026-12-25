@@ -96,12 +96,14 @@ impl Group<'_> {
             }
             item.verbose_detail = Some(item.detail.clone());
         } else {
-            let briefs: Vec<String> = self
-                .steps
-                .iter()
-                .map(|s| s.brief_text())
-                .filter(|b| !b.trim().is_empty())
-                .collect();
+            // Said once: without `sudo` several steps of one item can read
+            // the same "checked when run with sudo".
+            let mut briefs: Vec<String> = Vec::new();
+            for brief in self.steps.iter().map(|s| s.brief_text()) {
+                if !brief.trim().is_empty() && !briefs.contains(&brief) {
+                    briefs.push(brief);
+                }
+            }
             item = item.detail(briefs.join(", "));
             let mut verbose = item.detail.clone();
             for st in &self.steps {
@@ -401,7 +403,7 @@ mod tests {
     use super::*;
     use crate::out::{DETAIL_COL, SUBJECT_COL};
     use crate::platform::layout::{FABER_ACCOUNT, FABER_VM_ACCOUNT};
-    use crate::setup::plan::{plan, tests::fresh_mac, tests::set_up_mac};
+    use crate::setup::plan::{plan, step, tests::fresh_mac, tests::set_up_mac, unknown};
 
     const WIDE: Style = Style {
         color: false,
@@ -604,6 +606,33 @@ mod tests {
         ));
         let dry = shown(&s, Style::PLAIN, End::DryRun);
         assert!(dry.ends_with("--dry-run: nothing changed.\n"));
+    }
+
+    /// Steps of one item that say the same thing say it once, in both views:
+    /// a preview without `sudo` cannot read several directories of one home.
+    #[test]
+    fn an_item_says_what_its_steps_share_once() {
+        let mut s = fresh_mac();
+        s.privileged = false;
+        let mut steps = vec![
+            step(Section::Accounts, Status::Ok, "home", "its mode").item("home"),
+            step(Section::Accounts, Status::Ok, "home", "its owner").item("home"),
+        ];
+        for dir in ["one", "two", "three"] {
+            steps.push(unknown(&s, Section::Accounts, dir.into(), "no access").item("home"));
+        }
+        for style in [Style::PLAIN, Style::PLAIN.verbose(true)] {
+            let out = render(&s, &steps, style, End::DryRun);
+            assert!(
+                out.contains("its mode, its owner, checked when run with sudo\n"),
+                "{out}"
+            );
+            assert_eq!(
+                out.matches("checked when run with sudo").count(),
+                1,
+                "{out}"
+            );
+        }
     }
 
     /// A refusal is listed in full right after the counts, and again first in

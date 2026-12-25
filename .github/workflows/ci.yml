@@ -212,6 +212,12 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: scripts/test-check-release-policy.sh
 
+      # An operator runs these by hand, some as root, and no other step runs them.
+      # shellcheck comes with the runner image, as git-lfs does.
+      - name: shellcheck (deploy)
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: shellcheck deploy/*.sh
+
       # Dependency advisories, licenses and sources (deny.toml) over both Cargo
       # lockfiles, and `npm audit` over both npm ones. A new advisory can turn a
       # change that touched nothing red; that is the scan working, and what clears
