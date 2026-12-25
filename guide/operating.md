@@ -425,7 +425,11 @@ wording turns urgent. It is only a warning: jobs keep running until GitHub's cut
 
 A job's own steps can write such a note too, so the warning names the job and repo it
 came from. On a profile that several repos use, it turns urgent only once jobs of two of
-them carry the same note. A note whose date is already past is ignored.
+them carry the same note; until then it says the runner *may* be retired, and it stays,
+past the date too, until a job runs without the note. A repo whose annotations faber
+can't read (no **Checks: read**) is not counted. After a restart faber knows only the
+repos that have run a job since, so for a while one repo's note can be enough. A note
+whose date is already past is ignored.
 
 To act on it:
 

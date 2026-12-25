@@ -1533,6 +1533,8 @@ pub struct RunnerRetirementView {
     /// At most three days remain, or none do, and on a profile several repos use,
     /// jobs of two of them have said so.
     pub urgent: bool,
+    /// Several repos use the profile, and only one's jobs have said so.
+    pub unconfirmed: bool,
     /// The job whose annotation said so, and when faber read it, epoch ms.
     pub job_id: u64,
     pub seen_ms: u64,
@@ -4570,7 +4572,7 @@ impl Orchestrator {
 
     /// Every standing runner-retirement warning, for the dashboard.
     fn runner_retirements(&self, now: u64) -> Vec<RunnerRetirementView> {
-        let warnings = self.retirements.lock().unwrap().warnings(now);
+        let warnings = self.retirements.lock().unwrap().warnings();
         warnings
             .into_iter()
             .map(|(profile, w)| {
@@ -4584,6 +4586,7 @@ impl Orchestrator {
                     cutoff: d.cutoff.iso(),
                     days_remaining: days,
                     urgent: w.urgent(now),
+                    unconfirmed: w.unconfirmed,
                     job_id: w.job_id,
                     seen_ms: w.seen_ms,
                     profile,
@@ -9108,7 +9111,13 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
     for (profile, c) in due {
         // Without Checks: read the annotation cannot be read here, so the
         // warning is off for this repo; the client warned once (ADR-0027).
-        if orch.gh.blocked(&c.repo, Permission::ChecksRead) {
+        let refused = || orch.gh.blocked(&c.repo, Permission::ChecksRead);
+        let unreadable = || {
+            let mut retirements = orch.retirements.lock().unwrap();
+            retirements.unreadable(&profile, &c.repo);
+        };
+        if refused() {
+            unreadable();
             continue;
         }
         let job = match orch.gh.job(&c.repo, c.job_id).await {
@@ -9133,6 +9142,9 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
                     "runner retirement: annotations for job {} in {}: {e}",
                     c.job_id, c.repo
                 );
+                if refused() {
+                    unreadable();
+                }
                 continue;
             }
         };

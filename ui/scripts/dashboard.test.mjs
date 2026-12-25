@@ -609,6 +609,7 @@ test('alarms that stop jobs are blocking; the rest are dismissable', () => {
   }
   assert.ok(run(cred({ status: 'missing', reason: 'x' }))[0].blocking);
   assert.ok(run(with_({ runner_retirements: [{ profile: 'linux', days_remaining: -1, urgent: true }] }))[0].blocking);
+  assert.ok(!run(with_({ runner_retirements: [{ profile: 'linux', days_remaining: -1, unconfirmed: true }] }))[0].blocking);
 });
 
 test('dismissed alarms leave the active list; the trust change folds acknowledged', () => {

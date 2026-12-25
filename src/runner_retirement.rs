@@ -31,7 +31,9 @@
 //! annotation too, and GitHub does not say which of the two it was. So the warning
 //! names the job and repo it came from, a date already past is not believed (that
 //! job just ran), and on a profile that several repos use it turns urgent only once
-//! jobs of two of them agree.
+//! jobs of two of them agree. Until then it says "may", and it stands, past its date
+//! too, until a job that ran without the notice clears it. A repo whose annotations
+//! faber may not read can neither agree nor clear, so it is not counted.
 //!
 //! This module is the pure state; the fetches live in [`crate::reconcile`].
 
@@ -202,7 +204,7 @@ pub fn warning_text(profile: &str, image: Option<&str>, w: &Warning, now_ms: u64
     if w.unconfirmed {
         return format!(
             "profile {profile}{image} may run an actions/runner that GitHub retires on {date}: \
-             {v}, {from}, and on no other repo's job yet. If the image has that release, {fix}"
+             {v}, {from}, and on no other repo's job. If the image has that release, {fix}"
         );
     }
     let text = match days {
@@ -278,6 +280,9 @@ struct Entry {
     warning: Option<Warning>,
     /// Up to two repos whose jobs ran here: whether the profile is shared.
     repos: Vec<String>,
+    /// The repos GitHub last refused the annotations of, newest last: not in `repos`,
+    /// and sampled only when no other has a job. At most [`MAX_PENDING`].
+    unreadable: Vec<String>,
     /// Up to two repos whose jobs reported the standing warning.
     reporters: Vec<String>,
     /// The runner release GitHub last named for a job on this profile.
@@ -298,23 +303,24 @@ impl Entry {
         self.reporters.len() < 2 && self.repos.iter().any(|r| !self.reporters.contains(r))
     }
 
-    /// The warning as it stands at `now_ms`. An unconfirmed one ends with its date.
-    fn standing(&self, now_ms: u64) -> Option<Warning> {
+    /// The warning as it stands. Its date does not end it: once the release is
+    /// retired no job runs to confirm it.
+    fn standing(&self) -> Option<Warning> {
         let mut w = self.warning.clone()?;
         w.unconfirmed = self.unconfirmed();
-        (!w.unconfirmed || days_remaining(w.deprecation.cutoff, now_ms) >= 0).then_some(w)
+        Some(w)
     }
 
-    /// The job to sample next: the latest, or while a warning is unconfirmed the
-    /// latest of a repo that has not reported it.
+    /// The job to sample next: the latest whose annotations can be read, or while a
+    /// warning is unconfirmed the latest of those whose repo has not reported it.
     fn to_sample(&self) -> Option<&Candidate> {
-        let other = (self.warning.is_some() && self.unconfirmed())
-            .then(|| {
-                let mut newest = self.pending.iter().rev();
-                newest.find(|c| !self.reporters.contains(&c.repo))
-            })
-            .flatten();
-        other.or(self.pending.last())
+        let settle = self.warning.is_some() && self.unconfirmed();
+        let readable = |c: &&Candidate| !self.unreadable.contains(&c.repo);
+        let newest = || self.pending.iter().rev().filter(readable);
+        newest()
+            .find(|c| settle && !self.reporters.contains(&c.repo))
+            .or_else(|| newest().next())
+            .or(self.pending.last())
     }
 }
 
@@ -329,7 +335,9 @@ impl Retirements {
     /// repo's latest is kept, for the [`MAX_PENDING`] repos seen last.
     pub fn finished(&mut self, profile: &str, c: Candidate) {
         let e = self.profiles.entry(profile.to_string()).or_default();
-        note_repo(&mut e.repos, &c.repo);
+        if !e.unreadable.contains(&c.repo) {
+            note_repo(&mut e.repos, &c.repo);
+        }
         e.pending.retain(|p| p.repo != c.repo);
         e.pending.push(c);
         if e.pending.len() > MAX_PENDING {
@@ -361,6 +369,23 @@ impl Retirements {
         out
     }
 
+    /// GitHub refused faber the annotations of a job of `repo`. That repo can neither
+    /// confirm nor clear a warning, so it does not make the profile a shared one.
+    pub fn unreadable(&mut self, profile: &str, repo: &str) {
+        let e = self.profiles.entry(profile.to_string()).or_default();
+        let was_unconfirmed = e.unconfirmed();
+        e.repos.retain(|r| r != repo);
+        e.unreadable.retain(|r| r != repo);
+        e.unreadable.push(repo.to_string());
+        if e.unreadable.len() > MAX_PENDING {
+            e.unreadable.remove(0);
+        }
+        if was_unconfirmed && !e.unconfirmed() {
+            // As in `observed`: it may be urgent now.
+            e.logged_day = None;
+        }
+    }
+
     /// Record what one job's annotations said about `profile`'s runner.
     ///
     /// `ran` is whether the job reported any step. Only a job that ran can clear
@@ -376,6 +401,7 @@ impl Retirements {
         now_ms: u64,
     ) -> Change {
         let e = self.profiles.entry(profile.to_string()).or_default();
+        e.unreadable.retain(|r| r != repo);
         note_repo(&mut e.repos, repo);
         // An annotation read for free counts as this profile's sample.
         e.last_sample_ms = Some(now_ms);
@@ -423,7 +449,7 @@ impl Retirements {
         let today = now_ms / DAY_MS;
         let mut out = Vec::new();
         for (profile, e) in &mut self.profiles {
-            let Some(w) = e.standing(now_ms) else {
+            let Some(w) = e.standing() else {
                 continue;
             };
             if e.logged_day == Some(today) {
@@ -436,10 +462,10 @@ impl Retirements {
     }
 
     /// Every standing warning, by profile name.
-    pub fn warnings(&self, now_ms: u64) -> Vec<(String, Warning)> {
+    pub fn warnings(&self) -> Vec<(String, Warning)> {
         self.profiles
             .iter()
-            .filter_map(|(p, e)| e.standing(now_ms).map(|w| (p.clone(), w)))
+            .filter_map(|(p, e)| e.standing().map(|w| (p.clone(), w)))
             .collect()
     }
 
@@ -667,33 +693,70 @@ mod tests {
         r.finished("docker", cand(2));
         assert_eq!(r.due(now)[0].1, cand(2), "the latest");
         r.observed("docker", REPO, 2, Some(dep()), true, now);
-        assert!(r.warnings(now)[0].1.unconfirmed);
+        assert!(r.warnings()[0].1.unconfirmed);
         assert_eq!(r.log_due(now).len(), 1);
         // Saying it again does not confirm it.
         r.observed("docker", REPO, 3, Some(dep()), true, now);
-        assert!(r.warnings(now)[0].1.unconfirmed);
+        assert!(r.warnings()[0].1.unconfirmed);
         assert!(r.log_due(now).is_empty());
 
         r.finished("docker", other(4));
         r.finished("docker", cand(5));
         assert_eq!(r.due(now + every)[0].1, other(4), "the one to settle it");
         r.observed("docker", "owner/other", 4, Some(dep()), true, now + every);
-        assert!(r.warnings(now + every)[0].1.urgent(now + every));
+        assert!(r.warnings()[0].1.urgent(now + every));
         assert_eq!(r.log_due(now + every).len(), 1, "urgent is logged at once");
         // Confirmed, it stands past its date.
-        assert_eq!(r.warnings(now + 72 * every).len(), 1);
+        assert_eq!(r.warnings().len(), 1);
     }
 
     #[test]
-    fn an_unconfirmed_warning_ends_with_its_date() {
+    fn an_unconfirmed_warning_outlives_its_date_until_a_clean_job() {
         let now = at("2026-09-24T10:00:00Z");
         let mut r = Retirements::default();
         r.observed("docker", "owner/other", 1, None, true, now);
         r.observed("docker", REPO, 2, Some(dep()), true, now);
-        assert_eq!(r.warnings(now).len(), 1);
+        assert_eq!(r.warnings().len(), 1);
         let next_day = at("2026-09-25T10:00:00Z");
-        assert!(r.warnings(next_day).is_empty());
-        assert!(r.log_due(next_day).is_empty());
+        let w = &r.warnings()[0].1;
+        assert!(w.unconfirmed && !w.urgent(next_day));
+        assert_eq!(r.log_due(next_day).len(), 1);
+        let cleared = r.observed("docker", "owner/other", 3, None, true, next_day);
+        assert_eq!(cleared, Change::Cleared);
+        assert!(r.warnings().is_empty());
+    }
+
+    /// A repo whose annotations GitHub refuses can never agree, so it must not hold a
+    /// warning back, nor take the samples of the repos that can be read.
+    #[test]
+    fn a_repo_that_cannot_be_read_does_not_count() {
+        let every = SAMPLE_EVERY.as_millis() as u64;
+        let now = at("2026-09-22T10:00:00Z");
+        let private = |job_id| Candidate {
+            repo: "owner/private".into(),
+            ..cand(job_id)
+        };
+        let mut r = Retirements::default();
+        r.finished("docker", private(1));
+        r.observed("docker", REPO, 2, Some(dep()), true, now);
+        assert!(!r.warnings()[0].1.urgent(now));
+        assert_eq!(r.log_due(now).len(), 1);
+        r.unreadable("docker", "owner/private");
+        assert!(r.warnings()[0].1.urgent(now));
+        assert_eq!(r.log_due(now).len(), 1, "urgent is logged at once");
+
+        r.finished("docker", cand(3));
+        r.finished("docker", private(4));
+        assert!(
+            r.warnings()[0].1.urgent(now),
+            "its next job changes nothing"
+        );
+        assert_eq!(r.due(now + every)[0].1, cand(3));
+        // Alone, it is still tried: the token may have gained the permission.
+        r.finished("docker", private(5));
+        assert_eq!(r.due(now + 2 * every)[0].1, private(5));
+        r.observed("docker", "owner/private", 5, Some(dep()), true, now);
+        assert!(r.profiles["docker"].unreadable.is_empty());
     }
 
     /// With one repo on the profile there is nobody to agree with, and nobody
@@ -703,7 +766,7 @@ mod tests {
         let now = at("2026-09-22T10:00:00Z");
         let mut r = Retirements::default();
         r.observed("docker", REPO, 1, Some(dep()), true, now);
-        assert!(r.warnings(now)[0].1.urgent(now));
+        assert!(r.warnings()[0].1.urgent(now));
     }
 
     #[test]
@@ -759,7 +822,7 @@ mod tests {
             Change::Unchanged
         );
         assert_eq!(r.runner_version("docker"), Some("2.335.1"));
-        let w = r.warnings(1_000);
+        let w = r.warnings();
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].1.job_id, w[0].1.seen_ms), (2, 2_000));
         // A runner that died before its first step says nothing either way.
@@ -767,12 +830,12 @@ mod tests {
             r.observed("docker", REPO, 3, None, false, 3_000),
             Change::Unchanged
         );
-        assert_eq!(r.warnings(1_000).len(), 1);
+        assert_eq!(r.warnings().len(), 1);
         assert_eq!(
             r.observed("docker", REPO, 4, None, true, 4_000),
             Change::Cleared
         );
-        assert!(r.warnings(1_000).is_empty());
+        assert!(r.warnings().is_empty());
         assert_eq!(
             r.observed("docker", REPO, 5, None, true, 5_000),
             Change::Unchanged
@@ -815,8 +878,8 @@ mod tests {
         let mut r = Retirements::default();
         r.observed("docker", REPO, 1, Some(dep()), true, 1_000);
         r.observed("other", REPO, 2, None, true, 1_000);
-        assert_eq!(r.warnings(1_000).len(), 1);
-        assert_eq!(r.warnings(1_000)[0].0, "docker");
+        assert_eq!(r.warnings().len(), 1);
+        assert_eq!(r.warnings()[0].0, "docker");
         assert_eq!(r.runner_version("other"), None);
     }
 }

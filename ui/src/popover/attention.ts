@@ -75,7 +75,7 @@ function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev
   const more = list.length > 1 ? ` (+${list.length - 1} more)` : '';
   const d = r.days_remaining;
   const head =
-    d > 1 ? `Runner retiring in ${d} days` : d === 1 ? 'Runner retiring tomorrow' : d === 0 ? 'Runner retiring today' : 'Runner retired';
+    r.unconfirmed ? 'Runner may be retiring' : d > 1 ? `Runner retiring in ${d} days` : d === 1 ? 'Runner retiring tomorrow' : d === 0 ? 'Runner retiring today' : 'Runner retired';
   return {
     key: `retire:${r.profile}`,
     sev,
@@ -84,10 +84,12 @@ function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev
     // every profile in it, so any joining or leaving shows the row again.
     ident: list.length === 1 ? retireIdent(r) : list.map(retireIdent).join(','),
     // A runner already past its cutoff runs no job; one still retiring does.
-    blocking: d < 0,
+    blocking: d < 0 && !r.unconfirmed,
     parts: [
       { strong: `${head}: ${r.profile}` },
-      `${more} — actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Rebuild with a newer RUNNER_VERSION.`,
+      r.unconfirmed
+        ? `${more} — only one repo's jobs say actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Check the image's version.`
+        : `${more} — actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Rebuild with a newer RUNNER_VERSION.`,
     ],
   };
 }

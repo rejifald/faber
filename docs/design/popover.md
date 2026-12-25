@@ -158,7 +158,7 @@ update notices that need the operator:
 | bad | A class OOM-killed on recent runs and held at the escalation threshold, with how many of its last runs it was killed on and the reservation it is held at (GiB, runner + dind); the worst named, the rest counted ([ADR-0053](../adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)) | **Pin at N GiB**: the caps the daemon says stop the OOMs (`pin_runner_mib` + `pin_dind_mib`), through `set_pin`, after an in-row confirmation (question, consequence, Cancel / **Pin**, focus on Cancel, Escape cancels: it grants past the threshold, #385); none from an older daemon |
 | warn | Trust bypasses with enforcement off (ADR-0030) | — |
 | warn | Jobs refused here (#95, #97) | — |
-| warn | Runner retiring later (#64) | — |
+| warn | Runner retiring later (#64), or one that may be: only one of the profile's repos reports it | — |
 | bad | Wall red, or its anchor out of date (ADR-0026) | — |
 | warn | Linux image out of date (ADR-0026) | — |
 | bad | No macOS VM session (ADR-0051), or no machine share for macOS VMs (ADR-0021), with how many macOS jobs wait and what to do; warn while none waits | — |
