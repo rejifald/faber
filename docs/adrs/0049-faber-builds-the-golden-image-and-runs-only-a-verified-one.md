@@ -110,9 +110,8 @@ long as it runs:
 - **What it takes.** An escape from a VM into `_faber_vm`, present while an operator
   builds an image. ADR-0026 keeps an installed image out of that account's reach; it
   does not cover one still being built.
-- **What would not show it.** The import's hashes are taken from the finished bundle, so
-  they prove the copy and not the build. The verification of §7 runs inside the image it
-  checks.
+- **What the later checks prove.** The import's hashes prove the copy, and §7 proves the
+  image is ready for jobs. Neither vouches for the build itself.
 - **What an operator can do.** After a suspected escape, do not trust images built since:
   rebuild from a new `prepare`, on a host whose `_faber_vm` is known to be clean.
 
