@@ -247,7 +247,7 @@ export function Popover({
           <MenuItem shortcut="⌘⇧F" onClick={() => void send(invoke, commands.showPanel()).catch(() => {})}>
             Open panel
           </MenuItem>
-          <MenuItem onClick={() => void send(invoke, commands.openDashboard()).catch(() => {})}>Open dashboard</MenuItem>
+          <MenuItem onClick={() => void send(invoke, commands.openDashboard()).catch(() => {})}>Open dashboard in browser</MenuItem>
           <MenuCheckboxItem
             checked={autostart}
             onCheckedChange={(on) =>
@@ -309,8 +309,10 @@ export function Popover({
         </span>
         <p className="text-title font-semibold text-fg-strong">Daemon offline</p>
         <p className="text-body text-muted">faber isn’t reachable right now.</p>
-        <p className="mb-lg font-mono text-caption wrap-break-word text-faint">
-          {[snap.base_url, snap.error].filter(Boolean).join(' — ')}
+        {/* The address it tried, then why it failed, each on its own line: joined, the reason wrapped mid-phrase. */}
+        <p className="mb-lg flex flex-col font-mono text-caption wrap-break-word text-faint">
+          {snap.base_url && <span>{snap.base_url}</span>}
+          {snap.error && <span>{snap.error}</span>}
         </p>
         <Button size="lg" variant="primary" icon={ExternalLink} onClick={() => void send(invoke, commands.openDashboard()).catch(() => {})}>
           Open dashboard in browser
@@ -513,7 +515,8 @@ export function Popover({
             {hosts}
           </>
         )}
-        <div className="flex items-center justify-between border-t border-border px-sm py-xs">
+        {/* Pause is a ghost, so the row insets it until its icon sits on the card's text column; Resume is filled, so its box starts there. */}
+        <div className={`flex items-center justify-between border-t border-border py-xs pr-sm ${paused ? 'pl-xl' : 'pl-2xs'}`}>
           <Button
             size="lg"
             variant={paused ? 'primary' : 'ghost'}

@@ -4,7 +4,8 @@ These pages are for people changing faber's own code. If you run faber, start wi
 the [guide](../guide/README.md) instead.
 
 - [`adrs/`](adrs/): the decision records, one per decision, numbered in order.
-- [`design/`](design/): the design guidelines and the anatomy of each surface.
+- [`design/`](design/): the design guidelines, the anatomy of each surface, and the design
+  decision records ([`design/decisions/`](design/decisions/README.md)).
 - [`specs/`](specs/): what a decided change must do, written before it is built.
 - The other files here each describe one internal subsystem or protocol.
 

@@ -1061,7 +1061,7 @@ One gate as a row that opens in place, like a job group: its bar is the row, and
 
 ### GaugeBar
 
-One gate in force as a row: its name, marked "binds" on the gate that limits the next job, its real figures ("5.5 / 8.0 GiB"), and a 6 px bar under them. The binding gate's bar takes the accent, or amber while something waits; a CPU gate not in `auto` is faint. Slots draw one segment per slot. A tick marks where the next typical job would no longer fit. It has no padding of its own: the gate row that holds it sets that.
+One gate in force as a row: its name, marked "binds" on the gate that limits the next job, its real figures ("5.5 / 8.0 GiB"), and a 6 px bar under them. The binding gate's caption and bar are strong ink, and amber only while something waits there, so colour on a gauge always means a job waits; a CPU gate not in `auto` is faint. Slots draw one segment per slot. A tick marks where the next typical job would no longer fit, cut out of the fill once the fill passes it. It has no padding of its own: the gate row that holds it sets that.
 
 - **Use when:** the summary of a GateRow, one per gate in force (popover.md § Hero); alone, the loading frame.
 - **States:** default, binding, binding while something waits, not gated, slots, slots binding, no fit mark, loading

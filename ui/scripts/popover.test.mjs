@@ -5,6 +5,8 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
 const ui = join(import.meta.dirname, '..');
@@ -289,7 +291,7 @@ test('an all-waiting group has no note: only its open job lines say why', () => 
   }
 });
 
-test('the binding gauge is amber while claims are parked, the accent otherwise', () => {
+test('the binding gauge is marked "binds", and warns while claims are parked', () => {
   const parked = gauges.bindingGate(fx.waiting.state);
   assert.deepEqual(parked, { gate: 'memory', parked: true });
   const mem = gauges.gaugeModels(fx.waiting.state.budget, parked.gate, parked.parked).find((r) => r.key === 'mem');
@@ -298,6 +300,49 @@ test('the binding gauge is amber while claims are parked, the accent otherwise',
   assert.match(mem.aria, /, binds$/);
   const idle = gauges.bindingGate(fx.idle.state);
   assert.deepEqual(idle, { gate: 'memory', parked: false });
+});
+
+// decisions/colour-on-a-gauge-means-a-job-waits.md: the bar as drawn, since the tone is chosen in
+// the block and not in the model.
+test('a gauge takes colour only while a job waits', async () => {
+  const { GaugeBar } = await server.ssrLoadModule('/src/blocks/GaugeBar.tsx');
+  const draw = (gauge) => renderToStaticMarkup(React.createElement(GaugeBar, { gauge }));
+  const models = (snap) => {
+    const { gate, parked } = gauges.bindingGate(snap.state);
+    return gauges.gaugeModels(snap.state.budget, gate, parked);
+  };
+  const mem = (snap) => models(snap).find((g) => g.key === 'mem');
+
+  const binding = mem(fx.idle);
+  assert.equal(binding.bind, 'ok');
+  assert.match(draw(binding), /text-fg-strong/, 'the binding gate is named in strong ink');
+  assert.match(draw(binding), /class="fill-fg"/, 'and filled in ink');
+
+  const waiting = mem(fx.waiting);
+  assert.equal(waiting.bind, 'warn');
+  assert.match(draw(waiting), /text-amber/);
+  assert.match(draw(waiting), /class="fill-amber"/);
+
+  const plain = models(fx.idle).filter((g) => !g.bind);
+  assert.ok(plain.length > 0, 'the idle card has gates that do not bind');
+  const calm = [binding, ...plain].map(draw).join('');
+  assert.doesNotMatch(calm, /amber/, 'no amber while nothing waits');
+  assert.doesNotMatch(calm + draw(waiting), /accent/, 'no gauge takes the accent');
+
+  // The slots gauge draws segments, not a fill: the same tones.
+  const slots = (parked) => draw(gauges.gaugeModels(fx.busy.state.budget, 'ceiling', parked).find((g) => g.key === 'slots'));
+  assert.match(slots(false), /fill-fg/);
+  assert.doesNotMatch(slots(false), /amber|accent/);
+  assert.match(slots(true), /fill-amber/);
+});
+
+test('the fit mark is cut out of the fill once the fill passes it', async () => {
+  const { GaugeBar } = await server.ssrLoadModule('/src/blocks/GaugeBar.tsx');
+  const base = gauges.gaugeModels(fx.idle.state.budget, null, false).find((g) => g.key === 'mem');
+  const line = (fill, mark) => /<line[^>]*>/.exec(renderToStaticMarkup(React.createElement(GaugeBar, { gauge: { ...base, fill, mark } })))?.[0] ?? '';
+  assert.match(line(0.2, 0.6), /stroke-fg-strong/, 'ahead of the fill it is ink on the track');
+  assert.match(line(0.8, 0.6), /stroke-bg/, 'under the fill it is the card showing through');
+  assert.equal(line(0.8, null), '', 'no mark, no tick');
 });
 
 test('no row or group text joins facts with a middle dot', () => {

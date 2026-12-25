@@ -27,7 +27,7 @@ const column = (...gauges: GaugeModel[]) => (
 
 /** Memory, CPU and disk, none binding: each with its fit mark. */
 export const Default: Story = { render: () => column(gauge('mem'), gauge('cpu'), gauge('disk')) };
-/** Memory binds: its name marked "binds", and the bar in the accent. */
+/** Memory binds: its name marked "binds" in strong ink, and the bar filled in ink. */
 export const Binding: Story = { render: () => column(gauge('mem', 'memory')) };
 /** Memory sized at p75 binds, with a double-digit figure: the name gives way, "binds" stays. */
 export const BindingLongCaption: Story = {

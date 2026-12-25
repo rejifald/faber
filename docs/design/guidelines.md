@@ -13,10 +13,13 @@ end hold for any user interface (§ General rules); a faber rule that departs fr
 and gives the reason (§ Overrides of the general rules).
 
 A design review reads this file on every UI PR, and each heading below becomes a row of the
-review.
+review. It also reads every accepted [design decision record](decisions/README.md) (DDR) whose
+**applies-to** names a surface the PR touches.
 
 Each rule says **why** and how it is **enforced**: `test` or `review`. Its source is an ADR, a
-design doc, or an owner decision with its date.
+design doc, a DDR, or an owner decision with its date. A rule decided in a DDR is stated here in
+a line or two and links its record, which holds the reasoning, what was considered, and the
+sweep.
 
 faber has two surfaces:
 
@@ -94,7 +97,8 @@ faber has two surfaces:
   and the front door's one list of view paths (`src/control.rs`).
 
 - **Left-click on the menu-bar icon opens the popover.** It closes on blur. Its **⋯** menu
-  holds the panel, the dashboard, Start at login, and Quit. *Source:* `popover.md`.
+  holds Limits, Settings, the panel, the dashboard in the browser, Start at login, the app's
+  update wait, and Quit. *Source:* `popover.md`.
 - **The ⋯ menu is HTML drawn as a macOS menu, not a native `NSMenu`,** because a native menu
   takes key focus and the popover closes on blur. Escape or a click outside closes it.
   ⌘⇧F and ⌘Q work with the menu closed. *Source:* `popover.md`, owner 2026-10-17.
@@ -116,7 +120,7 @@ faber has two surfaces:
 - **Contrast meets WCAG AA:** 4.5:1 for text, 3:1 for large text and UI marks (focus rings,
   tab underlines, checkboxes, status dots, note markers), in both themes and on every page
   surface. Accent-coloured text, focus rings, tab underlines and checkboxes use
-  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the gauge arc, the budget
+  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the budget
   bar, the primary behind `--accent-ink`, the logo); it is too light for text.
   *Why:* the dashboard's light mode put amber links on the page at 2.69:1. *Source:* owner,
   2026-10-18. *Enforced:* test (`tests/design_tokens.rs`, over the token pairs in
@@ -135,9 +139,15 @@ faber has two surfaces:
 - **A genuine one-off** (a mask stop, a fully transparent fade stop) carries
   `/* design-tokens: allow (<reason>) */` on the same line. The test rejects a marker without
   a reason.
-- **The binding ring takes the accent, or amber while something waits.** Attention rows are
-  coloured by severity: red, then amber, then neutral. *Source:* `popover.md`. *Enforced:*
-  review.
+- **Colour on a gauge means a job waits**
+  ([DDR](decisions/colour-on-a-gauge-means-a-job-waits.md)). The binding gate's caption and
+  bar are strong ink, and amber only while a claim is parked there. No gauge takes the accent,
+  and the fit mark is cut out of a fill that passes it. *Why:* the accent is amber, so "binds"
+  and "something waits" were one hue, and an idle card's one coloured mark read as a warning.
+  *Source:* owner, 2026-12-25 (was: the accent, or amber while something waits). *Enforced:*
+  test (`ui/scripts/popover.test.mjs`).
+- **Attention rows are coloured by severity:** red, then amber, then neutral. *Source:*
+  `popover.md`. *Enforced:* review.
 
 ## Scales
 
@@ -194,6 +204,11 @@ faber has two surfaces:
 
 - **Pause/Resume is the popover's one button.** Reconcile is a small secondary control,
   because the daemon reconciles on its own. *Source:* `popover.md`. *Enforced:* review.
+- **A menu's items are regular weight**
+  ([DDR](decisions/menu-items-are-regular-weight.md)). Weight never marks one item among the
+  others: the danger tone, the check and the faint shortcut do. *Why:* every item was semibold,
+  the weight the card keeps for what it wants read first. *Source:* owner, 2026-12-25.
+  *Enforced:* test (`ui/scripts/popover-app.test.mjs`, over the kit's `Menu`).
 - **Every control sizes from one ladder, the kit's `size` prop** ([ADR-0039](../adrs/0039-every-control-sizes-from-one-ladder.md), ADR-0042,
   owner 2026-10-18). `sm` is 20 px, for inline row actions and chips. `md` is 26 px, for menu
   items, the ⋯ button, tabs and inputs. `lg` is 32 px, for a surface's own actions. Each step

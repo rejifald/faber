@@ -107,11 +107,18 @@ faber v0.3.12 | app v0.3.11      (disabled; the app part only when it differs)
 Limits…
 Settings…           ⌘,
 Open panel          ⌘⇧F
-Open dashboard
+Open dashboard in browser
 ✓ Start at login
+App update wait: 24 h
 ─────────────
 Quit faber           ⌘Q
 ```
+
+Items are regular weight
+([DDR](decisions/menu-items-are-regular-weight.md)). "App update wait" shows how long the app
+waits after a release before it installs it, a day unless set; a press moves it to the next of
+1 h, 6 h, 24 h and 72 h, and the menu stays open. The label shows what the app reports it
+saved.
 
 It collects what the footer used to carry. The menu is HTML rather than a
 native `NSMenu`: the popover closes when it loses focus, and a native menu
@@ -209,10 +216,13 @@ next job of typical size (`budget.headroom.job_mib` / `job_mcpu`, or the 3 GiB
 disk charge) would no longer fit. A fill past the mark is why a claim waits.
 The tick spans the bar's height and never sticks out.
 
-The bar for the **binding gate** takes the accent colour, or amber while
-something waits, and its caption keeps the gate's name with "binds" after it,
-in the same tone ("Memory binds"; owner 2026-10-26). The binding gate is chosen
-this way:
+The bar for the **binding gate** is strong ink, and amber only while something
+waits there, so colour on a gauge always means a job waits
+([DDR](decisions/colour-on-a-gauge-means-a-job-waits.md), owner 2026-12-25;
+was: the accent, or amber). Its caption keeps the gate's name with "binds"
+after it, in the same tone ("Memory binds"; owner 2026-10-26). Under a fill
+that has passed it, the fit mark is cut out of the fill in the card's colour.
+The binding gate is chosen this way:
 
 - **Something is waiting.** It is the gate with the most claims parked at it
   now (`budget.gates[g].parked_now`).
