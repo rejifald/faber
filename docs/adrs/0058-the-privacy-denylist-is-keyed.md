@@ -138,6 +138,9 @@ is then in the Terraform state, which stays on the owner's machine.
   `extra-names` file first, or the rotation drops it. That protects the names
   from then on, not the digests already published. Losing the key costs the
   same rotation, and nothing else.
+- Since 2026-12-25 the pull request scan also reads every line, path, binary file
+  and author its commits add, not only the last state. A hit there is an alarm:
+  the push has already published it, and no later commit takes it back.
 - `DENIED` still shows how many names there are.
 - Some spellings are still missed:
   - a name inside an all-lower-case run with no boundary (`widgetcoclient`);

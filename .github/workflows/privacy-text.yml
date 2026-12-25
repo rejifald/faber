@@ -4,7 +4,9 @@ name: Privacy (text)
 # covers the other half of what a public repo publishes: commit messages, branch
 # names, PR titles and bodies, issue text and comments. A PR's commit messages
 # and the release notes generated from them are covered by the `pull_request`
-# leg, because the notes are built from those same messages and PR titles.
+# leg, because the notes are built from those same messages and PR titles. So is
+# what each of its commits adds and who wrote it (scripts/privacy-history.sh):
+# the tree gate sees only the last state, and a branch publishes every one.
 #
 # Posted text is already public by the time this runs, so the issue/comment legs
 # are an alarm, not a prevention: a failed run is the signal to edit or delete
@@ -115,7 +117,7 @@ jobs:
             end | map(select(. != null)) | join("\n\n")' \
             "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/scan/event.txt"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git log "$BASE_SHA..$HEAD_SHA" --format=%B > "$RUNNER_TEMP/scan/commits.txt"
+            scripts/privacy-history.sh "$BASE_SHA" "$HEAD_SHA" "$RUNNER_TEMP/scan"
           fi
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -136,10 +138,10 @@ jobs:
         env:
           FABER_PRIVACY_KEY: ${{ secrets.FABER_PRIVACY_KEY }}
           FABER_PRIVACY_KEY_REQUIRED: "true"
-        run: target/debug/examples/privacy_scan "$RUNNER_TEMP"/scan/*.txt
+        run: target/debug/examples/privacy_scan "$RUNNER_TEMP"/scan/*
 
       # Neither variable reaches this one: it checks credentials and home paths,
       # and warns that names were skipped.
       - name: Scan, names skipped (matches are never printed)
         if: steps.trust.outputs.trusted != 'true'
-        run: target/debug/examples/privacy_scan "$RUNNER_TEMP"/scan/*.txt
+        run: target/debug/examples/privacy_scan "$RUNNER_TEMP"/scan/*
