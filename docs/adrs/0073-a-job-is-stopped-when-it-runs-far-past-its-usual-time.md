@@ -120,7 +120,7 @@ that runs it.
   never frozen.
 - **The limit belongs to the job the runner actually runs.** A runner is pinned to neither
   its job nor its run (`src/docker.rs:1495`), and ADR-0070, which would pin it to a run, is
-  proposed and not built. The class and `started_at` therefore come from the executed job:
+  accepted and not built. The class and `started_at` therefore come from the executed job:
   the job whose `runner_name` is this runner, which `harvest_executed`
   (`src/reconcile.rs:8032`) already maps each discovery cycle. Its `ExecutedJob` record
   gains the job's `started_at`, which the jobs GitHub returns already carry

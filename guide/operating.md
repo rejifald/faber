@@ -530,10 +530,17 @@ mid-run has no hook waiting, because its hook let it through before the restart.
 knows that from a `job_start` line it wrote to the audit log at the time, and leaves
 the job running if your gate still allows it.
 
-If faber can't judge the job within `job_start_search_secs` of the restart, because
-GitHub isn't answering, the earlier decision stands for now and the job runs on. faber
+If GitHub stops answering after faber has booted, and faber can't judge the job within
+`job_start_search_secs`, the earlier decision stands for now and the job runs on. faber
 records that as a `job_start` fault, `not_judged_again`, and looks again about once a
 minute. When GitHub answers, it closes the fault with `recovered`, or stops the job.
+
+**Known limit: a restart while GitHub is unreachable.** faber then waits in standby and
+tries again about once a minute. Running jobs carry on, but until GitHub answers faber
+judges none of them, stops none, not even one your gate now refuses, and records nothing
+about them. When GitHub answers, faber adopts the jobs and judges them as above. On a Mac that
+records, a job on a private repository that was starting during the restart may run with no
+verdict ([rejifald/faber#161](https://github.com/rejifald/faber/issues/161)).
 
 faber stops an adopted job, and records `stopped_after_start`, in three cases:
 

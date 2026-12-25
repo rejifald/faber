@@ -1,7 +1,7 @@
 ---
 title: A repo orders its own jobs, and a run's runner serves only that run
 type: adr
-status: proposed
+status: accepted
 date: 2026-12-04
 owner: rejifald
 ---
@@ -10,15 +10,17 @@ owner: rejifald
 
 ## Status
 
-proposed (2026-12-04). The owner chose the direction: a repo declares the order of its
-own jobs, and faber follows it. The rest of this ADR is the design that direction needs.
+accepted (2026-12-25). Proposed on 2026-12-04, after the owner chose the direction: a repo
+declares the order of its own jobs, and faber follows it. The rest of this ADR is the design
+that direction needs. The owner accepted it as written. Nothing is built yet:
+[rejifald/faber#232](https://github.com/rejifald/faber/issues/232) holds the breakdown.
 
 Every statement below about faber's code was checked against `main` at
 `6c6eaa361175bc062ff7b88f1d3ee1fb6c2b9cdd`.
 
 It amends three points of
 [ADR-0057](0057-an-operator-ranks-claims-by-rules-a-pull-request-cannot-meet.md), which
-is itself proposed:
+is still proposed:
 
 - Its last alternative, "Pinning runners to their job … Not available". A runner can be
   pinned to its *run*, and that is enough (decision 1).

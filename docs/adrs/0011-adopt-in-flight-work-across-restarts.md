@@ -298,6 +298,10 @@ carries `class` only when the sample was actually fed to the live learner, which
 is what keeps startup replay consistent with live learning. Adopted runs simply
 join lifetime-cap kills and idle reclaims in that category.
 
+An adopted run that was OOM-killed does carry `class`, and its line also records
+the partial peaks. So the line says `adopted: true`, and the replay takes the kill
+alone from it, as the live learner did.
+
 Adoption also **re-seeds the `OomLedger`** (`src/retry.rs`) from the same
 inspection — state that is silently lost on every restart today.
 
