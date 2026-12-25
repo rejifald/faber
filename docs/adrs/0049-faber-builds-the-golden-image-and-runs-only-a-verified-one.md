@@ -102,6 +102,25 @@ narrows ADR-0025's rule that only `_faber_vm` runs VMs: the one exception is a
 VM with no network device, and ADR-0025 gets that note when this ADR is
 accepted.
 
+**What the build trusts.** *Added 2026-12-25.* The build VM runs as `_faber_vm`, the
+account that also runs the Linux VM jobs use, and the build bundle belongs to that
+account until root imports it. So the build trusts every process of `_faber_vm` for as
+long as it runs:
+
+- **What it takes.** An escape from a VM into `_faber_vm`, present while an operator
+  builds an image. ADR-0026 keeps an installed image out of that account's reach; it
+  does not cover one still being built.
+- **What would not show it.** The import's hashes are taken from the finished bundle, so
+  they prove the copy and not the build. The verification of §7 runs inside the image it
+  checks.
+- **What an operator can do.** After a suspected escape, do not trust images built since:
+  rebuild from a new `prepare`, on a host whose `_faber_vm` is known to be clean.
+
+The owner accepted this for now (2026-12-25). What would close it is a separate account
+that only builds images, and an import that takes the bundle from it. That changes
+ADR-0025's accounts and needs `sudo faber setup` on every host, so it is a decision of
+its own.
+
 **The build needs the wall first.** On a new host the order is `sudo faber
 setup` without `--golden-image` (the flag is already optional), then `prepare`,
 then `build`. The cut runbook (kept with the legacy repository) changes with the
