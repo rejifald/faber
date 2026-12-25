@@ -77,7 +77,7 @@ use tracing::{debug, info, warn};
 use crate::audit::now_ms;
 use crate::config::{AutoLimitConfig, CpuConfig, DiskAdmission, HardCeiling, Hold};
 use crate::cotenant::{self, CoTenantPeak, CoTenantView};
-use crate::docker::{self, CpuUsage, Limits, RunReport};
+use crate::docker::{self, Limits};
 use crate::host::{self, DiskReading, ShortOfRoom};
 use crate::learner::{ClassViews, Learner, Outcome, Rules, Warning};
 use crate::machine::{
@@ -95,9 +95,7 @@ use crate::vm::verify::{Standing, Summary};
 use crate::wall::report::Judgement;
 use admission::{decide, Decision, DiskGate, Facts, SetAside};
 
-pub use crate::learner::{
-    learnable_under, replayed_sample, CapStatus, ClassCapView, OomHeldView, Sizing,
-};
+pub use crate::learner::{CapStatus, ClassCapView, FinishedRun, OomHeldView, Sizing};
 
 /// A per-class key: `repo::workflow_id::job_name`. Stable across runs (matrix
 /// cells stay distinct via `job_name`), immutable across renames (`workflow_id`).
@@ -1169,12 +1167,6 @@ impl Limiter {
     #[cfg(test)]
     pub(crate) fn set_reserve_for_test(&self, setting: crate::config::ReserveSetting) {
         self.cfg.write().unwrap().reserve = setting;
-    }
-
-    /// The report as the learner should see it (ADR-0033 §5), or `None` to keep
-    /// the run out of it. See [`learnable_under`].
-    pub fn learnable(&self, report: &RunReport) -> Option<RunReport> {
-        learnable_under(self.reserve_mode(), report)
     }
 
     /// The settings a class is learned under, as configured now.
@@ -2797,20 +2789,46 @@ impl Limiter {
         }
     }
 
-    /// Fold one finished run into the class's learned caps and CPU shares (see
-    /// [`Learner::record_run`]). Surfaces a warning when a run escalated.
-    pub fn record_run(&self, class: &str, label: &str, report: &RunReport) {
-        let rules = self.rules();
-        let budget = self.budget_mib.load(Ordering::SeqCst);
+    /// Learn from a run that has just ended (see [`Learner::learn`]), and surface a
+    /// warning when its class escalated. Returns whether the run taught anything,
+    /// which is what its `outcome` line's `class` records.
+    pub fn learn(&self, class: &str, label: &str, run: &FinishedRun) -> bool {
         let mut warnings = self.warnings.lock().unwrap();
-        let outcome = self
-            .learner
-            .record_run(class, label, report, &rules, budget);
+        let Some(outcome) = self.fold(class, label, run) else {
+            return false;
+        };
         let oom_bumped = outcome.oom_bumped;
         self.apply(&mut warnings, class, outcome);
         if let Some((runner, dind)) = oom_bumped {
             info!("{label}: OOM force-bumped cap to runner={runner} dind={dind} MiB");
         }
+        true
+    }
+
+    /// Learn from a run in the audit log (startup only), so caps survive a restart
+    /// without a re-profiling storm. It restores the state the live run left and says
+    /// nothing: warnings are for live runs.
+    pub fn replay(&self, class: &str, label: &str, run: &FinishedRun) {
+        self.fold(class, label, run);
+    }
+
+    /// [`Learner::learn`] under the config and the budget in force.
+    fn fold(&self, class: &str, label: &str, run: &FinishedRun) -> Option<Outcome> {
+        let budget = self.budget_mib.load(Ordering::SeqCst);
+        self.learner.learn(
+            class,
+            label,
+            run,
+            self.reserve_mode(),
+            &self.rules(),
+            budget,
+        )
+    }
+
+    /// [`Self::learn`] from a report, for tests that need a class learned.
+    #[cfg(test)]
+    pub(crate) fn record_run(&self, class: &str, label: &str, report: &docker::RunReport) {
+        self.learn(class, label, &report.into());
     }
 
     /// Act on what the learner says changed: the class's panel warnings, and the
@@ -2853,40 +2871,6 @@ impl Limiter {
     /// [`Learner::pinned_caps`].
     pub fn pinned_caps(&self) -> HashMap<String, Limits> {
         self.learner.pinned_caps()
-    }
-
-    /// Seed a class's rolling window from one replayed outcome (startup only): see
-    /// [`Learner::seed_censored`].
-    pub fn seed_censored(
-        &self,
-        class: &str,
-        label: &str,
-        runner: (Option<u64>, bool),
-        dind: (Option<u64>, bool),
-    ) {
-        let budget = self.budget_mib.load(Ordering::SeqCst);
-        self.learner
-            .seed_censored(class, label, runner, dind, &self.rules(), budget);
-    }
-
-    /// Seed a class's CPU windows from one replayed outcome (startup only): see
-    /// [`Learner::seed_cpu`].
-    pub fn seed_cpu(
-        &self,
-        class: &str,
-        label: &str,
-        runner: Option<CpuUsage>,
-        applied_runner_mcpu: u64,
-        dind: Option<CpuUsage>,
-    ) {
-        self.learner.seed_cpu(
-            class,
-            label,
-            runner,
-            applied_runner_mcpu,
-            dind,
-            &self.rules(),
-        );
     }
 
     // --- live tuning + probes ---------------------------------------------
@@ -4025,7 +4009,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
-    use crate::docker::ResourceLimits;
+    use crate::docker::{CpuUsage, ResourceLimits, RunReport};
     use crate::learner::container_limits;
     use crate::machine::PressureLevel;
 
@@ -4857,7 +4841,11 @@ pub(crate) mod tests {
         // budget re-evaluates, or the first live run would die at the ceiling again.
         let lim = Limiter::new(cfg(), &HashMap::new());
         let k = "repo::1::ci";
-        lim.seed_censored(k, "ci", (Some(4090), true), (Some(100), false));
+        let oom = RunReport {
+            oom_runner: true,
+            ..report(4090, 100)
+        };
+        lim.replay(k, "ci", &FinishedRun::from(&oom));
         assert_eq!(lim.limits_for(k, true).0.runner.memory_mib, 4096);
         lim.mem_total_mib.store(20480 + 2048, Ordering::SeqCst);
         lim.recompute_budget();
@@ -5470,7 +5458,12 @@ pub(crate) mod tests {
         // it raises nothing.
         let lim = cpu_limiter(CpuMode::Auto, 12);
         let k = "repo::1::e2e";
-        lim.seed_cpu(k, "e2e", usage(3000, 0.3), 3000, None);
+        let throttled = RunReport {
+            runner_cpu: usage(3000, 0.3),
+            applied_runner_mcpu: 3000,
+            ..Default::default()
+        };
+        lim.replay(k, "e2e", &FinishedRun::from(&throttled));
         assert_eq!(class_view(&lim, k).cpu_status, CapStatus::Warned);
         assert!(lim.snapshot().warnings.is_empty());
     }
@@ -7604,9 +7597,8 @@ pub(crate) mod tests {
                 lim.record_run(k, "e2e", &report(1000, 100));
             }
             let before = class_view(&lim, k).runner_mib;
-            if let Some(learned) = lim.learnable(&host_killed_runner()) {
-                lim.record_run(k, "e2e", &learned);
-            }
+            let taught = lim.learn(k, "e2e", &FinishedRun::from(&host_killed_runner()));
+            assert_eq!(taught, bumped, "{setting:?}");
             let after = class_view(&lim, k).runner_mib;
             assert_eq!(after > before, bumped, "{setting:?}: {before} -> {after}");
         }

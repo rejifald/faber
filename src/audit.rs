@@ -122,6 +122,16 @@ pub struct Record {
     /// `docker::local_oom_tally`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_dind: Option<bool>,
+    /// The containers the VM-wide OOM killer took a process in, `runner` or `dind`,
+    /// with no memory limit breached (`outcome` records only; ADR-0033 §5). Omitted
+    /// when it took none. `oom_runner` / `oom_dind` cannot say it: the runner's flag
+    /// is raised by either killer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_oom: Vec<&'static str>,
+    /// `true` on the `outcome` of a run faber took over after a restart (ADR-0011):
+    /// its peaks and its CPU cover only what followed. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<bool>,
     /// The runner container's highest CPU use over one sampling interval, in
     /// millicores (`outcome` records only; ADR-0019). Present whenever the CPU was
     /// read, zero included — a job that used nothing is a sample, not a gap.
@@ -369,6 +379,8 @@ impl Record {
             oom: None,
             oom_runner: None,
             oom_dind: None,
+            host_oom: Vec::new(),
+            adopted: None,
             cpu_peak_runner_mcpu: None,
             cpu_peak_dind_mcpu: None,
             cpu_avg_runner_mcpu: None,
@@ -781,6 +793,15 @@ pub struct OutcomeReplay {
     pub oom_runner: Option<bool>,
     #[serde(default)]
     pub oom_dind: Option<bool>,
+    /// Which containers the VM-wide OOM killer took, whether the run was adopted,
+    /// and whether it had a daemon: see the fields of [`Record`]. Absent on lines
+    /// older than each, which then say nothing either way.
+    #[serde(default)]
+    pub host_oom: Vec<String>,
+    #[serde(default)]
+    pub adopted: Option<bool>,
+    #[serde(default)]
+    pub dind: Option<String>,
     /// The memory limit each container ran under, so a censored sample replays
     /// bumped from it as the live run learned it. Absent on older lines.
     #[serde(default)]
@@ -943,6 +964,12 @@ struct RawLine {
     #[serde(default)]
     oom_dind: Option<bool>,
     #[serde(default)]
+    host_oom: Vec<String>,
+    #[serde(default)]
+    adopted: Option<bool>,
+    #[serde(default)]
+    dind: Option<String>,
+    #[serde(default)]
     mem_limit_runner_mib: Option<u64>,
     #[serde(default)]
     mem_limit_dind_mib: Option<u64>,
@@ -1076,6 +1103,9 @@ impl Audit {
                     oom: r.oom,
                     oom_runner: r.oom_runner,
                     oom_dind: r.oom_dind,
+                    host_oom: r.host_oom,
+                    adopted: r.adopted,
+                    dind: r.dind,
                     mem_limit_runner_mib: r.mem_limit_runner_mib,
                     mem_limit_dind_mib: r.mem_limit_dind_mib,
                     cpu_peak_runner_mcpu: r.cpu_peak_runner_mcpu,

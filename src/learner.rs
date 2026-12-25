@@ -17,6 +17,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+use crate::audit::OutcomeReplay;
 use crate::config::{AutoLimitConfig, CpuConfig};
 use crate::docker::{self, CpuUsage, Limits, ResourceLimits, RunReport};
 use crate::limiter::{disk_charge_mib, fmt_cores, Reservation, DISK_CHARGE_MIB};
@@ -186,6 +187,50 @@ impl Shares {
         }
     }
 
+    /// What `key`'s next job launches at, with a daemon or without: [`Self::of`],
+    /// except that a launch with a daemon never takes a dind cap or share of 0.
+    ///
+    /// Stored, that 0 says the class last ran without a daemon. Handed to Docker it
+    /// would mean no `--memory` at all, and to the ledger a daemon that costs
+    /// nothing. So the dind half comes from what the windows still hold from earlier
+    /// runs with a daemon, and from the profiling defaults where they hold nothing.
+    /// It stays within the profiling ceiling: a class grows past that only in
+    /// [`apply_want`], once a run with a daemon has finished.
+    fn launching(
+        classes: &HashMap<String, ClassCap>,
+        key: &str,
+        dind: bool,
+        rules: &Rules,
+    ) -> Self {
+        let mut shares = Self::of(classes, key, Self::profiling(rules));
+        let Some(class) = classes.get(key).filter(|_| dind) else {
+            return shares;
+        };
+        if shares.dind_mib == 0 {
+            let ceiling = rules.profiling_cap_mib;
+            let is_unmeasured =
+                class.peaks_dind.is_empty() || reprofiles(&class.peaks_dind, &class.censored_dind);
+            shares.dind_mib = if is_unmeasured {
+                ceiling
+            } else {
+                cap_from(&class.peaks_dind, rules.margin).min(ceiling)
+            }
+            .max(MIN_CAP_MIB);
+            shares.shadow_dind_mib = shares.dind_mib;
+            shares.shadow_p90_dind_mib = shares.dind_mib;
+        }
+        if shares.dind_mcpu == 0 {
+            shares.dind_mcpu = if class.cpu_peaks_dind.is_empty() {
+                PROFILING_DIND_MCPU
+            } else {
+                cap_from(&class.cpu_peaks_dind, rules.margin)
+                    .min(cpu_ceiling(&rules.cpu))
+                    .max(MIN_DIND_MCPU)
+            };
+        }
+        shares
+    }
+
     /// What admitting a job of this class debits. A class served by a profile that
     /// was granted no daemon pays for one container, in both units (issue #43),
     /// and is charged a light job's disk (ADR-0032 §1).
@@ -289,36 +334,178 @@ pub(crate) struct ClassViews {
     pub oom_held: Vec<OomHeldView>,
 }
 
-/// The ADR-0033 §5 learner rule under `"p75"`: the report as the learner should
-/// see it, or `None` to keep the run out of the learner altogether.
-///
-/// Under `"max"` the report is learned exactly as it always was. Under `"p75"` a
-/// container whose latched hierarchical `memory.events` shows a host OOM
-/// (`oom_kill` rose, `oom` did not) is not a class sample: its OOM flag is dropped
-/// and its truncated peak with it. A raised `oom` — the runner's own, or dind's
-/// local one — stays a class sample, censored and bumped as today. A run whose only
-/// OOM signal was a host OOM is kept out entirely, like an idle reclaim or an infra
-/// failure. A runner with no `memory.events` reading at all is never called a host
-/// OOM, so an `OOMKilled` there stays a class OOM, which errs safe.
-pub fn learnable_under(mode: ReserveMode, report: &RunReport) -> Option<RunReport> {
-    if mode != ReserveMode::P75 {
-        return Some(report.clone());
+/// One container of a [`FinishedRun`], as it ran.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContainerRun {
+    /// Its highest sampled memory use, or `None` when it was never read.
+    pub peak_mib: Option<u64>,
+    /// Its OOM flag: killed at its own cap, unless `host_oom` says otherwise.
+    pub oom: bool,
+    /// The VM-wide OOM killer took a process in it, with no memory limit breached
+    /// ([`docker::MemEvents::is_host_oom`]).
+    pub host_oom: bool,
+    /// The memory limit it ran under. `0` when there was none, or none on record.
+    pub limit_mib: u64,
+    /// The CPU it used, or `None` when it was never read.
+    pub cpu: Option<CpuUsage>,
+    /// The `--cpus` quota it ran under, in millicores (`0` = none).
+    pub quota_mcpu: u64,
+}
+
+impl ContainerRun {
+    /// The memory sample the container leaves: its measured peak, or, when it was
+    /// OOM-killed, at least the limit it was killed at × [`OOM_BUMP`], so the cap
+    /// force-bumps.
+    ///
+    /// The limit is the one the container *ran under*, which cohort sizing can set
+    /// above its class's cap (see [`Learner::sizing_for`]). Never the class's cap: a
+    /// replay cannot know what that was, and it can lie below a peak the job has
+    /// already shown. An OOM with no limit on record (an audit line from before the
+    /// limit was on it) leaves its peak, a lower bound.
+    fn mem_sample(&self) -> Option<u64> {
+        if self.oom && self.limit_mib > 0 {
+            let at_least = (self.limit_mib as f64 * OOM_BUMP) as u64;
+            return Some(self.peak_mib.unwrap_or(0).max(at_least));
+        }
+        self.peak_mib
     }
-    let runner_host = report.host_oom_runner();
-    // dind's flag is its *local* `oom`: raised, it is a breach of dind's own cap.
-    let dind_host = report.host_oom_dind() && !report.oom_dind;
-    if !runner_host && !dind_host {
-        return Some(report.clone());
+
+    /// The CPU sample the container leaves, or `None` when its CPU was never read.
+    ///
+    /// A container that ran under a quota and was throttled in at least
+    /// [`THROTTLE_CENSOR`] of its periods hit that quota, so its measured peak is
+    /// the quota's doing, not the job's want: the sample is at least that quota ×
+    /// [`CPU_BUMP`], so the share grows past it — the CPU analogue of an OOM. With
+    /// no quota there is nothing to have hit, so the peak stands whatever the
+    /// throttle counter says.
+    fn cpu_sample(&self) -> Option<u64> {
+        let usage = self.cpu?;
+        if self.quota_mcpu > 0 && usage.throttled_ratio >= THROTTLE_CENSOR {
+            let at_least = (self.quota_mcpu as f64 * CPU_BUMP) as u64;
+            return Some(usage.peak_mcpu.max(at_least));
+        }
+        Some(usage.peak_mcpu)
     }
-    let mut learned = report.clone();
-    if runner_host {
-        learned.oom_runner = false;
-        learned.runner_peak_mib = None;
+}
+
+/// A run that finished its job, as the learner takes it: facts alone, the same
+/// whether they come from the run as it ended or from its audit line after a
+/// restart. What they teach is decided in one place, [`Learner::learn`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FinishedRun {
+    pub runner: ContainerRun,
+    pub dind: ContainerRun,
+    /// It was taken over after a restart (ADR-0011), so its figures cover only the
+    /// part of it that followed.
+    pub adopted: bool,
+    /// Whether it had a Docker daemon of its own. `None` when nothing says, as on
+    /// an audit line from before the fact was on it.
+    pub daemon: Option<bool>,
+}
+
+impl From<&RunReport> for FinishedRun {
+    fn from(r: &RunReport) -> Self {
+        Self {
+            runner: ContainerRun {
+                peak_mib: r.runner_peak_mib,
+                oom: r.oom_runner,
+                host_oom: r.host_oom_runner(),
+                limit_mib: r.applied_runner_mib,
+                cpu: r.runner_cpu,
+                quota_mcpu: r.applied_runner_mcpu,
+            },
+            dind: ContainerRun {
+                peak_mib: r.dind_peak_mib,
+                oom: r.oom_dind,
+                host_oom: r.host_oom_dind(),
+                limit_mib: r.applied_dind_mib,
+                cpu: r.dind_cpu,
+                quota_mcpu: r.applied_dind_mcpu,
+            },
+            adopted: r.adopted,
+            daemon: r.dind,
+        }
     }
-    if dind_host {
-        learned.dind_peak_mib = None;
+}
+
+impl From<&OutcomeReplay> for FinishedRun {
+    fn from(line: &OutcomeReplay) -> Self {
+        let (oom_runner, oom_dind) = line.censored();
+        let host_oom = |container: &str| line.host_oom.iter().any(|c| c == container);
+        Self {
+            runner: ContainerRun {
+                peak_mib: line.mem_peak_runner_mib,
+                oom: oom_runner,
+                host_oom: host_oom("runner"),
+                limit_mib: line.mem_limit_runner_mib.unwrap_or(0),
+                cpu: line.runner_cpu(),
+                quota_mcpu: line.cpu_quota_runner_mcpu.unwrap_or(0),
+            },
+            dind: ContainerRun {
+                peak_mib: line.mem_peak_dind_mib,
+                oom: oom_dind,
+                host_oom: host_oom("dind"),
+                limit_mib: line.mem_limit_dind_mib.unwrap_or(0),
+                cpu: line.dind_cpu(),
+                // Its share is reserved, never enforced (ADR-0019).
+                quota_mcpu: 0,
+            },
+            adopted: line.adopted == Some(true),
+            daemon: match line.dind.as_deref() {
+                Some("granted") => Some(true),
+                Some("denied") => Some(false),
+                _ => None,
+            },
+        }
     }
-    (learned.oom_runner || learned.oom_dind).then_some(learned)
+}
+
+impl FinishedRun {
+    pub fn oom(&self) -> bool {
+        self.runner.oom || self.dind.oom
+    }
+
+    /// The part of the run that may teach its class under `mode`, or `None` when
+    /// that is nothing.
+    ///
+    /// - **An adopted run** teaches only that it was OOM-killed (ADR-0011 §7). What
+    ///   was sampled covers the part after the adoption, and a partial peak can
+    ///   narrow a cap, or a share, that the whole run would not have.
+    /// - **Under `"p75"`** a container the VM-wide OOM killer took is not a class
+    ///   sample (ADR-0033 §5): its OOM flag is dropped and its truncated peak with
+    ///   it. dind's flag is its *local* `oom`: raised, it is a breach of dind's own
+    ///   cap whatever else was killed. A run whose only OOM signal was the VM-wide
+    ///   killer's teaches nothing, like an idle reclaim or an infra failure. A
+    ///   container with no `memory.events` reading is never called a host OOM, so
+    ///   its OOM stays the class's, which errs safe. Under `"max"` such a run is
+    ///   learned like any other.
+    fn teaches(&self, mode: ReserveMode) -> Option<Self> {
+        let mut run = *self;
+        if run.adopted {
+            if !run.oom() {
+                return None;
+            }
+            for container in [&mut run.runner, &mut run.dind] {
+                container.peak_mib = None;
+                container.cpu = None;
+            }
+        }
+        if mode == ReserveMode::P75 {
+            let runner_host = run.runner.host_oom;
+            let dind_host = run.dind.host_oom && !run.dind.oom;
+            if runner_host {
+                run.runner.oom = false;
+                run.runner.peak_mib = None;
+            }
+            if dind_host {
+                run.dind.peak_mib = None;
+            }
+            if (runner_host || dind_host) && !run.oom() {
+                return None;
+            }
+        }
+        Some(run)
+    }
 }
 
 /// Every class faber has learned or the operator has pinned.
@@ -364,7 +551,7 @@ impl Learner {
     #[cfg(test)]
     pub fn limits_for(&self, class: &str, dind: bool, rules: &Rules, ncpu: u64) -> (Limits, bool) {
         let classes = self.classes.lock().unwrap();
-        let own = Shares::of(&classes, class, Shares::profiling(rules));
+        let own = Shares::launching(&classes, class, dind, rules);
         let limits = container_limits(
             own.runner_mib,
             own.dind_mib,
@@ -377,7 +564,7 @@ impl Learner {
     /// CPU share.
     pub fn reservation_for(&self, class: &str, dind: bool, rules: &Rules) -> Reservation {
         let classes = self.classes.lock().unwrap();
-        Shares::of(&classes, class, Shares::profiling(rules)).reservation(dind)
+        Shares::launching(&classes, class, dind, rules).reservation(dind)
     }
 
     /// The CPU to charge for an adopted container that carries no
@@ -444,7 +631,7 @@ impl Learner {
                 .get(key)
                 .map_or_else(|| key.to_string(), |c| c.label.clone())
         };
-        let own = Shares::of(&classes, class, defaults);
+        let own = Shares::launching(&classes, class, dind, rules);
         let profiling = !classes.contains_key(class);
 
         let mut runner_mib = own.runner_mib;
@@ -488,10 +675,11 @@ impl Learner {
 
     /// The human label already learned for `class`, if any.
     ///
-    /// An adopted run has a class key but no workflow *name* (that never reached
-    /// a container label, and the key carries only the workflow id). Reusing what
-    /// the class already answers to is what stops an adoption from renaming a
-    /// class in the dashboard to a degraded form of its own name.
+    /// Adoption's fallback. An adopted run has a class key, which carries only the
+    /// workflow's id; the workflow's *name* comes from the runner's `mint` line. A
+    /// line written before the label was on it, or none at all, leaves what the
+    /// class already answers to, which keeps the adoption from renaming the class in
+    /// the dashboard to a degraded form of its own name.
     pub fn label_for(&self, class: &str) -> Option<String> {
         self.classes
             .lock()
@@ -500,48 +688,50 @@ impl Learner {
             .map(|c| c.label.clone())
     }
 
-    /// Fold one finished run into the class's learned caps and CPU shares. Pinned
-    /// caps and pinned shares are each left untouched, independently. Surfaces a
-    /// warning when a run escalated.
-    pub fn record_run(
+    /// Fold one finished run into its class's learned caps and CPU shares: the one
+    /// way the learner learns, for a run that has just ended and for one replayed
+    /// from the audit log at startup. Pinned caps and pinned shares are each left
+    /// untouched, independently; what the run showed still joins the windows, so
+    /// that it counts once the pin is gone.
+    ///
+    /// `None` when the run teaches nothing ([`FinishedRun::teaches`]), and then no
+    /// class is touched.
+    pub fn learn(
         &self,
         class: &str,
         label: &str,
-        report: &RunReport,
+        run: &FinishedRun,
+        mode: ReserveMode,
         rules: &Rules,
         budget: u64,
-    ) -> Outcome {
-        let Rules {
-            margin,
-            window,
-            profiling_cap_mib: profiling_cap,
-            escalation_frac,
-            cpu,
-        } = *rules;
-        let defaults = Shares::profiling(rules);
+    ) -> Option<Outcome> {
+        let run = run.teaches(mode)?;
         let mut outcome = Outcome::default();
         let mut classes = self.classes.lock().unwrap();
         let entry = classes
             .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
+            .or_insert_with(|| ClassCap::profiling(label, Shares::profiling(rules)));
         entry.label = label.to_string();
+        // A dind cap of 0 says the class last ran without a daemon, which stands
+        // until a run says it had one.
+        let daemon = run.daemon.unwrap_or(entry.dind_mib > 0);
 
         // CPU first: the memory pin's early return below must not freeze the CPU
         // shares as well. Learned in every CPU mode, so turning `auto` on starts
         // from history rather than from a profiling storm.
+        if let Some(sample) = run.runner.cpu_sample() {
+            push(&mut entry.cpu_peaks_runner, sample, rules.window);
+        }
+        if let Some(sample) = run.dind.cpu_sample() {
+            push(&mut entry.cpu_peaks_dind, sample, rules.window);
+        }
         if !entry.cpu_pinned {
-            let runner = cpu_sample(
-                report.runner_cpu,
-                report.applied_runner_mcpu,
-                entry.runner_mcpu,
-            );
-            let dind = cpu_sample(report.dind_cpu, report.applied_dind_mcpu, entry.dind_mcpu);
-            if let Some(msg) = learn_cpu(entry, runner, dind, window, margin, cpu_ceiling(&cpu)) {
+            if let Some(msg) = learn_cpu(entry, daemon, rules) {
                 // A held share only holds anything once CPU admission is on; before
                 // that it would bury the memory warnings under advice with no effect.
                 // The class still reads `warned`, so the dashboard shows what `auto`
                 // would hold.
-                outcome.cpu = Some(if cpu.mode.enabled() {
+                outcome.cpu = Some(if rules.cpu.mode.enabled() {
                     Warning::Raise(msg)
                 } else {
                     Warning::Clear
@@ -549,98 +739,39 @@ impl Learner {
             } else if entry.cpu_status != CapStatus::Warned {
                 outcome.cpu = Some(Warning::Clear);
             }
-            // Same reasoning as the dind memory cap below: no share for a container
-            // that does not exist.
-            if report.dind == Some(false) {
-                entry.dind_mcpu = 0;
-            }
         }
 
-        if entry.pinned {
-            return outcome; // operator owns this cap
-        }
-
-        // An OOM is a censored sample: the true peak is at least the cap, so feed
-        // the current cap (bumped) as the sample for the offending container.
-        //
-        // The cap to censor at is the one the container *actually ran under*, which
-        // cohort sizing can raise above this class's own (see
-        // [`Self::sizing_for`]). Censoring at the class cap instead would
-        // under-bump a class killed at a much higher ceiling — it would "learn" a
-        // value below the peak it had already demonstrably exceeded, and OOM again.
-        let runner_cap = entry.runner_mib.max(report.applied_runner_mib);
-        let dind_cap = entry.dind_mib.max(report.applied_dind_mib);
-        let runner_sample = sample_for(report.runner_peak_mib, report.oom_runner, runner_cap);
-        let dind_sample = sample_for(report.dind_peak_mib, report.oom_dind, dind_cap);
         // ADR-0033 rollout step 1: judge the run against the p75 reservation the
         // class held *before* it, then fold it in. Measurement only.
-        judge_p75(
-            entry,
-            (report.runner_peak_mib, report.oom_runner),
-            (report.dind_peak_mib, report.oom_dind),
+        let runner = (run.runner.peak_mib, run.runner.oom);
+        let dind = (run.dind.peak_mib, run.dind.oom);
+        judge_p75(entry, runner, dind);
+        judge_p90(entry, runner, dind);
+        push_sample(
+            &mut entry.peaks_runner,
+            &mut entry.censored_runner,
+            &run.runner,
+            rules.window,
         );
-        judge_p90(
-            entry,
-            (report.runner_peak_mib, report.oom_runner),
-            (report.dind_peak_mib, report.oom_dind),
+        push_sample(
+            &mut entry.peaks_dind,
+            &mut entry.censored_dind,
+            &run.dind,
+            rules.window,
         );
-        if let Some(s) = runner_sample {
-            push_sample(
-                &mut entry.peaks_runner,
-                &mut entry.censored_runner,
-                s,
-                report.oom_runner,
-                window,
-            );
+        if entry.pinned {
+            return Some(outcome); // operator owns this cap
         }
-        if let Some(s) = dind_sample {
-            push_sample(
-                &mut entry.peaks_dind,
-                &mut entry.censored_dind,
-                s,
-                report.oom_dind,
-                window,
-            );
-        }
-
-        // rolling-max × margin gives raise-fast (a new high lifts the max at once)
-        // and lower-slow (the max only drops once every high sample ages out).
-        let want_runner = cap_from(&entry.peaks_runner, margin);
-        let want_dind = cap_from(&entry.peaks_dind, margin);
-
-        // Escalation: a class wanting more than a budget fraction is held at the
-        // profiling ceiling pending a pin, and warned — don't silently feed it.
-        outcome.memory = Some(Warning::Clear);
-        match apply_want(
-            entry,
-            want_runner,
-            want_dind,
-            profiling_cap,
-            budget,
-            escalation_frac,
-        ) {
-            Some(msg) => outcome.memory = Some(Warning::Raise(msg)),
+        outcome.memory = Some(match relearn(entry, daemon, rules, budget) {
+            Some(msg) => Warning::Raise(msg),
             None => {
-                if report.oom_runner || report.oom_dind {
+                if run.oom() {
                     outcome.oom_bumped = Some((entry.runner_mib, entry.dind_mib));
                 }
+                Warning::Clear
             }
-        }
-        // A job that ran without a daemon has no dind cap to hold, and
-        // `apply_want` would otherwise floor it at `MIN_CAP_MIB` off a sample
-        // window that will never fill. The stored value no longer decides anything
-        // — every read goes through `without_dind` — but the panel shows it, and a
-        // cap for a container that does not exist is a lie in the one view an
-        // operator uses to reason about the budget.
-        //
-        // Keyed on the report's own `dind` fact rather than on a zero
-        // `applied_dind_mib`: a run that never reached a container reports zero
-        // ceilings too, and that is not the same claim.
-        if report.dind == Some(false) {
-            entry.dind_mib = 0;
-        }
-        refresh_shadow(entry, margin, window);
-        outcome
+        });
+        Some(outcome)
     }
 
     /// Pin a class to an operator-set cap the learner won't touch.
@@ -703,139 +834,19 @@ impl Learner {
             .collect()
     }
 
-    /// Seed a class's rolling window from replayed audit history (startup only,
-    /// so learned caps survive a restart without a re-profiling storm). Skips
-    /// classes already pinned.
-    ///
-    /// It is told which replayed samples were censored by an OOM
-    /// (ADR-0033 §1: without it a restart would forget the OOM and drop straight
-    /// to p75). Each peak is pushed as given, so a censored one should be the
-    /// sample the live run learned ([`replayed_sample`]), not the raw reading.
-    pub fn seed_censored(
-        &self,
-        class: &str,
-        label: &str,
-        (runner_peak, runner_oom): (Option<u64>, bool),
-        (dind_peak, dind_oom): (Option<u64>, bool),
-        rules: &Rules,
-        budget: u64,
-    ) {
-        let Rules {
-            margin,
-            window,
-            profiling_cap_mib: profiling_cap,
-            escalation_frac,
-            ..
-        } = *rules;
-        let defaults = Shares::profiling(rules);
-        let mut classes = self.classes.lock().unwrap();
-        let entry = classes
-            .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
-        if entry.pinned {
-            return;
-        }
-        judge_p75(entry, (runner_peak, runner_oom), (dind_peak, dind_oom));
-        judge_p90(entry, (runner_peak, runner_oom), (dind_peak, dind_oom));
-        if let Some(r) = runner_peak {
-            push_sample(
-                &mut entry.peaks_runner,
-                &mut entry.censored_runner,
-                r,
-                runner_oom,
-                window,
-            );
-        }
-        if let Some(d) = dind_peak {
-            push_sample(
-                &mut entry.peaks_dind,
-                &mut entry.censored_dind,
-                d,
-                dind_oom,
-                window,
-            );
-        }
-        if entry.peaks_runner.is_empty() && entry.peaks_dind.is_empty() {
-            return; // nothing replayed for either container — stay Profiling
-        }
-        // Through the same guard a live run gets: replayed history must not be able
-        // to seed a cap the escalation guard would never grant. Seeding runs before
-        // the first budget probe, so the escalation branch is usually inert here
-        // (`budget == 0`) and the ceiling clamp is what bounds the replay; the
-        // first measured budget then re-evaluates every class ([`Self::relearn_all`]).
-        relearn(
-            entry,
-            margin,
-            window,
-            profiling_cap,
-            budget,
-            escalation_frac,
-        );
-    }
-
-    /// Re-run every learned class's window through [`apply_want`] against the
-    /// budget now in force. Called once, when the budget is first measured: the
-    /// startup replay ran with none, so it could neither grow an OOM-proven cap
-    /// past the profiling ceiling (ADR-0053) nor judge the escalation threshold,
-    /// and without this the first live run of every such class would be killed
-    /// again at the ceiling before it learned anything.
+    /// Derive every learned class's caps again under the budget now in force. Called
+    /// once, when the budget is first measured: the startup replay ran with none, so
+    /// it could neither grow an OOM-proven cap past the profiling ceiling (ADR-0053)
+    /// nor judge the escalation threshold, and without this the first live run of
+    /// every such class would be killed again at the ceiling before it learned
+    /// anything. The warnings are dropped: the next live run says each again if it
+    /// holds.
     pub fn relearn_all(&self, rules: &Rules, budget: u64) {
-        let Rules {
-            margin,
-            window,
-            profiling_cap_mib: profiling_cap,
-            escalation_frac,
-            ..
-        } = *rules;
         for entry in self.classes.lock().unwrap().values_mut() {
-            if entry.pinned || (entry.peaks_runner.is_empty() && entry.peaks_dind.is_empty()) {
-                continue;
+            if !entry.pinned {
+                relearn(entry, entry.dind_mib > 0, rules, budget);
             }
-            relearn(
-                entry,
-                margin,
-                window,
-                profiling_cap,
-                budget,
-                escalation_frac,
-            );
         }
-    }
-
-    /// Seed a class's CPU windows from one replayed outcome (startup only), through
-    /// the same censoring rule a live run gets — so a sample that was throttled at
-    /// its quota replays as "at least this much" rather than as the peak the quota
-    /// forced. Skips classes whose CPU is pinned; memory pinning does not matter.
-    ///
-    /// `applied_runner_mcpu` is the runner quota the run recorded (`0` = none).
-    /// dind is never under a quota, so its samples are never censored.
-    pub fn seed_cpu(
-        &self,
-        class: &str,
-        label: &str,
-        runner: Option<CpuUsage>,
-        applied_runner_mcpu: u64,
-        dind: Option<CpuUsage>,
-        rules: &Rules,
-    ) {
-        let Rules {
-            margin,
-            window,
-            cpu,
-            ..
-        } = *rules;
-        let defaults = Shares::profiling(rules);
-        let mut classes = self.classes.lock().unwrap();
-        let entry = classes
-            .entry(class.to_string())
-            .or_insert_with(|| ClassCap::profiling(label, defaults));
-        if entry.cpu_pinned {
-            return;
-        }
-        let runner = cpu_sample(runner, applied_runner_mcpu, entry.runner_mcpu);
-        let dind = cpu_sample(dind, 0, entry.dind_mcpu);
-        // Warnings are for live runs; a replay only restores the state they left.
-        learn_cpu(entry, runner, dind, window, margin, cpu_ceiling(&cpu));
     }
 
     /// Take a new margin: the would-be p75 reservations move with it at once, the
@@ -903,14 +914,22 @@ fn runner_quota(cpu: &CpuConfig, ncpu: u64, mcpu: u64) -> f64 {
 /// [`ClassCap::oom_held`] puts it to the owner. With no budget measured yet there
 /// is no threshold to grow to, so the profiling ceiling holds until there is one
 /// ([`Learner::relearn_all`]).
+///
+/// Without a `daemon` there is no dind to size: its cap is 0, and what its window
+/// may still hold from earlier runs takes nothing from the runner.
 fn apply_want(
     entry: &mut ClassCap,
     want_runner: u64,
     want_dind: u64,
-    profiling_cap: u64,
+    daemon: bool,
+    rules: &Rules,
     budget: u64,
-    escalation_frac: f64,
 ) -> Option<String> {
+    let Rules {
+        profiling_cap_mib: profiling_cap,
+        escalation_frac,
+        ..
+    } = *rules;
     let threshold = (budget as f64 * escalation_frac) as u64;
     // Proof the ceiling is too low: an OOM in the window, or a measured peak above
     // the ceiling — reachable only under a cap already grown past it. Without the
@@ -921,11 +940,15 @@ fn apply_want(
         censored.iter().any(|c| *c) || peaks.iter().any(|p| *p > profiling_cap)
     };
     let oom_runner = proven(&entry.peaks_runner, &entry.censored_runner);
-    let oom_dind = proven(&entry.peaks_dind, &entry.censored_dind);
+    let oom_dind = daemon && proven(&entry.peaks_dind, &entry.censored_dind);
     // An OOM-proven container grows into `room`, never below the profiling clamp.
     let grow = |want: u64, room: u64| want.min(room.max(profiling_cap)).max(MIN_CAP_MIB);
     let mut runner = want_runner.min(profiling_cap).max(MIN_CAP_MIB);
-    let mut dind = want_dind.min(profiling_cap).max(MIN_CAP_MIB);
+    let mut dind = if daemon {
+        want_dind.min(profiling_cap).max(MIN_CAP_MIB)
+    } else {
+        0
+    };
     if budget > 0 {
         match (oom_runner, oom_dind) {
             (true, false) => runner = grow(want_runner, threshold.saturating_sub(dind)),
@@ -950,7 +973,7 @@ fn apply_want(
     if reprofiles(&entry.peaks_runner, &entry.censored_runner) {
         runner = runner.max(profiling_cap);
     }
-    if reprofiles(&entry.peaks_dind, &entry.censored_dind) {
+    if daemon && reprofiles(&entry.peaks_dind, &entry.censored_dind) {
         dind = dind.max(profiling_cap);
     }
     entry.runner_mib = runner;
@@ -964,7 +987,8 @@ fn apply_want(
         if (oom_runner && runner < want_runner) || (oom_dind && dind < want_dind) {
             entry.oom_held = true;
             entry.held_pin = held_pin(
-                (runner, dind),
+                // A pin always caps both containers, at the floor or above.
+                (runner, dind.max(MIN_CAP_MIB)),
                 (oom_runner, oom_dind),
                 (want_runner, want_dind),
                 budget,
@@ -1016,42 +1040,39 @@ fn reprofiles(peaks: &VecDeque<u64>, censored: &VecDeque<bool>) -> bool {
     false
 }
 
-/// Recompute a class's caps from its windows as they stand, outside a live run
-/// (startup replay, the first measured budget). A container with no samples keeps
-/// its current cap — the profiling default — rather than collapsing to the MIN
-/// floor. The warning is not pushed: the next live run says it again if it holds.
-fn relearn(
-    entry: &mut ClassCap,
-    margin: f64,
-    window: usize,
-    profiling_cap: u64,
-    budget: u64,
-    escalation_frac: f64,
-) {
-    let want_runner = if entry.peaks_runner.is_empty() {
-        entry.runner_mib
-    } else {
-        cap_from(&entry.peaks_runner, margin)
+/// Derive a class's caps from its windows as they stand: rolling max × `margin`,
+/// through the escalation guard ([`apply_want`]). The one rule for it, whatever
+/// brought the windows here, so a class is the same after a restart as before it.
+///
+/// Rolling max × margin gives raise-fast (a new high lifts the max at once) and
+/// lower-slow (the max only drops once every high sample ages out).
+///
+/// A container that exists and has no samples keeps the cap it has — no reading is
+/// not a reading of zero — and a class with none for either keeps its status too.
+/// Without a `daemon` the dind cap is 0, which says so and is no cap to keep: once
+/// the class has a daemon again, dind with no samples gets the profiling default.
+fn relearn(entry: &mut ClassCap, daemon: bool, rules: &Rules, budget: u64) -> Option<String> {
+    let want = |peaks: &VecDeque<u64>, cap: u64| {
+        if peaks.is_empty() {
+            cap
+        } else {
+            cap_from(peaks, rules.margin)
+        }
     };
-    let want_dind = if entry.peaks_dind.is_empty() {
-        entry.dind_mib
-    } else {
-        cap_from(&entry.peaks_dind, margin)
+    let want_runner = want(&entry.peaks_runner, entry.runner_mib);
+    let want_dind = match (daemon, entry.dind_mib) {
+        (false, _) => 0,
+        (true, 0) => want(&entry.peaks_dind, rules.profiling_cap_mib),
+        (true, cap) => want(&entry.peaks_dind, cap),
     };
-    // A class that ran without a daemon holds no dind cap (see `record_run`).
-    let no_dind = entry.dind_mib == 0;
-    apply_want(
-        entry,
-        want_runner,
-        want_dind,
-        profiling_cap,
-        budget,
-        escalation_frac,
-    );
-    if no_dind {
-        entry.dind_mib = 0;
-    }
-    refresh_shadow(entry, margin, window);
+    let warning = if entry.peaks_runner.is_empty() && entry.peaks_dind.is_empty() {
+        entry.dind_mib = want_dind;
+        None
+    } else {
+        apply_want(entry, want_runner, want_dind, daemon, rules, budget)
+    };
+    refresh_shadow(entry, rules.margin, rules.window);
+    warning
 }
 
 /// One class as the dashboard and `/api/state` show it.
@@ -1158,47 +1179,20 @@ fn pin_cpu(entry: &mut ClassCap, limits: &Limits) {
     }
 }
 
-/// The CPU sample to record for one container, or `None` when its CPU was never
-/// read.
-///
-/// A container that ran under a quota and was throttled in at least
-/// [`THROTTLE_CENSOR`] of its periods hit that quota, so its measured peak is the
-/// quota's doing, not the job's want: the sample is censored to
-/// `max(peak, quota × CPU_BUMP)` so the share grows past it — the CPU analogue of
-/// an OOM. The quota censored at is the larger of the class's share and the quota
-/// the container actually ran under, which cohort sizing can raise (as memory does
-/// with `applied_runner_mib`). With no quota there is nothing to have hit, so the
-/// peak stands whatever the throttle counter says.
-fn cpu_sample(usage: Option<CpuUsage>, applied_mcpu: u64, share_mcpu: u64) -> Option<u64> {
-    let usage = usage?;
-    if applied_mcpu > 0 && usage.throttled_ratio >= THROTTLE_CENSOR {
-        let quota = share_mcpu.max(applied_mcpu);
-        Some(usage.peak_mcpu.max((quota as f64 * CPU_BUMP) as u64))
-    } else {
-        Some(usage.peak_mcpu)
-    }
-}
-
-/// Push a run's CPU samples and re-derive the class's shares: rolling max ×
-/// `margin`, clamped to `[floor, ceiling]` per container.
+/// Derive a class's CPU shares from its windows: rolling max × `margin`, clamped to
+/// `[floor, ceiling]` per container.
 ///
 /// A container with no samples keeps its current share — no reading is not a
-/// reading of zero — and a class with none for either keeps its status too. A want
-/// above `ceiling` is held at it and marks the class `warned`; the returned message
-/// says what was held, for the caller to surface.
-fn learn_cpu(
-    entry: &mut ClassCap,
-    runner: Option<u64>,
-    dind: Option<u64>,
-    window: usize,
-    margin: f64,
-    ceiling: u64,
-) -> Option<String> {
-    if let Some(s) = runner {
-        push(&mut entry.cpu_peaks_runner, s, window);
-    }
-    if let Some(s) = dind {
-        push(&mut entry.cpu_peaks_dind, s, window);
+/// reading of zero — and a class with none for either keeps its status too. Without
+/// a `daemon` dind's share is 0, which is no share to keep: see [`relearn`]. A want
+/// above the ceiling ([`cpu_ceiling`]) is held at it and marks the class `warned`;
+/// the returned message says what was held, for the caller to surface.
+fn learn_cpu(entry: &mut ClassCap, daemon: bool, rules: &Rules) -> Option<String> {
+    let (margin, ceiling) = (rules.margin, cpu_ceiling(&rules.cpu));
+    if !daemon {
+        entry.dind_mcpu = 0;
+    } else if entry.dind_mcpu == 0 {
+        entry.dind_mcpu = PROFILING_DIND_MCPU;
     }
     if entry.cpu_peaks_runner.is_empty() && entry.cpu_peaks_dind.is_empty() {
         return None; // never measured — stay at the profiling shares
@@ -1215,7 +1209,7 @@ fn learn_cpu(
             ));
         }
     }
-    if !entry.cpu_peaks_dind.is_empty() {
+    if daemon && !entry.cpu_peaks_dind.is_empty() {
         let want = cap_from(&entry.cpu_peaks_dind, margin);
         entry.dind_mcpu = want.min(ceiling).max(MIN_DIND_MCPU);
         if want > ceiling {
@@ -1275,29 +1269,6 @@ pub(crate) fn container_limits(runner_mib: u64, dind_mib: u64, runner_cpus: f64)
     }
 }
 
-/// The sample to record for a container: its measured peak, or — on OOM — the cap
-/// it was killed at (a censored "at least this much"), so the cap force-bumps.
-fn sample_for(measured: Option<u64>, oom: bool, cap: u64) -> Option<u64> {
-    if oom {
-        Some(measured.unwrap_or(0).max((cap as f64 * OOM_BUMP) as u64))
-    } else {
-        measured
-    }
-}
-
-/// The sample a replayed outcome line stands for: what [`sample_for`] learned
-/// from the run when it ended. A censored line that records the limit its
-/// container ran under is bumped from that limit, as the live run was. A line
-/// without one, written before the limit was recorded, replays its raw peak: a
-/// lower bound below the cap the job was killed at, so a restart that replayed
-/// raw peaks undid each OOM's bump and the cap climbed by the margin alone.
-pub fn replayed_sample(peak: Option<u64>, oom: bool, limit: Option<u64>) -> Option<u64> {
-    match limit {
-        Some(cap) if oom => sample_for(peak, true, cap),
-        _ => peak,
-    }
-}
-
 fn push(window: &mut VecDeque<u64>, sample: u64, cap: usize) {
     window.push_back(sample);
     while window.len() > cap.max(1) {
@@ -1305,17 +1276,19 @@ fn push(window: &mut VecDeque<u64>, sample: u64, cap: usize) {
     }
 }
 
-/// [`push`] a sample together with whether it was censored by an OOM, keeping
-/// the two windows the same length.
+/// [`push`] the memory sample a container left, if any, together with whether an OOM
+/// censored it, keeping the two windows the same length.
 fn push_sample(
     window: &mut VecDeque<u64>,
     censored: &mut VecDeque<bool>,
-    sample: u64,
-    oom: bool,
+    container: &ContainerRun,
     cap: usize,
 ) {
+    let Some(sample) = container.mem_sample() else {
+        return;
+    };
     push(window, sample, cap);
-    censored.push_back(oom);
+    censored.push_back(container.oom);
     while censored.len() > window.len() {
         censored.pop_front();
     }
@@ -1601,15 +1574,22 @@ mod tests {
                 .sizing_for(class, cohort, dind, &self.rules, self.ncpu)
         }
 
-        fn record_run(&self, class: &str, label: &str, report: &RunReport) -> Outcome {
+        fn learn(&self, class: &str, label: &str, run: &FinishedRun) -> Option<Outcome> {
+            let mode = ReserveMode::Max;
             self.learner
-                .record_run(class, label, report, &self.rules, self.budget_mib)
+                .learn(class, label, run, mode, &self.rules, self.budget_mib)
+        }
+
+        fn record_run(&self, class: &str, label: &str, report: &RunReport) -> Outcome {
+            self.learn(class, label, &report.into())
+                .expect("it teaches")
         }
 
         fn seed(&self, class: &str, label: &str, runner: Option<u64>, dind: Option<u64>) {
             self.seed_censored(class, label, (runner, false), (dind, false));
         }
 
+        /// A run off an audit line with no limits on it, so each peak is its sample.
         fn seed_censored(
             &self,
             class: &str,
@@ -1617,20 +1597,41 @@ mod tests {
             runner: (Option<u64>, bool),
             dind: (Option<u64>, bool),
         ) {
-            self.learner
-                .seed_censored(class, label, runner, dind, &self.rules, self.budget_mib);
+            let container = |(peak_mib, oom)| ContainerRun {
+                peak_mib,
+                oom,
+                ..Default::default()
+            };
+            let run = FinishedRun {
+                runner: container(runner),
+                dind: container(dind),
+                ..Default::default()
+            };
+            self.learn(class, label, &run);
         }
 
+        /// A run that read only the CPU, the runner under `quota_mcpu`.
         fn seed_cpu(
             &self,
             class: &str,
             label: &str,
             runner: Option<CpuUsage>,
-            applied_runner_mcpu: u64,
+            quota_mcpu: u64,
             dind: Option<CpuUsage>,
         ) {
-            self.learner
-                .seed_cpu(class, label, runner, applied_runner_mcpu, dind, &self.rules);
+            let run = FinishedRun {
+                runner: ContainerRun {
+                    cpu: runner,
+                    quota_mcpu,
+                    ..Default::default()
+                },
+                dind: ContainerRun {
+                    cpu: dind,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            self.learn(class, label, &run);
         }
 
         fn pin(&self, class: &str, limits: Limits) -> Outcome {
@@ -1742,6 +1743,93 @@ mod tests {
         assert_eq!(entry.dind_mib, 0);
     }
 
+    /// `class` as two learners hold it after the same runs, each a runner peak and,
+    /// for a run that had a daemon, a (MiB, millicores) dind peak: one learned them
+    /// live, the other replayed them from the audit log after a restart.
+    fn live_and_replayed(class: &str, runs: &[(u64, Option<(u64, u64)>)]) -> [Bench; 2] {
+        let live = budgeted(cfg(), 18432);
+        let mut replayed = Bench::new(cfg(), &HashMap::new());
+        for &(runner, dind) in runs {
+            let report = RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(runner),
+                dind_peak_mib: dind.map(|(mib, _)| mib),
+                dind_cpu: dind.and_then(|(_, mcpu)| usage(mcpu, 0.0)),
+                dind: Some(dind.is_some()),
+                ..Default::default()
+            };
+            live.record_run(class, class, &report);
+            let grant = if dind.is_some() { "granted" } else { "denied" };
+            let line = OutcomeReplay {
+                mem_peak_runner_mib: Some(runner),
+                mem_peak_dind_mib: dind.map(|(mib, _)| mib),
+                cpu_peak_dind_mcpu: dind.map(|(_, mcpu)| mcpu),
+                dind: Some(grant.to_string()),
+                ..Default::default()
+            };
+            replayed.learn(class, class, &FinishedRun::from(&line));
+        }
+        replayed.measure(18432);
+        [live, replayed]
+    }
+
+    #[test]
+    fn a_class_that_last_ran_without_a_daemon_is_capped_when_it_gets_one() {
+        // A 0 dind cap at launch is no `--memory` flag and no charge: a daemon
+        // free to take the whole VM, with nothing in the ledger for it.
+        let k = "owner/demo::1::build";
+        let never_had_one = vec![(1000, None)];
+        let had_one_before = vec![(1000, Some((400, 200))), (1000, None)];
+        for (runs, dind_mib, dind_mcpu) in [
+            (never_had_one, 4096, 1000), // the profiling defaults
+            (had_one_before, 600, 300),  // 400 and 200 × 1.5
+        ] {
+            for lim in live_and_replayed(k, &runs) {
+                let stored = class_view(&lim, k);
+                assert_eq!((stored.dind_mib, stored.dind_mcpu), (0, 0));
+
+                let sizing = lim.sizing_for(k, &[k.to_string()], true);
+                assert_eq!(sizing.limits.dind.memory_mib, dind_mib);
+                let reserved = sizing.reservation;
+                assert_eq!(reserved.mib, 1500 + dind_mib, "runner + dind");
+                assert_eq!(reserved.mcpu, stored.runner_mcpu + dind_mcpu);
+                assert_eq!(reserved.shadow_mib, 1500 + dind_mib);
+                assert_eq!(reserved.shadow_p90_mib, 1500 + dind_mib);
+                assert_eq!(lim.reservation_for(k, true), reserved);
+
+                let without = lim.sizing_for(k, &[k.to_string()], false);
+                assert_eq!(without.limits.dind.memory_mib, 0);
+                assert_eq!(without.reservation.mib, 1500);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dind_killed_before_a_daemonless_run_is_profiled_again_when_it_returns() {
+        let k = "owner/demo::1::e2e";
+        let lim = budgeted(default_learning(), 20480);
+        lim.record_run(k, "e2e", &report(1000, 100));
+        lim.record_run(k, "e2e", &oom_run(false, true, 1000, 250));
+        lim.record_run(k, "e2e", &runner_run(1000, 4096, false));
+        assert_eq!(class_view(&lim, k).dind_mib, 0);
+        let sizing = lim.sizing_for(k, &[], true);
+        assert_eq!(sizing.limits.dind.memory_mib, 4096);
+        assert_eq!(lim.reservation_for(k, true), sizing.reservation);
+    }
+
+    #[test]
+    fn a_daemonless_peer_does_not_raise_a_dind_ceiling() {
+        // Only the class being launched has its 0 replaced: a peer that never used
+        // a daemon would otherwise put every dind in its queue at the ceiling.
+        let lim = budgeted(cfg(), 18432);
+        lim.record_run("repo::1::e2e", "e2e", &report(1000, 400));
+        lim.record_run("repo::1::lint", "lint", &runner_run(300, 4096, false));
+        let cohort = vec!["repo::1::e2e".to_string(), "repo::1::lint".to_string()];
+        let sizing = lim.sizing_for("repo::1::e2e", &cohort, true);
+        assert_eq!(sizing.limits.dind.memory_mib, 600, "400 × 1.5");
+        assert!(sizing.raised_by.is_none());
+    }
+
     #[test]
     fn a_report_that_never_reached_a_container_does_not_zero_a_dind_cap() {
         // `dind: None` is "no job ran", not "no daemon" — a claim reclaimed
@@ -1799,10 +1887,11 @@ mod tests {
             oom_runner: true,
             runner_peak_mib: Some(1500),
             dind_peak_mib: Some(400),
+            applied_runner_mib: 1500,
             ..Default::default()
         };
         lim.record_run(k, "l", &oom);
-        // Censored sample = cap × OOM_BUMP = 2250 → ×margin 1.5 = 3375.
+        // Censored sample = limit × OOM_BUMP = 2250 → ×margin 1.5 = 3375.
         assert!(lim.limits_for(k, true).0.runner.memory_mib >= 3375);
     }
 
@@ -2034,7 +2123,8 @@ mod tests {
 
     // --- ADR-0053: an OOM at the profiling ceiling grows the cap ------------
 
-    /// A run whose `runner` (or `dind`) was OOM-killed at the cap it ran under.
+    /// A run whose `runner` (or `dind`) was OOM-killed at the cap it ran under, 6 MiB
+    /// above the last peak read.
     fn oom_run(runner_oom: bool, dind_oom: bool, runner: u64, dind: u64) -> RunReport {
         RunReport {
             job_ok: false,
@@ -2042,6 +2132,8 @@ mod tests {
             oom_dind: dind_oom,
             runner_peak_mib: Some(runner),
             dind_peak_mib: Some(dind),
+            applied_runner_mib: runner + 6,
+            applied_dind_mib: dind + 6,
             ..Default::default()
         }
     }
@@ -2369,14 +2461,7 @@ mod tests {
         let k = "owner/demo::1::e2e";
         lim.record_run(k, "e2e", &report(1000, 100));
         assert_eq!(lim.limits_for(k, true).0.dind.memory_mib, 256);
-        lim.record_run(
-            k,
-            "e2e",
-            &RunReport {
-                applied_dind_mib: 256,
-                ..oom_run(false, true, 1000, 250)
-            },
-        );
+        lim.record_run(k, "e2e", &oom_run(false, true, 1000, 250));
         let (limits, _) = lim.limits_for(k, true);
         assert_eq!(limits.dind.memory_mib, 4096);
         assert_eq!(
@@ -2396,20 +2481,29 @@ mod tests {
         // job was killed at next. Bumped from the recorded limit, the replay learns
         // what the live runs learned, and the last OOM still sends the class to
         // the ceiling.
-        assert_eq!(replayed_sample(Some(537), true, Some(538)), Some(807));
-        assert_eq!(replayed_sample(Some(537), true, None), Some(537));
-        assert_eq!(replayed_sample(Some(537), false, Some(538)), Some(537));
-        assert_eq!(replayed_sample(None, true, Some(538)), Some(807));
-        assert_eq!(replayed_sample(None, false, Some(538)), None);
+        let run = |peak_mib, oom, limit_mib| ContainerRun {
+            peak_mib,
+            oom,
+            limit_mib,
+            ..Default::default()
+        };
+        assert_eq!(run(Some(537), true, 538).mem_sample(), Some(807));
+        assert_eq!(run(Some(537), true, 0).mem_sample(), Some(537));
+        assert_eq!(run(Some(537), false, 538).mem_sample(), Some(537));
+        assert_eq!(run(None, true, 538).mem_sample(), Some(807));
+        assert_eq!(run(None, false, 538).mem_sample(), None);
 
-        for limits in [[None; 3], [Some(256), Some(538), Some(752)]] {
+        for limits in [[0; 3], [256, 538, 752]] {
             let mut lim = Bench::new(default_learning(), &HashMap::new());
             let k = "owner/demo::1::core";
             lim.seed_censored(k, "core", (Some(106), false), (None, false));
             lim.seed_censored(k, "core", (Some(112), false), (None, false));
             for (peak, limit) in [224, 537, 752].into_iter().zip(limits) {
-                let sample = replayed_sample(Some(peak), true, limit);
-                lim.seed_censored(k, "core", (sample, true), (None, false));
+                let killed = FinishedRun {
+                    runner: run(Some(peak), true, limit),
+                    ..Default::default()
+                };
+                lim.learn(k, "core", &killed);
             }
             lim.measure(20480);
             assert_eq!(
@@ -2580,8 +2674,10 @@ mod tests {
         let c = class_view(&lim, k);
         assert!(!c.cpu_pinned);
         assert_eq!(c.cpu_status, CapStatus::Learned);
+        // The run under the pin counts now: 6000 × 1.5, held at the ceiling. A replay
+        // of the two runs' lines says the same.
         lim.record_run(k, "pinned", &cpu_report(2000, 400));
-        assert_eq!(class_view(&lim, k).runner_mcpu, 3000);
+        assert_eq!(class_view(&lim, k).runner_mcpu, 4000);
     }
 
     #[test]
@@ -3027,17 +3123,22 @@ mod tests {
 
     // --- ADR-0033 §5: the learner under "p75" only --------------------------
 
+    /// What a run that ended in `report` may teach under `mode`.
+    fn taught(mode: ReserveMode, report: &RunReport) -> Option<FinishedRun> {
+        FinishedRun::from(report).teaches(mode)
+    }
+
     #[test]
     fn under_max_a_host_oom_is_learned_exactly_as_today() {
         let r = host_killed_runner();
-        let learned = learnable_under(ReserveMode::Max, &r).expect("learned");
-        assert!(learned.oom_runner, "still a censored OOM");
-        assert_eq!(learned.runner_peak_mib, Some(5000));
+        let learned = taught(ReserveMode::Max, &r).expect("learned");
+        assert!(learned.runner.oom, "still a censored OOM");
+        assert_eq!(learned.runner.peak_mib, Some(5000));
     }
 
     #[test]
     fn under_p75_a_host_oom_is_kept_out_of_the_learner() {
-        assert!(learnable_under(ReserveMode::P75, &host_killed_runner()).is_none());
+        assert!(taught(ReserveMode::P75, &host_killed_runner()).is_none());
         // A dind whose subtree saw a host kill, its own cap not breached.
         let dind_host = RunReport {
             dind_mem_events: Some(MemEvents {
@@ -3046,7 +3147,7 @@ mod tests {
             }),
             ..report(1000, 900)
         };
-        assert!(learnable_under(ReserveMode::P75, &dind_host).is_none());
+        assert!(taught(ReserveMode::P75, &dind_host).is_none());
     }
 
     #[test]
@@ -3060,36 +3161,26 @@ mod tests {
             }),
             ..report(5000, 200)
         };
-        assert!(
-            learnable_under(ReserveMode::P75, &breach)
-                .unwrap()
-                .oom_runner
-        );
+        assert!(taught(ReserveMode::P75, &breach).unwrap().runner.oom);
         // No reading at all: an OOMKilled runner is a class OOM, as today.
         let unread = RunReport {
             oom_runner: true,
             ..report(5000, 200)
         };
-        assert!(
-            learnable_under(ReserveMode::P75, &unread)
-                .unwrap()
-                .oom_runner
-        );
+        assert!(taught(ReserveMode::P75, &unread).unwrap().runner.oom);
         // A host kill in the runner beside dind's own cap breach: dind is still
         // learned as a censored OOM, the runner's truncated sample is dropped.
         let both = RunReport {
             oom_dind: true,
             ..host_killed_runner()
         };
-        let learned = learnable_under(ReserveMode::P75, &both).expect("dind's breach");
-        assert!(!learned.oom_runner && learned.oom_dind);
-        assert_eq!(learned.runner_peak_mib, None);
+        let learned = taught(ReserveMode::P75, &both).expect("dind's breach");
+        assert!(!learned.runner.oom && learned.dind.oom);
+        assert_eq!(learned.runner.peak_mib, None);
         // A run with no OOM at all is untouched.
         let plain = report(1000, 100);
         assert_eq!(
-            learnable_under(ReserveMode::P75, &plain)
-                .unwrap()
-                .runner_peak_mib,
+            taught(ReserveMode::P75, &plain).unwrap().runner.peak_mib,
             Some(1000)
         );
     }
