@@ -915,28 +915,20 @@ pub struct FaberAccounts {
 
 /// The ids root must not trust because of `_faber_mac` (macOS): its uid and every
 /// group it is in, or nothing when there is no such account. A record that cannot be
-/// read whole, as setup leaves when it stops while making the account, counts as one
-/// in `staff`: that is where setup puts it, and the checks go on for setup to finish it.
+/// read whole, as setup leaves when it stops while making the account, counts as
+/// every uid setup could have given it, in `staff`, where setup puts it.
 pub fn probe_session_ids(os: Os, runner: &mut dyn Runner) -> Untrusted {
     if os != Os::MacOs {
         return Untrusted::default();
     }
-    let (uid, gid) = match probe_user(os, runner, FABER_MAC_ACCOUNT) {
+    let (uids, gid) = match probe_user(os, runner, FABER_MAC_ACCOUNT) {
         Ok(None) => return Untrusted::default(),
-        Ok(Some(user)) => (Some(user.uid), user.gid),
-        Err(_) => {
-            let id = runner.run(&Cmd::new(Tool::Id, ["-u", FABER_MAC_ACCOUNT]));
-            let uid = id.ok().filter(|o| o.success);
-            let uid = uid.and_then(|o| o.stdout.trim().parse().ok());
-            (uid, super::session::STAFF_GID)
-        }
+        Ok(Some(user)) => (vec![user.uid], user.gid),
+        Err(_) => (FABER_MAC_ID_RANGE.collect(), super::session::STAFF_GID),
     };
     let mut gids = vec![gid];
     gids.extend(probe_groups_of(runner, FABER_MAC_ACCOUNT));
-    Untrusted {
-        uids: uid.into_iter().collect(),
-        gids,
-    }
+    Untrusted { uids, gids }
 }
 
 /// Read [`FaberAccounts`]: what `sudo faber uninstall` and `sudo faber
@@ -1072,7 +1064,6 @@ mod tests {
             };
             answer(read_user(name), out);
             answer(Cmd::new(Tool::Id, ["-G", name]), ok(format!("{gid} 12\n")));
-            answer(Cmd::new(Tool::Id, ["-u", name]), ok(format!("{uid}\n")));
         }
         for name in [FABER_ACCOUNT, FABER_VM_ACCOUNT, FABER_OPERATOR_GROUP] {
             answer(
