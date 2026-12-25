@@ -1711,6 +1711,9 @@ pub struct FileProfile {
     /// by root, with `sudo faber grant add`. A drop takes effect when root next
     /// renders the wall: at the next `sudo faber grant` change, or at once with
     /// `sudo faber grant apply`. Absent drops nothing.
+    ///
+    /// A grant reaches every VM of its kind, so a drop closes a destination only
+    /// when no other profile of the same backend still holds that grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drop_grants: Vec<String>,
     /// Docker only: extra environment for the runner container.
