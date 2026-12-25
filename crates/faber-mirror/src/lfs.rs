@@ -44,7 +44,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::control::{Control, Grant};
 use crate::egress::Egress;
-use crate::store::{valid_oid, NotStored, Store};
+use crate::store::{valid_oid, NotStored, Reservation, Store, TempFill};
 use crate::Fill;
 
 /// The media type of every LFS API request and response.
@@ -839,8 +839,7 @@ async fn object<U: Upstream>(
     let Some(room) = lfs.store.reserve(size) else {
         return pass_through(&lfs, &grant, &action, size).await;
     };
-    let filled = fill(&lfs, &grant, &oid, size, &action).await;
-    drop(room);
+    let filled = fill(&lfs, &grant, &oid, size, &action, room).await;
     match filled {
         Filled::Stored => match from_store(&lfs, &grant, &oid, false).await {
             Some(r) => r,
@@ -880,10 +879,14 @@ async fn fill<U: Upstream>(
     oid: &str,
     size: u64,
     action: &Action,
+    room: Reservation,
 ) -> Filled {
-    let tmp = lfs.store.tmp_path(oid);
-    let mut file = match tokio::fs::File::create(&tmp).await {
-        Ok(f) => f,
+    // Removes the temp file unless it is disarmed, also when the job closes the
+    // connection and this future is dropped. Created without an await, so no
+    // drop can fall between the guard and the file.
+    let temp = TempFill::new(lfs.store.tmp_path(oid), room);
+    let mut file = match std::fs::File::create(temp.path()) {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             tracing::warn!("lfs: creating a temp file: {e}");
             return Filled::LocalFault;
@@ -892,7 +895,6 @@ async fn fill<U: Upstream>(
     let mut body = match lfs.download(action).await {
         Ok(b) => b,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return match e {
                 UpstreamError::Upstream { status, message } => Filled::Upstream(
                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -942,7 +944,6 @@ async fn fill<U: Upstream>(
     }
     drop(file);
     if let Some(f) = fault {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return f;
     }
     let got: String = hasher
@@ -951,7 +952,6 @@ async fn fill<U: Upstream>(
         .map(|b| format!("{b:02x}"))
         .collect();
     if got != oid || n != size {
-        let _ = tokio::fs::remove_file(&tmp).await;
         tracing::warn!(
             "lfs: {}: upstream bytes do not hash to the oid; not stored",
             grant.repo
@@ -965,18 +965,26 @@ async fn fill<U: Upstream>(
         c.bytes_from_upstream += n;
     });
     let store = lfs.store.clone();
-    let (t, o, r) = (tmp.clone(), oid.to_string(), grant.repo.clone());
+    let (t, o, r) = (
+        temp.path().to_path_buf(),
+        oid.to_string(),
+        grant.repo.clone(),
+    );
     let stored = tokio::task::spawn_blocking(move || store.commit(&t, &o, n, &r))
         .await
         .unwrap_or_else(|e| Err(NotStored::Io(e.to_string())));
     match stored {
-        Ok(()) => Filled::Stored,
+        Ok(()) => {
+            temp.disarm();
+            Filled::Stored
+        }
         Err(why) => {
             if let NotStored::Io(e) = &why {
                 tracing::warn!("lfs: storing {oid}: {e}");
             }
-            match tokio::fs::File::open(&tmp).await {
-                Ok(f) => Filled::Kept(tmp, f, n),
+            let opened = tokio::fs::File::open(temp.path()).await;
+            match opened {
+                Ok(f) => Filled::Kept(temp.disarm(), f, n),
                 Err(_) => Filled::LocalFault,
             }
         }

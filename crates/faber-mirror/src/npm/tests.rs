@@ -35,6 +35,8 @@ pub(crate) struct FakeRegistry {
     /// Every request.
     pub asked: Mutex<Vec<Asked>>,
     pub down: AtomicBool,
+    /// A tarball download that sends its first chunk and then nothing.
+    pub stall: AtomicBool,
     pub local_fault: AtomicBool,
 }
 
@@ -178,7 +180,14 @@ impl Upstream for Arc<FakeRegistry> {
             Target::Tarball { path, .. } => {
                 self.tarballs.fetch_add(1, Ordering::Relaxed);
                 match self.tarball(&path) {
-                    Some(b) => Ok(reply(StatusCode::OK, "application/octet-stream", b)),
+                    Some(b) => {
+                        let mut r = reply(StatusCode::OK, "application/octet-stream", b);
+                        if self.stall.load(Ordering::Relaxed) {
+                            r.body =
+                                Box::pin(r.body.take(1).chain(futures_util::stream::pending()));
+                        }
+                        Ok(r)
+                    }
                     None => Ok(reply(
                         StatusCode::NOT_FOUND,
                         "application/json",
@@ -207,6 +216,7 @@ struct Rig {
     control: Arc<Control>,
     store: Arc<Store>,
     app: Router,
+    npm: Arc<Npm<Arc<FakeRegistry>>>,
 }
 
 impl Drop for Rig {
@@ -224,11 +234,28 @@ fn rig(tag: &str, max_bytes: u64, ttl: Duration) -> Rig {
 
 /// A rig over `dir` as a previous one left it: a restarted service.
 fn rig_in(dir: PathBuf, reg: Arc<FakeRegistry>, max_bytes: u64, ttl: Duration) -> Rig {
+    rig_with(dir, reg, max_bytes, ttl, Budget::default())
+}
+
+fn rig_with(
+    dir: PathBuf,
+    reg: Arc<FakeRegistry>,
+    max_bytes: u64,
+    ttl: Duration,
+    budget: Budget,
+) -> Rig {
     let control = Arc::new(Control::new());
     let store = Arc::new(Store::open(&dir.join("store"), max_bytes));
-    let npm = Npm::with_ttl(control.clone(), store.clone(), &dir, reg.clone(), ttl);
+    let npm = Npm::with_budget(
+        control.clone(),
+        store.clone(),
+        &dir,
+        reg.clone(),
+        ttl,
+        budget,
+    );
     let mut registry = crate::Registry::default();
-    registry.register(Adapter(npm)).unwrap();
+    registry.register(Adapter(npm.clone())).unwrap();
     let service = crate::Service::new("t", &dir, control.clone(), store.clone());
     let app = crate::router(&registry, service).layer(MockConnectInfo(Peer {
         local: Some(format!("{DEMO_ADDR}:7470").parse().unwrap()),
@@ -249,6 +276,7 @@ fn rig_in(dir: PathBuf, reg: Arc<FakeRegistry>, max_bytes: u64, ttl: Duration) -
         control,
         store,
         app,
+        npm,
     }
 }
 
@@ -758,4 +786,118 @@ async fn requests_count_against_the_container_whose_network_they_came_on() {
     r.reg.down.store(true, Ordering::Relaxed);
     r.get("/-/whoami", None).await;
     assert_eq!(r.control.stats().failures["faber-net-a"].count, 1);
+}
+
+#[tokio::test]
+async fn an_abandoned_fill_leaves_no_temp_file_and_no_reservation() {
+    let r = rig("abandoned", 1 << 20, TTL);
+    r.reg.publish("demo", "1.0.0", &[7; 4096]);
+    r.reg.stall.store(true, Ordering::Relaxed);
+    let tmp = r.dir.join("store").join("tmp");
+    let files = || std::fs::read_dir(&tmp).unwrap().count();
+    let req = Request::get(format!("/npm{}", tarball_path("demo", "1.0.0")))
+        .body(Body::empty())
+        .unwrap();
+    let task = tokio::spawn(r.app.clone().oneshot(req));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while files() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fill started");
+    assert_eq!(r.store.stats().in_flight, 4096);
+    // What hyper does with the handler when the job closes the connection.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(files(), 0);
+    assert_eq!(r.store.stats().in_flight, 0);
+}
+
+fn packument_request(name: &str, host: &str) -> Request<Body> {
+    Request::get(format!("/npm/{name}"))
+        .header("host", host)
+        .header("accept", ABBREVIATED)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_packument_holds_its_room_until_the_answer_is_gone() {
+    let r = rig("held", 1 << 20, TTL);
+    r.reg.publish("demo", "1.0.0", b"one");
+    // Fetched, then from the cache.
+    for _ in 0..2 {
+        let res = r
+            .app
+            .clone()
+            .oneshot(packument_request("demo", "faber-mirror:7470"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(r.npm.budget.in_use() >= body.len(), "held by the bytes");
+        drop(body);
+        assert_eq!(r.npm.budget.in_use(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_network_with_no_room_left_is_asked_to_retry() {
+    let dir = std::env::temp_dir().join(format!("faber-mirror-npm-room-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let budget = Budget::new(4 << 20, 2 << 20, Duration::from_millis(50));
+    let r = rig_with(dir, Default::default(), 1 << 20, TTL, budget);
+    r.reg.publish("demo", "1.0.0", b"one");
+    let network = Some(DEMO_ADDR.parse().unwrap());
+    let taken = r.npm.budget.take(network, 2 << 20).await.unwrap();
+    let (status, headers, _) = r.get("/demo", Some(ABBREVIATED)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    drop(taken);
+    let (status, _, _) = r.get("/demo", Some(ABBREVIATED)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_answer_that_can_never_fit_is_refused() {
+    let reg = Arc::new(FakeRegistry::default());
+    for v in 0..40 {
+        reg.publish("demo", &format!("1.0.{v}"), b"one");
+    }
+    let len = reg
+        .packument("demo", Form::Abbreviated)
+        .unwrap()
+        .to_string()
+        .len();
+    let dir = std::env::temp_dir().join(format!("faber-mirror-npm-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Room to fetch it and to copy it, not for a copy a long `Host` inflates.
+    let budget = Budget::new(4 << 20, with_copy(len) + 1024, Duration::from_secs(3600));
+    let r = rig_with(dir, reg, 1 << 20, TTL, budget);
+    let host = "a".repeat(255);
+    let res = r
+        .app
+        .clone()
+        .oneshot(packument_request("demo", &host))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn before_the_first_sync_npm_is_retried_not_absent() {
+    let r = rig("unsynced", 1 << 20, TTL);
+    let control = Arc::new(Control::new());
+    let npm = Npm::new(control, r.store.clone(), &r.dir, r.reg.clone());
+    let app = crate::Adapter::routes(&Adapter(npm));
+    let res = app
+        .oneshot(Request::get("/demo").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

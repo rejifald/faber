@@ -352,3 +352,22 @@ the hidden `_faber` account (ADR-0025), and jobs run inside faber's VMs
 (ADR-0026). Serving jobs from the daemon would open a path through the VM wall for
 bulk traffic, and put a network service in the account that holds faber's
 credentials. A container on the runners' own engine needs neither.
+
+## Addendum: what one job can make the service hold (2026-12-25)
+
+§7 accepts that a crash may fail a job as a rare fault, not as something one job
+can bring about for the others. The service is shared and small, so it bounds
+what a job controls:
+
+- **Memory.** Packuments and their rewritten copies draw on one byte budget,
+  80 MiB, at most 40 MiB of it for one job network. The bytes are held until the
+  answer is written out. A request that gets no room in 30 s is `503`; a packument
+  that can never fit is `502`.
+- **Connections.** 128 per job network; the next one is closed. A connection
+  whose write makes no progress for 60 s is closed.
+- **Disk.** A fill's temp file is removed however the fill ends, also when the
+  job closes the connection, before its reservation is given back.
+- **After a restart** npm answers `503` until the first sync, so a client
+  retries instead of taking a `404` for a missing package.
+
+These are fixed, not settings.

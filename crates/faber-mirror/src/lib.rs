@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 pub mod control;
 pub mod egress;
 pub mod lfs;
+pub mod limits;
 pub mod npm;
 pub mod store;
 
@@ -416,6 +417,16 @@ impl
     fn connect_info(target: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
         Self {
             local: target.io().local_addr().ok(),
+        }
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, limits::Guarded>>
+    for Peer
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, limits::Guarded>) -> Self {
+        Self {
+            local: target.io().get_ref().local_addr().ok(),
         }
     }
 }

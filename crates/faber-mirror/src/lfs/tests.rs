@@ -28,6 +28,8 @@ pub(crate) struct FakeGithub {
     corrupt: Mutex<HashMap<String, Vec<u8>>>,
     pub batches: Mutex<Vec<String>>,
     pub downloads: AtomicUsize,
+    /// A download that sends its first chunk and then nothing.
+    pub stall: Mutex<bool>,
     pub local_fault: Mutex<bool>,
     /// A misbehaving upstream: the download link it offers instead.
     pub href: Mutex<Option<String>>,
@@ -123,7 +125,13 @@ impl Upstream for Arc<FakeGithub> {
             Ok(Bytes::from(bytes[..mid].to_vec())),
             Ok(Bytes::from(bytes[mid..].to_vec())),
         ];
-        Ok(Box::pin(futures_util::stream::iter(chunks)))
+        let body = futures_util::stream::iter(chunks);
+        if *self.stall.lock().unwrap() {
+            return Ok(Box::pin(
+                body.take(1).chain(futures_util::stream::pending()),
+            ));
+        }
+        Ok(Box::pin(body))
     }
 }
 
@@ -618,6 +626,32 @@ async fn an_upstream_size_of_zero_or_a_wrong_one_is_refused() {
     let (status, _) = r.fetch("tok-a", "owner/demo", &oid).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(r.store.has(&oid), None);
+    assert!(r.tmp_is_empty());
+    assert_eq!(r.store.stats().in_flight, 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_fill_leaves_no_temp_file_and_no_reservation() {
+    let r = rig("abandoned", 1 << 20);
+    let bytes = [7; 4096];
+    let oid = r.gh.put("owner/demo", &bytes);
+    r.batch("tok-a", "owner/demo", "download", &oid).await;
+    *r.gh.stall.lock().unwrap() = true;
+    let req = Request::get(format!("/lfs/tok-a/owner/demo/info/lfs/objects/{oid}"))
+        .body(Body::empty())
+        .unwrap();
+    let task = tokio::spawn(r.app.clone().oneshot(req));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while r.tmp_is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fill started");
+    assert_eq!(r.store.stats().in_flight, 4096);
+    // What hyper does with the handler when the job closes the connection.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
     assert!(r.tmp_is_empty());
     assert_eq!(r.store.stats().in_flight, 0);
 }

@@ -139,6 +139,8 @@ async fn serve() -> ExitCode {
         config.max_size_gib,
         registry.names()
     );
+    // What one job network can hold open is bounded (`faber_mirror::limits`).
+    let listener = faber_mirror::limits::Guarded::new(listener);
     // With the address each connection arrived on: which job network, so which
     // container, an npm request came from (`faber_mirror::Peer`).
     let app = app.into_make_service_with_connect_info::<faber_mirror::Peer>();

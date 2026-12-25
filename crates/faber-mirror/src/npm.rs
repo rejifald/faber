@@ -36,6 +36,11 @@
 //! chunk held back until it matched, and cut off short of its length on a
 //! mismatch, so the job never gets a complete wrong file.
 //!
+//! **Memory.** A packument is buffered and rewritten, so both copies are taken
+//! from a byte budget ([`crate::limits`]) before they are made, and given back
+//! when the answer has been written out. With no room for them in time the job
+//! gets `503`, which its client retries.
+//!
 //! **Who is asking** is the address the request arrived on ([`crate::Peer`]),
 //! which the daemon's sync names per container. It attributes the counters and
 //! the mirror's own failures to a job; it never decides what a request may read,
@@ -43,6 +48,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,7 +70,8 @@ use tokio::io::AsyncWriteExt;
 use crate::control::{Control, Grant};
 use crate::egress::Egress;
 use crate::lfs::{href_base, serve_file, ByteStream, UpstreamError};
-use crate::store::{valid_key, NotStored, Store};
+use crate::limits::{owned, Budget, Held};
+use crate::store::{valid_key, NotStored, Reservation, Store, TempFill};
 use crate::{Fill, Peer};
 
 /// How long a packument is served from the cache before it is fetched again
@@ -80,8 +87,18 @@ pub const ABBREVIATED: &str = "application/vnd.npm.install-v1+json";
 /// packages; abbreviated ones are far smaller) is streamed through as the
 /// registry sent it, its tarball links not rewritten: npm's own
 /// `replace-registry-host` still sends those to the mirror. The service runs in
-/// 256 MiB, so a request holds at most this, and its rewritten copy.
+/// 256 MiB, so a request holds at most this, and its rewritten copy, and all
+/// requests together at most the budget ([`crate::limits`]).
 const PACKUMENT_MAX: usize = 16 << 20;
+
+/// What is held for a packument of undeclared length before its first chunk;
+/// it grows as the body does.
+const PACKUMENT_FIRST: usize = 1 << 20;
+
+/// What a packument of `len` bytes and its rewritten copy hold.
+fn with_copy(len: usize) -> usize {
+    2 * len + len / 16
+}
 
 /// The cache's whole size, in memory: a quarter of the service's.
 const CACHE_MAX: usize = 64 << 20;
@@ -450,9 +467,9 @@ pub fn integrity_for(body: &[u8], path: &str) -> Option<Integrity> {
 /// a `:` in JSON (a quote inside a string is escaped), so only `dist.tarball`
 /// values are touched, whatever the packument's spacing.
 pub fn rewrite_tarballs(body: &[u8], base: &str) -> Vec<u8> {
-    const KEY: &[u8] = b"\"tarball\"";
     let from = crate::NPMJS.as_bytes();
-    let mut out = Vec::with_capacity(body.len() + body.len() / 50);
+    // Sized once: the copy never grows past what was held for it.
+    let mut out = Vec::with_capacity(rewritten_max(body, base));
     let mut i = 0;
     while let Some(at) = find(&body[i..], KEY) {
         let key_end = i + at + KEY.len();
@@ -480,6 +497,21 @@ pub fn rewrite_tarballs(body: &[u8], base: &str) -> Vec<u8> {
     }
     out.extend_from_slice(&body[i..]);
     out
+}
+
+/// The key whose values [`rewrite_tarballs`] rewrites.
+const KEY: &[u8] = b"\"tarball\"";
+
+/// The most bytes [`rewrite_tarballs`] can make of `body`: `base` may be longer
+/// than the registry's origin, by as much as the request's `Host` makes it.
+fn rewritten_max(body: &[u8], base: &str) -> usize {
+    let mut keys = 0;
+    let mut rest = body;
+    while let Some(at) = find(rest, KEY) {
+        keys += 1;
+        rest = &rest[at + KEY.len()..];
+    }
+    body.len() + keys * base.len().saturating_sub(crate::NPMJS.len())
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -535,6 +567,8 @@ pub struct Npm<U> {
     upstream: U,
     ttl: Duration,
     packuments: Mutex<Packuments>,
+    /// The memory packument answers in flight may hold.
+    budget: Budget,
     /// One fill per key at a time.
     fills: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Which tarball path has which hash: one file per path, named by the
@@ -561,6 +595,17 @@ impl<U: Upstream> Npm<U> {
         upstream: U,
         ttl: Duration,
     ) -> Arc<Self> {
+        Self::with_budget(control, store, cache, upstream, ttl, Budget::default())
+    }
+
+    fn with_budget(
+        control: Arc<Control>,
+        store: Arc<Store>,
+        cache: &Path,
+        upstream: U,
+        ttl: Duration,
+        budget: Budget,
+    ) -> Arc<Self> {
         let paths = cache.join("npm").join("tarballs");
         if let Err(e) = std::fs::create_dir_all(&paths) {
             tracing::warn!("npm: making {}: {e}", paths.display());
@@ -571,6 +616,7 @@ impl<U: Upstream> Npm<U> {
             upstream,
             ttl,
             packuments: Mutex::new(Packuments::default()),
+            budget,
             fills: Mutex::new(HashMap::new()),
             paths,
             recorded_count: AtomicU64::new(0),
@@ -674,9 +720,21 @@ fn npm_error(status: StatusCode, message: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+/// `503`, asking the client to come back shortly.
+fn busy(message: &str) -> Response {
+    let mut res = npm_error(StatusCode::SERVICE_UNAVAILABLE, message);
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    res
+}
+
+const NO_ROOM: &str = "the mirror is holding as many answers as it can; try again";
+
 /// Who a request is counted against.
 struct Asker {
     grant: Option<Grant>,
+    /// The service's address the request came to: its job network.
+    network: Option<IpAddr>,
 }
 
 impl Asker {
@@ -702,14 +760,20 @@ async fn handle<U: Upstream>(
     peer: Result<ConnectInfo<Peer>, ExtensionRejection>,
     req: Request,
 ) -> Response {
+    // Read before the mode: once a sync is seen, so is what it said.
+    let synced = npm.control.synced();
     if npm.control.npm().is_none() {
+        // After a restart nothing is known until the daemon's next sync: a
+        // status the client retries, not one that says the package is absent.
+        if !synced {
+            return busy("the mirror has just started; try again");
+        }
         return npm_error(StatusCode::NOT_FOUND, "npm is not served by this mirror");
     }
+    let network = peer.ok().and_then(|ConnectInfo(p)| p.local).map(|a| a.ip());
     let asker = Asker {
-        grant: peer
-            .ok()
-            .and_then(|ConnectInfo(p)| p.local)
-            .and_then(|a| npm.control.by_addr(a.ip())),
+        grant: network.and_then(|a| npm.control.by_addr(a)),
+        network,
     };
     let plain_get = req.method() == Method::GET
         && !req.headers().contains_key(header::AUTHORIZATION)
@@ -798,14 +862,18 @@ enum Fetched {
         status: StatusCode,
         body: Bytes,
         content_type: HeaderValue,
+        held: Held,
     },
     Streaming(Reply),
+    /// No room in the budget for it.
+    Busy,
 }
 
 /// Fetch `name`'s packument in `form`, anonymously, reading it whole when it
 /// is at most [`PACKUMENT_MAX`].
 async fn fetch_packument<U: Upstream>(
     npm: &Npm<U>,
+    network: Option<IpAddr>,
     name: &str,
     form: Form,
 ) -> Result<Fetched, UpstreamError> {
@@ -829,6 +897,10 @@ async fn fetch_packument<U: Upstream>(
     if declared.is_some_and(|n| n > PACKUMENT_MAX) {
         return Ok(Fetched::Streaming(reply));
     }
+    let first = declared.map_or(PACKUMENT_FIRST, with_copy);
+    let Some(mut held) = npm.budget.take(network, first).await else {
+        return Ok(Fetched::Busy);
+    };
     let mut buf = Vec::with_capacity(declared.unwrap_or(0));
     while let Some(chunk) = reply.body.next().await {
         let chunk = chunk.map_err(bad_gateway)?;
@@ -836,10 +908,13 @@ async fn fetch_packument<U: Upstream>(
         if buf.len() > PACKUMENT_MAX {
             // Larger than it said, or it said nothing: stream what is read and
             // the rest, as it came.
-            let read = futures_util::stream::iter([Ok(Bytes::from(buf))]);
+            let read = futures_util::stream::iter([Ok(owned(buf, held))]);
             reply.body = Box::pin(read.chain(reply.body));
             reply.headers.remove(header::CONTENT_LENGTH);
             return Ok(Fetched::Streaming(reply));
+        }
+        if !held.cover(with_copy(buf.len())) {
+            return Ok(Fetched::Busy);
         }
     }
     let content_type = reply
@@ -851,6 +926,7 @@ async fn fetch_packument<U: Upstream>(
         status: reply.status,
         body: Bytes::from(buf),
         content_type,
+        held,
     })
 }
 
@@ -859,6 +935,9 @@ struct Got {
     body: Bytes,
     content_type: HeaderValue,
     from_cache: bool,
+    /// The room taken for a fetched body and its copy; a cached one has none
+    /// yet.
+    held: Option<Held>,
 }
 
 /// `name`'s packument in `form`: from the cache while it is fresh (fill on),
@@ -878,6 +957,7 @@ async fn get_packument<U: Upstream>(
             body: c.body.clone(),
             content_type: c.content_type.clone(),
             from_cache: true,
+            held: None,
         })
     };
     if caching {
@@ -887,10 +967,11 @@ async fn get_packument<U: Upstream>(
                 body: c.body.clone(),
                 content_type: c.content_type.clone(),
                 from_cache: true,
+                held: None,
             });
         }
     }
-    let fetched = match fetch_packument(npm, name, form).await {
+    let fetched = match fetch_packument(npm, asker.network, name, form).await {
         Ok(f) => f,
         Err(UpstreamError::Upstream { status, message }) => {
             if let Some(got) = stale(npm).filter(|_| caching) {
@@ -913,6 +994,7 @@ async fn get_packument<U: Upstream>(
             status,
             body,
             content_type,
+            held,
         } if status == StatusCode::OK => {
             npm.control
                 .count_npm(asker.repo(), |c| c.bytes_from_upstream += body.len() as u64);
@@ -930,12 +1012,14 @@ async fn get_packument<U: Upstream>(
                 body,
                 content_type,
                 from_cache: false,
+                held: Some(held),
             })
         }
         Fetched::Whole {
             status,
             body,
             content_type,
+            held,
         } => {
             if status.is_server_error() {
                 if let Some(got) = stale(npm).filter(|_| caching) {
@@ -945,9 +1029,17 @@ async fn get_packument<U: Upstream>(
             }
             // A 404, or the registry's own error: as it came, uncached.
             Err(Box::new(
-                (status, [(header::CONTENT_TYPE, content_type)], body).into_response(),
+                (
+                    status,
+                    [(header::CONTENT_TYPE, content_type)],
+                    owned(body.to_vec(), held),
+                )
+                    .into_response(),
             ))
         }
+        Fetched::Busy => stale(npm)
+            .filter(|_| caching)
+            .ok_or_else(|| Box::new(busy(NO_ROOM))),
         Fetched::Streaming(reply) => {
             npm.control.count_npm(asker.repo(), |c| {
                 c.misses += 1;
@@ -974,7 +1066,23 @@ async fn packument<U: Upstream>(
         Err(res) => return *res,
     };
     let base = format!("{}/npm", href_base(headers));
+    let cost = got.body.len() + rewritten_max(&got.body, &base);
+    if !npm.budget.fits(cost) {
+        return npm_error(
+            StatusCode::BAD_GATEWAY,
+            "this packument is larger than the mirror can rewrite",
+        );
+    }
+    let held = match got.held {
+        Some(mut h) => h.cover(cost).then_some(h),
+        None => npm.budget.take(asker.network, cost).await,
+    };
+    let Some(mut held) = held else {
+        return busy(NO_ROOM);
+    };
     let body = rewrite_tarballs(&got.body, &base);
+    drop(got.body);
+    held.shrink(body.capacity());
     let n = body.len() as u64;
     npm.control.count_npm(asker.repo(), |c| {
         if got.from_cache {
@@ -987,7 +1095,7 @@ async fn packument<U: Upstream>(
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, got.content_type)],
-        body,
+        owned(body, held),
     )
         .into_response()
 }
@@ -1051,12 +1159,23 @@ async fn tarball<U: Upstream>(
     // passing through, the job's client checks the hash itself.
     if want.is_none() && npm.passing_through().is_none() {
         if let Ok(got) = get_packument(npm, asker, name, Form::Abbreviated).await {
-            let body = got.body.clone();
+            let body = got.body;
             let p = path.to_string();
-            want = tokio::task::spawn_blocking(move || integrity_for(&body, &p))
+            // Parsing holds memory too. With no room for it the tarball is
+            // streamed uncached.
+            let held = match got.held {
+                Some(h) => Some(h),
+                None => npm.budget.take(asker.network, body.len()).await,
+            };
+            if let Some(held) = held {
+                want = tokio::task::spawn_blocking(move || {
+                    let _held = held;
+                    integrity_for(&body, &p)
+                })
                 .await
                 .ok()
                 .flatten();
+            }
             if let Some(w) = &want {
                 npm.record(path, &w.hex).await;
                 if let Some(r) = from_store(npm, asker, &w.hex, true).await {
@@ -1094,8 +1213,7 @@ async fn tarball<U: Upstream>(
     let (Some(size), Some(room)) = (size, room) else {
         return streamed(npm, asker, reply, Some(want));
     };
-    let filled = fill(npm, asker, reply.body, &want, size).await;
-    drop(room);
+    let filled = fill(npm, asker, reply.body, &want, size, room).await;
     match filled {
         Filled::Stored => match from_store(npm, asker, &want.hex, false).await {
             Some(r) => r,
@@ -1282,10 +1400,14 @@ async fn fill<U: Upstream>(
     mut body: ByteStream,
     want: &Integrity,
     size: u64,
+    room: Reservation,
 ) -> Filled {
-    let tmp = npm.store.tmp_path(&want.hex);
-    let mut file = match tokio::fs::File::create(&tmp).await {
-        Ok(f) => f,
+    // Removes the temp file unless it is disarmed, also when the job closes the
+    // connection and this future is dropped. Created without an await, so no
+    // drop can fall between the guard and the file.
+    let temp = TempFill::new(npm.store.tmp_path(&want.hex), room);
+    let mut file = match std::fs::File::create(temp.path()) {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             tracing::warn!("npm: creating a temp file: {e}");
             asker.fail(&npm.control, &format!("creating a temp file: {e}"));
@@ -1329,12 +1451,10 @@ async fn fill<U: Upstream>(
     }
     drop(file);
     if let Some(f) = fault {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return f;
     }
     let got = hasher.finish();
     if got != want.hex || n != size {
-        let _ = tokio::fs::remove_file(&tmp).await;
         tracing::warn!("npm: the registry's bytes do not match their integrity; not kept");
         return Filled::Mismatch(format!(
             "the registry's bytes hash to {got} ({n} bytes), not the packument's {}; not kept",
@@ -1346,18 +1466,22 @@ async fn fill<U: Upstream>(
         c.bytes_from_upstream += n;
     });
     let store = npm.store.clone();
-    let (t, k) = (tmp.clone(), want.hex.clone());
+    let (t, k) = (temp.path().to_path_buf(), want.hex.clone());
     let kept = tokio::task::spawn_blocking(move || store.keep(&t, &k, n))
         .await
         .unwrap_or_else(|e| Err(NotStored::Io(e.to_string())));
     match kept {
-        Ok(()) => Filled::Stored,
+        Ok(()) => {
+            temp.disarm();
+            Filled::Stored
+        }
         Err(why) => {
             if let NotStored::Io(e) = &why {
                 tracing::warn!("npm: storing {}: {e}", want.hex);
             }
-            match tokio::fs::File::open(&tmp).await {
-                Ok(f) => Filled::Kept(tmp, f, n),
+            let opened = tokio::fs::File::open(temp.path()).await;
+            match opened {
+                Ok(f) => Filled::Kept(temp.disarm(), f, n),
                 Err(_) => Filled::LocalFault,
             }
         }

@@ -45,6 +45,8 @@ pub struct Control {
     lfs: RwLock<Option<Fill>>,
     npm: RwLock<Option<Fill>>,
     low_disk: AtomicBool,
+    /// Whether any sync has been applied since the service started.
+    synced: AtomicBool,
     counters: Mutex<BTreeMap<String, RepoCounters>>,
     npm_counters: Mutex<BTreeMap<String, RepoCounters>>,
     failures: Mutex<BTreeMap<String, JobFailures>>,
@@ -69,6 +71,7 @@ impl Control {
             lfs: RwLock::new(None),
             npm: RwLock::new(None),
             low_disk: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
             counters: Mutex::new(BTreeMap::new()),
             npm_counters: Mutex::new(BTreeMap::new()),
             failures: Mutex::new(BTreeMap::new()),
@@ -119,6 +122,7 @@ impl Control {
         drop(tokens);
         *self.lfs.write().unwrap() = req.lfs;
         *self.npm.write().unwrap() = req.npm;
+        self.synced.store(true, Ordering::Release);
         let was = self.low_disk.swap(req.low_disk, Ordering::Relaxed);
         req.low_disk && !was
     }
@@ -200,6 +204,12 @@ impl Control {
     /// The npm fill mode, or `None` when npm is not served.
     pub fn npm(&self) -> Option<Fill> {
         *self.npm.read().unwrap()
+    }
+
+    /// Whether a sync has said what is served. Until one has, an adapter that
+    /// reads as off is only unknown.
+    pub fn synced(&self) -> bool {
+        self.synced.load(Ordering::Acquire)
     }
 
     /// Whether the daemon reports the host short of disk (ADR-0047 §8).
