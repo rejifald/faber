@@ -305,7 +305,8 @@ A label that names another run, or has no proper run id, gets no runner, and the
 says why.
 
 - **Every job must carry it.** The pin holds only once every job of the repo on that
-  profile has the label. Until then a job without it can still take a run's runner.
+  profile has the label. Until then a job without it can still take a run's runner, and
+  the run's own job then waits until that job is done.
 - **Update every host first.** Every host that serves the repo must run a faber release
   with this label before a workflow uses it. An older host starts no runner that such a
   job can use.

@@ -4109,6 +4109,15 @@ impl FileConfig {
         {
             errs.push(problem);
         }
+        // Policy, not structure: the service is only out of reach (ADR-0070), and a
+        // host that has one still starts and updates.
+        if self.services.keys().any(|n| n.eq_ignore_ascii_case("run")) {
+            errs.push(
+                "services.run: a job cannot ask for it, since `faber.run` is the label that ties \
+                 a runner to a run (ADR-0070); give the service another name"
+                    .to_string(),
+            );
+        }
         // Policy, not structure: the daemon boots on the new key alone.
         if let Err(e) =
             resolve_sleep_policy(self.host.prevent_sleep, self.host.prevent_sleep_while_busy)
