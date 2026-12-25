@@ -400,6 +400,12 @@ pub fn shell_quote(value: &str) -> String {
     }
 }
 
+/// The dind image `p` names, when it is not the one faber runs by default.
+fn named_dind_image(p: &crate::config::FileProfile) -> Option<&str> {
+    let default = crate::docker::DockerConfig::new(String::new()).dind_image;
+    p.dind_image.as_deref().filter(|i| *i != default)
+}
+
 /// The trust-widening changes from `old` to `new` (ADR-0028 § Phase 2, as
 /// amended by ADR-0031): dind granted, a profile's dropped grant withdrawn,
 /// the dind label rule turned off
@@ -407,7 +413,8 @@ pub fn shell_quote(value: &str) -> String {
 /// the update channel moved, pinned, hurried
 /// or switched on, and registry credentials switched on or repointed while on
 /// (addendum A), a Docker profile's runner image or backend changed and the
-/// dind image beside a Docker daemon changed (#220), any
+/// dind image beside a Docker daemon changed (#220), a dind image other than
+/// faber's named on a Docker profile, with dind or without, any
 /// profile routing changed while a profile drops grants (#221), an operator
 /// recipe for runner-image variants put in force, and (#238) the `[needs]`
 /// ceiling raised, a profile's `env` gaining or changing an entry, and a
@@ -446,20 +453,24 @@ pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
             .iter()
             .find(|o| o.name == p.name && o.backend == BackendKind::Docker);
         let key = format!("profile.{}.dind", p.name);
+        // Named here too: a value already in the file is otherwise unseen.
+        let with = named_dind_image(p)
+            .map(|i| format!(", running dind_image {i}"))
+            .unwrap_or_default();
         match prev.map(|o| (o, o.dind.unwrap_or(true))) {
             // Still dind: routing changes are checked after the loop.
             Some((_, true)) => {}
             Some((_, false)) => out.push(widening(
                 key,
                 format!(
-                    "profile {} grants its jobs a Docker daemon: dind false -> true",
+                    "profile {} grants its jobs a Docker daemon: dind false -> true{with}",
                     p.name
                 ),
             )),
             None => out.push(widening(
                 key,
                 format!(
-                    "new docker profile {} grants its jobs a Docker daemon (dind true)",
+                    "new docker profile {} grants its jobs a Docker daemon (dind true){with}",
                     p.name
                 ),
             )),
@@ -470,11 +481,9 @@ pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
     // configuration and the repository's secrets, and on a profile with a git
     // mirror the refresh runs it as root beside faber's own credential, so a
     // change to it widens on every Docker profile, with dind or without (#220).
-    // The dind image is the privileged container itself, so it widens while
-    // the profile keeps (or gains) dind; unread without it. A profile moved to
-    // or from the Docker backend widens too: the image now means something
-    // else. A new dind profile is already reported as a grant above; a new one
-    // without dind reports its image here.
+    // A profile moved to or from the Docker backend widens too: the image now
+    // means something else. A new dind profile is already reported as a grant
+    // above; a new one without dind reports its image here.
     for p in &new.profiles {
         let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "unset".into());
         let Some(prev) = old.profiles.iter().find(|o| o.name == p.name) else {
@@ -520,17 +529,44 @@ pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
                 ),
             ));
         }
-        if p.dind.unwrap_or(true) && prev.dind_image != p.dind_image {
-            out.push(widening(
-                format!("profile.{}.dind_image", p.name),
-                format!(
-                    "profile {} dind_image {} -> {}: it runs beside the job's Docker daemon",
-                    p.name,
-                    shown(&prev.dind_image),
-                    shown(&p.dind_image)
-                ),
-            ));
+    }
+
+    // The dind image is the privileged container itself. Any change to it
+    // widens while the profile keeps (or gains) dind. Without dind it is unread
+    // but takes effect at a later grant, so naming one other than faber's
+    // widens too, on a new profile as well; going back to faber's does not. A
+    // new dind profile names it in its grant sentence.
+    for p in new
+        .profiles
+        .iter()
+        .filter(|p| p.backend == BackendKind::Docker)
+    {
+        let prev = old.profiles.iter().find(|o| o.name == p.name);
+        if prev.is_some_and(|o| o.dind_image == p.dind_image) {
+            continue;
         }
+        let dind = p.dind.unwrap_or(true);
+        let beside = dind && prev.is_some_and(|o| o.backend == BackendKind::Docker);
+        let named = named_dind_image(p).is_some() && (prev.is_some() || !dind);
+        if !beside && !named {
+            continue;
+        }
+        let shown = |v: Option<&String>| v.map_or("unset", String::as_str).to_string();
+        out.push(widening(
+            format!("profile.{}.dind_image", p.name),
+            format!(
+                "{} {} dind_image {} -> {}: it runs privileged beside the job's Docker daemon{}",
+                if prev.is_some() {
+                    "profile"
+                } else {
+                    "new docker profile"
+                },
+                p.name,
+                shown(prev.and_then(|o| o.dind_image.as_ref())),
+                shown(p.dind_image.as_ref()),
+                if dind { "" } else { " once dind is granted" }
+            ),
+        ));
     }
 
     // 1b. Routing. `match_profile` sends a job to the FIRST profile whose
@@ -2705,17 +2741,60 @@ mod tests {
             ["profile.linux-docker.image"]
         );
 
-        // Without dind the dind image is unread, so it alone is routine...
+        // Without dind the image is unread but takes effect at a later grant,
+        // so naming one widens...
         let mut plain = base();
         plain.profiles[0].dind_image = Some("docker:27-dind".into());
-        assert!(keys(&base(), &plain).is_empty());
-        // ...and so is one made while dind is being withdrawn.
-        plain.profiles[0].image = Some("ghcr.io/owner/other-runner:latest".into());
-        assert!(keys(&image, &plain).is_empty());
+        assert_eq!(keys(&base(), &plain), ["profile.linux-docker.dind_image"]);
+        // ...also while dind is being withdrawn. Going back to faber's own,
+        // unstated or spelled out, is routine.
+        let mut withdrawn = plain.clone();
+        withdrawn.profiles[0].image = Some("ghcr.io/owner/other-runner:latest".into());
+        assert_eq!(
+            keys(&image, &withdrawn),
+            ["profile.linux-docker.dind_image"]
+        );
+        assert!(keys(&plain, &base()).is_empty());
+        let mut default = base();
+        default.profiles[0].dind_image = Some("docker:dind".into());
+        assert!(keys(&base(), &default).is_empty());
+        assert!(keys(&plain, &default).is_empty());
         // Granting dind with a new image reports both.
         assert_eq!(
             keys(&base(), &image),
             ["profile.linux-docker.dind", "profile.linux-docker.image"]
+        );
+    }
+
+    /// The grant names an image already in the file, and a new profile cannot
+    /// bring one in unseen.
+    #[test]
+    fn a_dind_grant_names_an_image_that_is_not_fabers() {
+        let mut planted = base();
+        planted.profiles[0].dind_image = Some("ghcr.io/owner/dind:1".into());
+        let mut granted = planted.clone();
+        granted.profiles[0].dind = Some(true);
+        let w = trust_widening(&planted, &granted);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].sentence.contains("ghcr.io/owner/dind:1"));
+        // faber's own image is not worth naming.
+        granted.profiles[0].dind_image = Some("docker:dind".into());
+        let mut default = base();
+        default.profiles[0].dind_image = Some("docker:dind".into());
+        assert!(!trust_widening(&default, &granted)[0]
+            .sentence
+            .contains("dind_image"));
+
+        let mut new = base();
+        new.profiles.push(docker("heavy", None));
+        new.profiles[1].dind_image = Some("ghcr.io/owner/dind:1".into());
+        assert!(trust_widening(&base(), &new)[0]
+            .sentence
+            .contains("ghcr.io/owner/dind:1"));
+        new.profiles[1].dind = Some(false);
+        assert_eq!(
+            keys(&base(), &new),
+            ["profile.heavy.image", "profile.heavy.dind_image"]
         );
     }
 
