@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::attribution::{names_in, RanJob};
 use crate::audit::Audit;
 use crate::footprint::{Bucket, Footprint, Phase, PhaseSpan, StepRecord};
 
@@ -77,7 +78,7 @@ impl RunLine {
         if self.label.is_some() || self.class.is_some() {
             return None;
         }
-        Some(match self.ran_job() {
+        Some(match self.ran().job_id() {
             Some(job) => format!("Job {job}"),
             None => "Job unknown".to_string(),
         })
@@ -165,12 +166,10 @@ pub fn read_runs(audit: &Audit, from_ms: u64) -> Vec<RunLine> {
 /// decision belongs to another runner's run.
 fn resolve_run_ids(runs: &mut [RunLine], decisions: &HashMap<(String, u64), u64>) {
     for r in runs.iter_mut() {
-        if r.job_unknown == Some(true) {
-            r.run_id = None;
-        } else if r.run_id.is_none() {
-            let ran = r.executed_job_id.unwrap_or(r.job_id);
-            r.run_id = decisions.get(&(r.repo.clone(), ran)).copied();
-        }
+        r.run_id = r.ran().job_id().and_then(|ran| {
+            r.run_id
+                .or_else(|| decisions.get(&(r.repo.clone(), ran)).copied())
+        });
     }
 }
 
@@ -179,11 +178,7 @@ impl RunLine {
     /// Never the minted-for job's run for a line whose job is unknown (#103), even
     /// if the line carries one.
     fn run(&self) -> Option<u64> {
-        if self.job_unknown == Some(true) {
-            None
-        } else {
-            self.run_id
-        }
+        self.run_id.filter(|_| !self.ran().is_unknown())
     }
 }
 
@@ -351,7 +346,7 @@ pub fn jobs_view(runs: &[RunLine], days: u64, now_ms: u64) -> JobsView {
                 let label = r.label.as_deref()?;
                 Some(key_of_label.get(label).map_or(label, |k| k).to_string())
             })
-            .unwrap_or_else(|| match r.ran_job() {
+            .unwrap_or_else(|| match r.ran().job_id() {
                 Some(job) => format!("{} · job {job}", r.repo),
                 None => format!("{} · job unknown", r.repo),
             });
@@ -535,18 +530,16 @@ fn class_view(key: String, runs: &[&RunLine]) -> ClassView {
 /// The workflow and job of a label in `crate::reconcile`'s `repo · workflow ·
 /// job` form. Any other shape is all job.
 fn split_label(label: &str) -> (Option<String>, String) {
-    let mut parts = label.splitn(3, " · ");
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(_), Some(workflow), Some(job)) => (Some(workflow.to_string()), job.to_string()),
-        _ => (None, label.to_string()),
+    match names_in(label, None) {
+        Some((workflow, job)) => (Some(workflow), job),
+        None => (None, label.to_string()),
     }
 }
 
 impl RunLine {
-    /// The job that ran on the line's runner, or `None` when faber never found
-    /// it (#103). Never the minted-for job on that account alone.
-    fn ran_job(&self) -> Option<u64> {
-        (self.job_unknown != Some(true)).then(|| self.executed_job_id.unwrap_or(self.job_id))
+    /// The job that ran on the line's runner.
+    fn ran(&self) -> RanJob {
+        RanJob::from_line(self.job_id, self.executed_job_id, self.job_unknown)
     }
 }
 
@@ -579,7 +572,7 @@ pub fn run_view(runs: &[RunLine], runner: &str) -> Option<RunView> {
         .find(|r| r.runner.as_deref() == Some(runner))?;
     Some(RunView {
         runner: runner.to_string(),
-        job_id: r.ran_job().unwrap_or(0),
+        job_id: r.ran().job_id().unwrap_or(0),
         label: r.label.clone(),
         result: r.result.clone(),
         finished_ms: r.ts_ms,

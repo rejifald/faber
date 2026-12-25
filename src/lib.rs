@@ -11,6 +11,7 @@
 //! speed, warm caches, control — not cost.
 
 pub mod attention;
+pub mod attribution;
 pub mod audit;
 pub mod auth;
 pub mod authorship;

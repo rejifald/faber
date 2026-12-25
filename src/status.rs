@@ -554,18 +554,16 @@ fn render(
 /// runner, job unknown: `job_id` is then the job it was minted for, which ran on
 /// another runner and did not fail here.
 fn failed_what(f: &Entry) -> String {
-    if f.job_unknown == Some(true) {
+    let Some(ran) = f.ran().job_id() else {
         return format!(
             "{} · runner {} · job unknown",
             f.repo,
             f.runner.as_deref().unwrap_or("?")
         );
-    }
-    // `job_id` is the job the runner was minted for; the one it ran, when GitHub
-    // handed it another, is `executed_job_id`.
+    };
     f.label
         .clone()
-        .unwrap_or_else(|| format!("{} job {}", f.repo, f.executed_job_id.unwrap_or(f.job_id)))
+        .unwrap_or_else(|| format!("{} job {ran}", f.repo))
 }
 
 /// The one-line context under a failed run: what faber minted for it, which
