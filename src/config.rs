@@ -307,6 +307,8 @@
 //!                             # grants in /etc/faber/grants.toml this profile's
 //!                             # jobs must not have (ADR-0026). It only narrows:
 //!                             # a grant is made by root, `sudo faber grant add`.
+//!                             # One another profile of the same backend keeps
+//!                             # stays open to this one too.
 //!                             # Applied at the next `sudo faber grant` change,
 //!                             # or at once with `sudo faber grant apply`.
 //! ```

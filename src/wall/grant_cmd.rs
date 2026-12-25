@@ -284,14 +284,21 @@ pub fn parse_resolver_args(args: &[String]) -> Result<Vec<Ipv4Addr>, GrantsError
 }
 
 /// The other profiles a grant to `profile` reaches: those a VM slot can run beside
-/// it (ADR-0026). The wall sees a VM's address, not the profile of its job.
-fn also_reached<'a>(plan: &'a NetworkPlan, profile: &str) -> Vec<&'a str> {
-    let mut others: Vec<&str> = plan
-        .networks
-        .iter()
+/// it (ADR-0026). The wall sees a VM's address, not the profile of its job. The
+/// plan is setup's, from the last time it ran, so the config's own lists count too:
+/// a profile added since runs in the same VMs.
+fn also_reached<'a>(
+    plan: Option<&'a NetworkPlan>,
+    config: &'a ConfigFacts,
+    profile: &str,
+) -> Vec<&'a str> {
+    let slots = plan.into_iter().flat_map(|p| &p.networks);
+    let mut others: Vec<&str> = slots
         .flat_map(|n| &n.slots)
-        .filter(|s| s.profiles.iter().any(|p| p == profile))
-        .flat_map(|s| s.profiles.iter().map(String::as_str))
+        .map(|s| &s.profiles)
+        .chain([&config.vm_profiles, &config.docker_profiles])
+        .filter(|together| together.iter().any(|p| p == profile))
+        .flat_map(|together| together.iter().map(String::as_str))
         .filter(|p| *p != profile)
         .collect();
     others.sort_unstable();
@@ -377,8 +384,8 @@ pub(crate) fn apply_change(host: &mut dyn GrantHost, change: &Change) -> Result<
         }
     }
     let mut lines = vec![said];
-    if let (Change::Add { req, .. }, Some(p)) = (change, &plan) {
-        let others = also_reached(p, &req.profile);
+    if let Change::Add { req, .. } = change {
+        let others = also_reached(plan.as_ref(), &config, &req.profile);
         if !others.is_empty() {
             lines.push(format!(
                 "this also reaches the jobs of: {} (same kind of VM)",
@@ -1015,6 +1022,14 @@ mod tests {
         assert_eq!(
             done.lines[1],
             "this also reaches the jobs of: macos-heavy (same kind of VM)"
+        );
+        // One the config gained since setup last ran is named as well, once each.
+        f.config.vm_profiles = vec!["macos-vm".into(), "macos-heavy".into(), "macos-new".into()];
+        let done = apply_change(&mut f, &add("macos-vm", "10.0.0.6/32", "5432/tcp")).unwrap();
+        assert!(
+            done.lines[1].contains("jobs of: macos-heavy, macos-new ("),
+            "{:?}",
+            done.lines
         );
         // Alone in its VMs, there is nothing to add.
         let done = apply_change(&mut fake(), &add("macos-vm", "10.0.0.5/32", "5432/tcp")).unwrap();
