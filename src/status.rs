@@ -686,6 +686,9 @@ mod tests {
             armed_ms: None,
             services: None,
             job_unknown: None,
+            mode: None,
+            owes: Vec::new(),
+            bypass: None,
         }
     }
 
