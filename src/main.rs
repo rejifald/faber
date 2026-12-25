@@ -1184,7 +1184,7 @@ async fn cli() -> anyhow::Result<()> {
                     && faber::vm::engine::spawn_for_this_host(
                         orch.limiter().clone(),
                         engine_cfg,
-                        wanted_images,
+                        wanted_images.clone(),
                     );
                 // ADR-0051: with the Linux VM switched off, a VM a previous boot
                 // left running is stopped once no docker job it still runs is left
@@ -1307,10 +1307,16 @@ async fn cli() -> anyhow::Result<()> {
                 }
                 // While those mirrors are off beside dind, the volumes that held
                 // or steered faber's token are deleted, by their labels, once
-                // Docker answers and nothing mounts them.
+                // Docker answers and nothing mounts them. Armed before the loop
+                // below claims anything: no job with dind starts until the token
+                // is known to be off the engine.
                 if beside_dind.refused() && sweeps_docker {
+                    orch.token_hold().arm();
                     tokio::spawn(faber::mirror_beside_dind::clean(
-                        faber::mirror_beside_dind::DockerVolumes,
+                        faber::mirror_beside_dind::DockerVolumes {
+                            images: wanted_images,
+                        },
+                        orch.token_hold().clone(),
                     ));
                 }
                 // The pull-through mirror's janitor. Only with `[mirror]`;
@@ -1319,8 +1325,9 @@ async fn cli() -> anyhow::Result<()> {
                     tokio::spawn(faber::mirror::run_loop(orch.clone()));
                 } else if sweeps_docker {
                     // Absent is off: retire a faber-labelled mirror container a
-                    // previous config left, once no job network holds it. One
-                    // labelled listing at boot on a host that never had one.
+                    // previous config left, once no job network holds it, or at
+                    // once when it holds faber's token. One labelled listing at
+                    // boot on a host that never had one.
                     tokio::spawn(faber::mirror::retire_lingering());
                 }
                 // Hold off idle sleep while a job's runner is up (issue #90). Off

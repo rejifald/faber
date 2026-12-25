@@ -261,7 +261,9 @@ the token as a label, so a rotated token replaces it at the next janitor pass.
 Mounted read-only is not the same as out of reach: the volume is on the engine
 that runs jobs, which is why LFS is off beside dind. When it goes off, the next
 pass replaces the container with one that has no credential, and faber deletes
-`faber-mirror-auth` by its label.
+`faber-mirror-auth` by its label. With the mirror's image missing there is nothing
+to replace it with, so faber only removes it, and the jobs still on it lose the
+mirror.
 
 ### What to expect: the counters
 

@@ -29,20 +29,28 @@
 //!    the volumes that held the token or could steer a fetch holding it: git
 //!    mirrors, their refresh credentials and `faber-mirror-auth`, selected by
 //!    faber's labels, never by name ([`clean`]).
+//! 5. **No dind job starts beside the token.** What the config asks for now says
+//!    nothing about what an earlier config left on the engine. So from boot until
+//!    the engine is known to hold no copy of the token, a claim that gets dind
+//!    waits, parked and saying why ([`Hold`]). Jobs without dind never wait for it.
 //!
 //! The npm half of `[mirror]` carries no token and is untouched.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::backend::{Backend, Profile};
 use crate::config::{BackendKind, FileConfig};
 use crate::docker::{
-    self, KIND_GIT_AUTH, KIND_GIT_MIRROR, KIND_MIRROR_AUTH, LABEL_KIND, LABEL_OWNED,
+    self, CredentialFill, CredentialVolume, KIND_GIT_AUTH, KIND_GIT_MIRROR, KIND_GIT_MIRROR_WORK,
+    KIND_MIRROR_AUTH, LABEL_KIND, LABEL_OWNED,
 };
 use crate::mirror::MirrorPolicy;
 use crate::untrusted;
@@ -54,14 +62,26 @@ pub const MARKER_FILE: &str = "engine-dind.json";
 /// The dashboard notice's `kind` while a mirror the config asks for is off here.
 pub const NOTICE_KIND: &str = "mirrors_beside_dind";
 
-/// The volumes deleted while the mirrors are off: git mirrors, whose config and
-/// hooks a root job could have planted for the next refresh, and the two kinds
-/// that held the token itself.
-pub const KINDS: [&str; 3] = [KIND_GIT_MIRROR, KIND_GIT_AUTH, KIND_MIRROR_AUTH];
+/// The dashboard notice's `kind` while a copy of the token is still on the
+/// engine ([`Hold::notice`]).
+pub const HELD_NOTICE_KIND: &str = "token_beside_dind";
+
+/// The volumes that held the token itself. Deleted first while the mirrors are
+/// off, and what a claim with dind waits for ([`Hold`]).
+pub const CREDENTIAL_KINDS: [&str; 2] = [KIND_GIT_AUTH, KIND_MIRROR_AUTH];
+
+/// The containers of faber's that mount a credential volume and that nothing in
+/// this process started: a refresh, or the fill that writes the file. While the
+/// mirrors are off neither runs, so one that is there is a leftover. The mirror
+/// container is not among them: [`crate::mirror`] removes it.
+const HOLDER_KINDS: [&str; 3] = [KIND_GIT_MIRROR_WORK, KIND_GIT_AUTH, KIND_MIRROR_AUTH];
 
 /// How long a cleanup waits before trying again what it could not delete: a
-/// volume a container still mounts, or a Docker that does not answer yet.
+/// volume a container still mounts.
 const RETRY: Duration = Duration::from_secs(60);
+
+/// The same while claims with dind may be waiting for it ([`Hold`]).
+const HELD_RETRY: Duration = Duration::from_secs(5);
 
 /// Where the docs explain all of this, for the operator-facing sentences.
 const DOCS: &str = "guide/git-mirror.md, \"Not beside dind\"";
@@ -320,10 +340,107 @@ pub fn at_boot(cfg: &FileConfig, marker: Option<&Path>, now_ms: u64) -> Verdict 
     verdict
 }
 
+// --- the hold --------------------------------------------------------------------
+
+/// Why no job with dind starts yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// Docker has not said yet whether the engine holds a copy of the token.
+    Unchecked,
+    /// These containers and volumes hold one.
+    Left(Vec<String>),
+}
+
+impl Held {
+    /// The reason a parked claim shows.
+    pub fn why(&self) -> String {
+        match self {
+            Held::Unchecked => "checking that the Docker engine holds no copy of faber's GitHub \
+                                token before a job with dind starts on it"
+                .to_string(),
+            Held::Left(names) => format!(
+                "a copy of faber's GitHub token is still on the Docker engine ({}): faber is \
+                 removing it, and starts no job with dind until it is gone",
+                untrusted::for_log(&names.join(", "), 300)
+            ),
+        }
+    }
+}
+
+/// Whether claims with dind wait for the token to leave the engine. Open unless
+/// boot armed it, which it does only while the mirrors are off and [`clean`]
+/// runs. [`clean`] alone opens it, and nothing in the process puts the token
+/// back on the engine after that, so an open hold stays open.
+///
+/// A volume Docker keeps refusing to delete does not hold for good: it is
+/// emptied instead, and an empty one holds nothing. What can still hold is an
+/// engine that will not remove a running container, or will neither delete a
+/// volume nor run a container that writes to it. The claims, the notice
+/// ([`Hold::notice`]) and the log then say so, and every pass tries again.
+#[derive(Debug)]
+pub struct Hold(watch::Sender<Option<Held>>);
+
+impl Default for Hold {
+    fn default() -> Self {
+        Self(watch::channel(None).0)
+    }
+}
+
+impl Hold {
+    /// Hold claims with dind until [`clean`] has looked. Called at boot, before
+    /// anything can be claimed.
+    pub fn arm(&self) {
+        self.0.send_replace(Some(Held::Unchecked));
+    }
+
+    /// What a pass found. An open hold stays open, so a Docker that misses one
+    /// listing later on holds nobody.
+    fn settle(&self, held: Option<Held>) {
+        self.0.send_if_modified(|now| {
+            let changed = now.is_some() && *now != held;
+            if changed {
+                *now = held;
+            }
+            changed
+        });
+    }
+
+    /// Armed, with `name` found on the engine.
+    #[cfg(test)]
+    pub(crate) fn find(&self, name: &str) {
+        self.arm();
+        self.settle(Some(Held::Left(vec![name.to_string()])));
+    }
+
+    /// Open it, as a pass that found nothing does.
+    #[cfg(test)]
+    pub(crate) fn open(&self) {
+        self.settle(None);
+    }
+
+    /// The hold as it changes: `None` is open.
+    pub fn watch(&self) -> watch::Receiver<Option<Held>> {
+        self.0.subscribe()
+    }
+
+    /// The dashboard notice while a copy of the token was found and is not gone.
+    /// Not while Docker has yet to answer: a claim that waits says that itself.
+    pub fn notice(&self) -> Option<String> {
+        let held = self.0.borrow().clone()?;
+        matches!(held, Held::Left(_)).then(|| {
+            format!(
+                "{}. Jobs without dind run as usual. If this stays, the log says what Docker \
+                 refused ({DOCS})",
+                held.why()
+            )
+        })
+    }
+}
+
 // --- the cleanup -----------------------------------------------------------------
 
-/// The Docker volumes the cleanup lists and deletes: faber's Docker in
-/// production ([`DockerVolumes`]), a fake in tests.
+/// The Docker calls of the cleanup: faber's Docker in production
+/// ([`DockerVolumes`]), a fake in tests.
 pub trait Volumes: Send + Sync {
     /// The names of every volume labelled faber's (`org.faber.owned=true`) and of
     /// `kind` (`org.faber.kind`).
@@ -331,10 +448,25 @@ pub trait Volumes: Send + Sync {
 
     /// Delete the volume `name`: `Ok(false)` when it was already gone.
     fn remove(&self, name: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+
+    /// The mirror containers that run with the token. [`crate::mirror`] removes
+    /// them; here they are only waited for.
+    fn running_mirrors(&self) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+
+    /// Remove faber's own leftover containers ([`HOLDER_KINDS`]) that mount the
+    /// volume `name`.
+    fn release(&self, name: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Overwrite the credential in the volume `name` of `kind` with nothing.
+    fn empty(&self, kind: &str, name: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// faber's own Docker.
-pub struct DockerVolumes;
+pub struct DockerVolumes {
+    /// The docker profiles' images, one of which runs the container that empties
+    /// a volume. Never pulled.
+    pub images: Vec<String>,
+}
 
 impl Volumes for DockerVolumes {
     async fn labelled(&self, kind: &str) -> anyhow::Result<Vec<String>> {
@@ -343,6 +475,60 @@ impl Volumes for DockerVolumes {
 
     async fn remove(&self, name: &str) -> anyhow::Result<bool> {
         docker::docker_rm(&["volume", "rm", name]).await
+    }
+
+    async fn running_mirrors(&self) -> anyhow::Result<Vec<String>> {
+        crate::mirror::running_with_credential().await
+    }
+
+    async fn release(&self, name: &str) -> anyhow::Result<()> {
+        let lines = docker::docker_lines(&holders_args(name), docker::CLI_TIMEOUT).await?;
+        for container in lines.iter().filter_map(|l| holder(l)) {
+            if docker::docker_rm(&["rm", "-f", container]).await? {
+                info!("mirrors beside dind: removed {container}, left mounting {name}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn empty(&self, kind: &str, name: &str) -> anyhow::Result<()> {
+        let labels: Vec<String> = [
+            format!("{LABEL_OWNED}=true"),
+            format!("{LABEL_KIND}={kind}"),
+        ]
+        .into_iter()
+        .flat_map(|kv| ["--label".to_string(), kv])
+        .collect();
+        let container = format!("{name}-empty");
+        let mut last = anyhow::anyhow!("no docker profile's image to empty it with");
+        for image in &self.images {
+            let fill = CredentialFill {
+                volume: name,
+                labels: &labels,
+                container: &container,
+                image,
+                dir: faber_mirror::CREDENTIAL_DIR,
+                file: credential_file_name(kind),
+                owner: None,
+            };
+            match CredentialVolume::fill(&fill, b"").await {
+                Ok(volume) => {
+                    volume.keep();
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+/// The file the token is in, inside a volume of `kind`.
+fn credential_file_name(kind: &str) -> &'static str {
+    if kind == KIND_GIT_AUTH {
+        crate::git_mirror::CREDENTIAL_FILE
+    } else {
+        faber_mirror::CREDENTIAL_FILE
     }
 }
 
@@ -360,52 +546,181 @@ fn ls_args(kind: &str) -> Vec<String> {
     ]
 }
 
-/// One pass over [`KINDS`]: each labelled volume deleted. Returns how many are
-/// still there, or could not be listed; `0` means done. A volume a container
-/// still mounts is refused `in use` by the daemon and left for the next pass,
-/// so nothing a running job holds is pulled from under it.
-pub async fn clean_once(volumes: &impl Volumes) -> usize {
-    let mut left = 0;
-    for kind in KINDS {
-        let names = match volumes.labelled(kind).await {
-            Ok(names) => names,
-            Err(e) => {
-                debug!("mirrors beside dind: listing {kind} volumes: {e}");
-                left += 1;
-                continue;
+/// `docker ps` of faber's containers, running or not, that mount `volume`: each
+/// one's kind, then its name ([`holder`]).
+fn holders_args(volume: &str) -> Vec<String> {
+    vec![
+        "ps".into(),
+        "-a".into(),
+        "--filter".into(),
+        format!("label={LABEL_OWNED}=true"),
+        "--filter".into(),
+        format!("volume={volume}"),
+        "--format".into(),
+        format!(r#"{{{{.Label "{LABEL_KIND}"}}}} {{{{.Names}}}}"#),
+    ]
+}
+
+/// The container in a line of [`holders_args`], if its kind is one of
+/// [`HOLDER_KINDS`].
+fn holder(line: &str) -> Option<&str> {
+    let (kind, name) = line.trim().split_once(' ')?;
+    (HOLDER_KINDS.contains(&kind) && untrusted::object_name(name)).then_some(name)
+}
+
+/// The volumes of `kind`, or `None` when Docker did not say.
+async fn list(volumes: &impl Volumes, kind: &str) -> Option<Vec<String>> {
+    let names = match volumes.labelled(kind).await {
+        Ok(names) => names,
+        Err(e) => {
+            debug!("mirrors beside dind: listing {kind} volumes: {e}");
+            return None;
+        }
+    };
+    let (good, bad): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|name| untrusted::object_name(name));
+    if !bad.is_empty() {
+        warn!("mirrors beside dind: a {kind} volume's name is outside Docker's alphabet");
+    }
+    Some(good)
+}
+
+/// Delete one volume. `false` when it is still there.
+async fn delete(volumes: &impl Volumes, kind: &str, name: &str) -> bool {
+    match volumes.remove(name).await {
+        Ok(true) if kind == KIND_GIT_MIRROR => info!(
+            "mirrors beside dind: deleted {name} ({kind}), which steered a fetch with faber's \
+             GitHub token"
+        ),
+        // Nothing on this host may ask for it any more, so this line can be the
+        // only sign that the token was here.
+        Ok(true) => warn!(
+            "mirrors beside dind: deleted {name} ({kind}), a copy of faber's GitHub token left on \
+             the Docker engine. If a job with dind ran while it was there, regenerate the token \
+             (guide/git-mirror.md, \"If a mirror ran beside dind\")"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            let why = e.to_string();
+            if why.to_lowercase().contains("in use") {
+                debug!("mirrors beside dind: {name} is in use — deleting it later");
+            } else {
+                warn_once("delete", name, format!("deleting {name}: {why}"));
             }
+            return false;
+        }
+    }
+    true
+}
+
+/// Warn that `step` keeps failing for `name` when what is said changes, and hourly
+/// while it stands: a pass can come every [`HELD_RETRY`].
+fn warn_once(step: &str, name: &str, what: String) {
+    let key = format!("beside-dind:{step}:{name}");
+    if crate::logline::repeats().fresh(&key, &what, std::time::Instant::now()) {
+        warn!("mirrors beside dind: {what}");
+    }
+}
+
+/// One pass: every labelled volume of [`CREDENTIAL_KINDS`], then the git mirrors,
+/// deleted. Returns how many things are still there, or could not be listed; `0`
+/// means done. `hold` is settled as soon as the credentials are, before the git
+/// mirrors: those hold no token, and a running job may mount one for hours.
+///
+/// A volume a container still mounts is refused `in use` by the daemon. A git
+/// mirror is then left for the next pass, so nothing a running job holds is
+/// pulled from under it. A credential volume is mounted by no job of faber's: the
+/// leftover containers that mount it go first ([`Volumes::release`]), and one
+/// that still cannot be deleted, with no mirror running that could hold its
+/// token, is emptied. `emptied` remembers those, so each is emptied once.
+pub async fn clean_once(
+    volumes: &impl Volumes,
+    hold: &Hold,
+    emptied: &mut HashSet<String>,
+) -> usize {
+    let mut unknown = 0;
+    let mut holding = match volumes.running_mirrors().await {
+        Ok(names) => names,
+        Err(e) => {
+            debug!("mirrors beside dind: listing mirror containers: {e}");
+            unknown += 1;
+            Vec::new()
+        }
+    };
+    let mirrors_gone = unknown == 0 && holding.is_empty();
+    let mut left = holding.len();
+    for kind in CREDENTIAL_KINDS {
+        let Some(names) = list(volumes, kind).await else {
+            unknown += 1;
+            continue;
         };
         for name in names {
-            if !untrusted::object_name(&name) {
-                warn!("mirrors beside dind: a {kind} volume's name is outside Docker's alphabet");
+            if let Err(e) = volumes.release(&name).await {
+                debug!("mirrors beside dind: removing what mounts {name}: {e}");
+            }
+            if delete(volumes, kind, &name).await {
+                emptied.remove(&name);
                 continue;
             }
-            match volumes.remove(&name).await {
-                Ok(true) => info!(
-                    "mirrors beside dind: deleted {name} ({kind}), which held or steered faber's \
-                     GitHub token"
-                ),
-                Ok(false) => {}
-                Err(e) => {
-                    if e.to_string().to_lowercase().contains("in use") {
-                        debug!("mirrors beside dind: {name} is in use — deleting it later");
-                    } else {
-                        warn!("mirrors beside dind: deleting {name}: {e}");
+            left += 1;
+            if emptied.contains(&name) {
+                continue;
+            }
+            if mirrors_gone {
+                match volumes.empty(kind, &name).await {
+                    Ok(()) => {
+                        warn!(
+                            "mirrors beside dind: {name} ({kind}) could not be deleted, so faber \
+                             emptied it: it no longer holds faber's GitHub token. faber keeps \
+                             trying to delete it"
+                        );
+                        emptied.insert(name);
+                        continue;
                     }
+                    Err(e) => warn_once(
+                        "empty",
+                        &name,
+                        format!(
+                            "{name} still holds faber's GitHub token: it can be neither deleted \
+                             nor emptied ({e}). No job with dind starts until it is gone"
+                        ),
+                    ),
+                }
+            }
+            holding.push(name);
+        }
+    }
+    hold.settle(if !holding.is_empty() {
+        Some(Held::Left(holding))
+    } else if unknown > 0 {
+        Some(Held::Unchecked)
+    } else {
+        None
+    });
+
+    match list(volumes, KIND_GIT_MIRROR).await {
+        Some(names) => {
+            for name in names {
+                if !delete(volumes, KIND_GIT_MIRROR, &name).await {
                     left += 1;
                 }
             }
         }
+        None => unknown += 1,
     }
-    left
+    left + unknown
 }
 
-/// Delete everything of [`KINDS`] faber labelled, pass after pass until one
-/// leaves nothing. Spawned at boot while the mirrors are off; on a host that
-/// never ran one, a single pass of three listings.
-pub async fn clean(volumes: impl Volumes) {
-    while clean_once(&volumes).await > 0 {
-        tokio::time::sleep(RETRY).await;
+/// Delete what the token touched, pass after pass until one leaves nothing, and
+/// open `hold` once no copy of the token is left. Spawned at boot while the
+/// mirrors are off, with `hold` armed; on a host that never ran one, a single
+/// pass of four listings.
+pub async fn clean(volumes: impl Volumes, hold: Arc<Hold>) {
+    let mut emptied = HashSet::new();
+    while clean_once(&volumes, &hold, &mut emptied).await > 0 {
+        let held = hold.0.borrow().is_some();
+        tokio::time::sleep(if held { HELD_RETRY } else { RETRY }).await;
     }
 }
 
@@ -660,9 +975,29 @@ mod tests {
     struct FakeVolumes {
         volumes: Mutex<BTreeMap<String, Option<&'static str>>>,
         in_use: Mutex<Vec<String>>,
+        /// Volumes only a leftover container of faber's own mounts.
+        held_by_leftover: Mutex<Vec<String>>,
+        /// Mirror containers running with the token.
+        mirrors: Mutex<Vec<String>>,
         listed: Mutex<Vec<String>>,
         removed: Mutex<Vec<String>>,
+        emptied: Mutex<Vec<String>>,
+        no_empty: Mutex<bool>,
         down: Mutex<bool>,
+    }
+
+    impl FakeVolumes {
+        fn with(volumes: &[(&str, &'static str)]) -> Self {
+            let docker = Self::default();
+            for (name, kind) in volumes {
+                docker
+                    .volumes
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), Some(*kind));
+            }
+            docker
+        }
     }
 
     impl Volumes for FakeVolumes {
@@ -683,12 +1018,66 @@ mod tests {
         }
 
         async fn remove(&self, name: &str) -> anyhow::Result<bool> {
-            if self.in_use.lock().unwrap().iter().any(|n| n == name) {
+            let mounted = |by: &Mutex<Vec<String>>| by.lock().unwrap().iter().any(|n| n == name);
+            if mounted(&self.in_use) || mounted(&self.held_by_leftover) {
                 anyhow::bail!("Error response from daemon: remove {name}: volume is in use");
             }
             self.removed.lock().unwrap().push(name.to_string());
             Ok(self.volumes.lock().unwrap().remove(name).is_some())
         }
+
+        async fn running_mirrors(&self) -> anyhow::Result<Vec<String>> {
+            anyhow::ensure!(
+                !*self.down.lock().unwrap(),
+                "Cannot connect to the Docker daemon"
+            );
+            Ok(self.mirrors.lock().unwrap().clone())
+        }
+
+        async fn release(&self, name: &str) -> anyhow::Result<()> {
+            self.held_by_leftover.lock().unwrap().retain(|n| n != name);
+            Ok(())
+        }
+
+        async fn empty(&self, _kind: &str, name: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(!*self.no_empty.lock().unwrap(), "docker exited 125");
+            self.emptied.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
+    }
+
+    /// Shared, so a test can change it while [`clean`] runs.
+    impl Volumes for Arc<FakeVolumes> {
+        async fn labelled(&self, kind: &str) -> anyhow::Result<Vec<String>> {
+            (**self).labelled(kind).await
+        }
+        async fn remove(&self, name: &str) -> anyhow::Result<bool> {
+            (**self).remove(name).await
+        }
+        async fn running_mirrors(&self) -> anyhow::Result<Vec<String>> {
+            (**self).running_mirrors().await
+        }
+        async fn release(&self, name: &str) -> anyhow::Result<()> {
+            (**self).release(name).await
+        }
+        async fn empty(&self, kind: &str, name: &str) -> anyhow::Result<()> {
+            (**self).empty(kind, name).await
+        }
+    }
+
+    /// The hold as boot leaves it.
+    fn armed() -> Hold {
+        let hold = Hold::default();
+        hold.arm();
+        hold
+    }
+
+    fn held(hold: &Hold) -> Option<Held> {
+        hold.watch().borrow().clone()
+    }
+
+    fn left(names: &[&str]) -> Option<Held> {
+        Some(Held::Left(names.iter().map(|n| n.to_string()).collect()))
     }
 
     #[tokio::test]
@@ -710,12 +1099,21 @@ mod tests {
             .in_use
             .lock()
             .unwrap()
-            .push("faber-mirror-auth".into());
+            .push("faber-git-owner-demo".into());
 
-        assert_eq!(clean_once(&docker).await, 1, "the mounted one is left");
-        assert_eq!(*docker.listed.lock().unwrap(), KINDS.to_vec());
+        let (hold, mut emptied) = (armed(), HashSet::new());
+        assert_eq!(
+            clean_once(&docker, &hold, &mut emptied).await,
+            1,
+            "the mounted one is left"
+        );
+        assert_eq!(
+            *docker.listed.lock().unwrap(),
+            [KIND_GIT_AUTH, KIND_MIRROR_AUTH, KIND_GIT_MIRROR],
+            "the token's own volumes first"
+        );
         docker.in_use.lock().unwrap().clear();
-        assert_eq!(clean_once(&docker).await, 0);
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 0);
 
         let mut removed = docker.removed.lock().unwrap().clone();
         removed.sort();
@@ -742,23 +1140,178 @@ mod tests {
     #[tokio::test]
     async fn a_docker_that_does_not_answer_yet_is_tried_again() {
         let docker = FakeVolumes::default();
+        let (hold, mut emptied) = (armed(), HashSet::new());
         *docker.down.lock().unwrap() = true;
-        assert_eq!(clean_once(&docker).await, KINDS.len());
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 4);
+        assert_eq!(
+            held(&hold),
+            Some(Held::Unchecked),
+            "no answer is not \"none left\""
+        );
         *docker.down.lock().unwrap() = false;
         assert_eq!(
-            clean_once(&docker).await,
+            clean_once(&docker, &hold, &mut emptied).await,
             0,
             "nothing there: one pass, done"
         );
+        assert_eq!(held(&hold), None);
+    }
+
+    // --- claims with dind wait for the token to go -------------------------------
+
+    #[tokio::test]
+    async fn a_git_mirror_still_mounted_holds_nobody() {
+        // It holds no token, and an adopted job may mount it for hours.
+        let docker = FakeVolumes::with(&[("faber-git-owner-demo", KIND_GIT_MIRROR)]);
+        docker
+            .in_use
+            .lock()
+            .unwrap()
+            .push("faber-git-owner-demo".into());
+        let hold = armed();
+        assert_eq!(clean_once(&docker, &hold, &mut HashSet::new()).await, 1);
+        assert_eq!(held(&hold), None);
+
+        // And an open hold stays open: a listing missed later holds nobody.
+        *docker.down.lock().unwrap() = true;
+        clean_once(&docker, &hold, &mut HashSet::new()).await;
+        assert_eq!(held(&hold), None);
+    }
+
+    #[tokio::test]
+    async fn a_mirror_that_still_runs_with_the_token_holds_until_it_is_gone() {
+        let docker = FakeVolumes::with(&[("faber-mirror-auth", KIND_MIRROR_AUTH)]);
+        docker.mirrors.lock().unwrap().push("faber-mirror".into());
+        docker
+            .in_use
+            .lock()
+            .unwrap()
+            .push("faber-mirror-auth".into());
+        let (hold, mut emptied) = (armed(), HashSet::new());
+        assert!(clean_once(&docker, &hold, &mut emptied).await > 0);
+        assert_eq!(held(&hold), left(&["faber-mirror", "faber-mirror-auth"]));
+        assert!(
+            docker.emptied.lock().unwrap().is_empty(),
+            "its process may hold the token, so emptying the volume would settle nothing"
+        );
+        let notice = hold.notice().expect("shown on the dashboard");
+        assert!(notice.contains("faber-mirror-auth"), "{notice}");
+
+        docker.mirrors.lock().unwrap().clear();
+        docker.in_use.lock().unwrap().clear();
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 0);
+        assert_eq!(held(&hold), None);
+        assert_eq!(hold.notice(), None);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_container_of_fabers_own_does_not_keep_the_credential() {
+        let docker = FakeVolumes::with(&[("faber-gitauth-refresh-1-0", KIND_GIT_AUTH)]);
+        docker
+            .held_by_leftover
+            .lock()
+            .unwrap()
+            .push("faber-gitauth-refresh-1-0".into());
+        let hold = armed();
+        assert_eq!(clean_once(&docker, &hold, &mut HashSet::new()).await, 0);
+        assert_eq!(held(&hold), None);
+        assert!(docker.emptied.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_credential_that_cannot_be_deleted_is_emptied_once_and_the_hold_ends() {
+        let docker = FakeVolumes::with(&[("faber-mirror-auth", KIND_MIRROR_AUTH)]);
+        docker
+            .in_use
+            .lock()
+            .unwrap()
+            .push("faber-mirror-auth".into());
+        *docker.no_empty.lock().unwrap() = true;
+        let (hold, mut emptied) = (armed(), HashSet::new());
+        assert_eq!(clean_once(&docker, &hold, &mut emptied).await, 1);
+        assert_eq!(held(&hold), left(&["faber-mirror-auth"]), "it still has it");
+
+        *docker.no_empty.lock().unwrap() = false;
+        for _ in 0..2 {
+            assert_eq!(
+                clean_once(&docker, &hold, &mut emptied).await,
+                1,
+                "the volume is still to be deleted"
+            );
+            assert_eq!(held(&hold), None, "but it holds nothing");
+        }
+        assert_eq!(*docker.emptied.lock().unwrap(), ["faber-mirror-auth"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_ends_by_itself_once_docker_answers() {
+        let docker = FakeVolumes::default();
+        *docker.down.lock().unwrap() = true;
+        let docker = Arc::new(docker);
+        let hold = Arc::new(armed());
+        let mut watch = hold.watch();
+        let cleaning = tokio::spawn(clean(docker.clone(), hold.clone()));
+        tokio::time::sleep(HELD_RETRY * 3).await;
+        assert_eq!(held(&hold), Some(Held::Unchecked));
+        assert_eq!(hold.notice(), None, "nothing was found");
+
+        *docker.down.lock().unwrap() = false;
+        tokio::time::timeout(HELD_RETRY * 2, watch.wait_for(Option::is_none))
+            .await
+            .expect("soon after Docker answers")
+            .unwrap();
+        cleaning.await.unwrap();
     }
 
     #[test]
-    fn the_listing_reads_both_labels_and_never_a_name() {
-        for kind in KINDS {
+    fn a_hold_nobody_armed_is_open() {
+        let hold = Hold::default();
+        assert_eq!(held(&hold), None);
+        hold.settle(left(&["faber-mirror"]));
+        assert_eq!(held(&hold), None);
+    }
+
+    #[test]
+    fn the_listings_read_labels_and_never_a_name() {
+        for kind in [KIND_GIT_AUTH, KIND_MIRROR_AUTH, KIND_GIT_MIRROR] {
             let args = ls_args(kind);
             assert!(args.contains(&format!("label={LABEL_OWNED}=true")));
             assert!(args.contains(&format!("label={LABEL_KIND}={kind}")));
             assert!(!args.iter().any(|a| a.starts_with("name=")), "{args:?}");
         }
+        let args = holders_args("faber-mirror-auth");
+        assert!(args.contains(&format!("label={LABEL_OWNED}=true")));
+        assert!(args.contains(&"volume=faber-mirror-auth".to_string()));
+        assert_eq!(
+            args.last().unwrap(),
+            r#"{{.Label "org.faber.kind"}} {{.Names}}"#
+        );
+    }
+
+    #[test]
+    fn only_fabers_own_credential_containers_are_removed() {
+        assert_eq!(
+            holder("git-mirror-work faber-gitwork-refresh-1-0"),
+            Some("faber-gitwork-refresh-1-0")
+        );
+        assert_eq!(holder("mirror-auth fill"), Some("fill"));
+        assert_eq!(holder("git-auth fill"), Some("fill"));
+        // The mirror itself, a job's container, one with no kind, a bad name.
+        assert_eq!(holder("mirror faber-mirror"), None);
+        assert_eq!(holder("runner faber-1-2"), None);
+        assert_eq!(holder("faber-1-2"), None);
+        assert_eq!(holder("git-auth a;b"), None);
+    }
+
+    #[test]
+    fn the_file_that_is_emptied_is_the_one_the_token_is_in() {
+        assert_eq!(
+            credential_file_name(KIND_GIT_AUTH),
+            crate::git_mirror::CREDENTIAL_FILE
+        );
+        assert_eq!(
+            credential_file_name(KIND_MIRROR_AUTH),
+            faber_mirror::CREDENTIAL_FILE
+        );
     }
 }
