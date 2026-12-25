@@ -26,9 +26,7 @@ use super::plan::{
     DEFAULT_PORT,
 };
 use super::tools::{self, Cmd, Runner, Tool};
-use crate::platform::layout::{
-    Os, FABER_ACCOUNT, FABER_MAC_ACCOUNT, FABER_OPERATOR_GROUP, FABER_VM_ACCOUNT,
-};
+use crate::platform::layout::{Os, FABER_ACCOUNT, FABER_OPERATOR_GROUP, FABER_VM_ACCOUNT};
 use crate::platform::record::{self, current_euid};
 use crate::platform::service::{self, launchd, systemd, UNIT_NAME};
 use crate::platform::{legacy, Env};
@@ -61,15 +59,7 @@ pub async fn gather(opts: PlanOpts, runner: &mut dyn Runner) -> Result<HostState
     } else {
         Vec::new()
     };
-    let mac_user = match os {
-        Os::MacOs => accounts::probe_user(os, runner, FABER_MAC_ACCOUNT)?,
-        Os::Linux => None,
-    };
-    let mac_groups = if mac_user.is_some() {
-        accounts::probe_groups_of(runner, FABER_MAC_ACCOUNT)
-    } else {
-        Vec::new()
-    };
+    let mac_ids = accounts::probe_session_ids(os, runner);
     let admins = match os {
         Os::MacOs => accounts::probe_group(os, runner, "admin")?
             .map(|g| g.members)
@@ -186,8 +176,7 @@ pub async fn gather(opts: PlanOpts, runner: &mut dyn Runner) -> Result<HostState
         operator_group,
         faber_groups,
         vm_groups,
-        mac_user,
-        mac_groups,
+        mac_ids,
         admins,
         docker_group,
         dirs,

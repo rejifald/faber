@@ -913,25 +913,48 @@ pub struct FaberAccounts {
     pub groups: Vec<GroupInfo>,
 }
 
+/// The ids root must not trust because of `_faber_mac` (macOS): its uid and every
+/// group it is in, or nothing when there is no such account. A record that cannot be
+/// read whole, as setup leaves when it stops while making the account, counts as one
+/// in `staff`: that is where setup puts it, and the checks go on for setup to finish it.
+pub fn probe_session_ids(os: Os, runner: &mut dyn Runner) -> Untrusted {
+    if os != Os::MacOs {
+        return Untrusted::default();
+    }
+    let (uid, gid) = match probe_user(os, runner, FABER_MAC_ACCOUNT) {
+        Ok(None) => return Untrusted::default(),
+        Ok(Some(user)) => (Some(user.uid), user.gid),
+        Err(_) => {
+            let id = runner.run(&Cmd::new(Tool::Id, ["-u", FABER_MAC_ACCOUNT]));
+            let uid = id.ok().filter(|o| o.success);
+            let uid = uid.and_then(|o| o.stdout.trim().parse().ok());
+            (uid, super::session::STAFF_GID)
+        }
+    };
+    let mut gids = vec![gid];
+    gids.extend(probe_groups_of(runner, FABER_MAC_ACCOUNT));
+    Untrusted {
+        uids: uid.into_iter().collect(),
+        gids,
+    }
+}
+
 /// Read [`FaberAccounts`]: what `sudo faber uninstall` and `sudo faber
 /// upgrade-cli` judge the binary running as root against.
 pub fn probe_faber_accounts(os: Os, runner: &mut dyn Runner) -> Result<FaberAccounts> {
     let mut found = FaberAccounts::default();
     for name in FABER_ACCOUNTS {
-        let session = name == FABER_MAC_ACCOUNT;
-        if session && os != Os::MacOs {
+        if name == FABER_MAC_ACCOUNT {
+            let session = probe_session_ids(os, runner);
+            found.untrusted.uids.extend(session.uids);
+            found.untrusted.gids.extend(session.gids);
             continue;
         }
         if let Some(user) = probe_user(os, runner, name)? {
             found.untrusted.uids.push(user.uid);
             found.untrusted.gids.push(user.gid);
             found.untrusted.gids.extend(probe_groups_of(runner, name));
-            if !session {
-                found.users.push(user);
-            }
-        }
-        if session {
-            continue;
+            found.users.push(user);
         }
         if let Some(group) = probe_group(os, runner, name)? {
             found.untrusted.gids.push(group.gid);
@@ -1000,8 +1023,9 @@ mod tests {
     }
 
     /// A directory in which `_faber` and `_faber_vm` are 451 and 452, and
-    /// `_faber_mac`, when `session`, is 600 in `staff`.
-    fn three_accounts(session: bool) -> FakeRunner {
+    /// `_faber_mac`, when `session`, is 600 in `staff`: its whole record, or with
+    /// `half` the one setup leaves when it stops before the group is set.
+    fn three_accounts(session: bool, half: bool) -> FakeRunner {
         let ok = |stdout: String| Output {
             success: true,
             code: Some(0),
@@ -1039,6 +1063,8 @@ mod tests {
         ] {
             let out = if name == FABER_MAC_ACCOUNT && !session {
                 absent()
+            } else if name == FABER_MAC_ACCOUNT && half {
+                ok(format!("UniqueID: {uid}\nPassword: *\n"))
             } else {
                 ok(format!(
                     "UniqueID: {uid}\nPrimaryGroupID: {gid}\nNFSHomeDirectory: /var/empty\n"
@@ -1046,6 +1072,7 @@ mod tests {
             };
             answer(read_user(name), out);
             answer(Cmd::new(Tool::Id, ["-G", name]), ok(format!("{gid} 12\n")));
+            answer(Cmd::new(Tool::Id, ["-u", name]), ok(format!("{uid}\n")));
         }
         for name in [FABER_ACCOUNT, FABER_VM_ACCOUNT, FABER_OPERATOR_GROUP] {
             answer(
@@ -1070,9 +1097,9 @@ mod tests {
     /// list, and without it the answer is the two accounts'.
     #[test]
     fn every_faber_account_is_untrusted_for_root() {
-        for session in [true, false] {
-            let found =
-                probe_faber_accounts(Os::MacOs, &mut three_accounts(session)).expect("probed");
+        for (session, half) in [(true, false), (true, true), (false, false)] {
+            let mut directory = three_accounts(session, half);
+            let found = probe_faber_accounts(Os::MacOs, &mut directory).expect("probed");
             let uids = &found.untrusted.uids;
             assert!(uids.contains(&451) && uids.contains(&452), "{uids:?}");
             assert_eq!(uids.contains(&600), session, "{uids:?}");

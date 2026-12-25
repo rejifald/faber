@@ -130,8 +130,7 @@ pub const FABER_VM_ACCOUNT: &str = "_faber_vm";
 pub const FABER_MAC_ACCOUNT: &str = "_faber_mac";
 
 /// Every account faber runs as. Root trusts no binary or archive that one of
-/// them owns or can write (ADR-0025), and every check of that takes the list
-/// from here.
+/// them owns or can write (ADR-0025).
 pub const FABER_ACCOUNTS: [&str; 3] = [FABER_ACCOUNT, FABER_VM_ACCOUNT, FABER_MAC_ACCOUNT];
 
 /// Where [`FABER_MAC_ACCOUNT`]'s uid comes from: Background Task Management keeps

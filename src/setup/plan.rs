@@ -980,8 +980,7 @@ pub struct HostState {
     pub vm_groups: Vec<u32>,
     /// `_faber_mac` (ADR-0051) and every group it belongs to, when it exists
     /// (macOS). Read only by [`untrusted`].
-    pub mac_user: Option<UserInfo>,
-    pub mac_groups: Vec<u32>,
+    pub mac_ids: Untrusted,
     /// Members of `admin` (macOS).
     pub admins: Vec<String>,
     /// The `docker` group (Linux).
@@ -1051,10 +1050,7 @@ pub fn planned(s: &HostState) -> Result<Ids, String> {
 /// adds `_faber` to.
 pub fn untrusted(s: &HostState, ids: Option<(Account, Account)>) -> Untrusted {
     let mut u = Untrusted::default();
-    for user in [&s.faber_user, &s.vm_user, &s.mac_user]
-        .into_iter()
-        .flatten()
-    {
+    for user in [&s.faber_user, &s.vm_user].into_iter().flatten() {
         u.uids.push(user.uid);
         u.gids.push(user.gid);
     }
@@ -1066,7 +1062,8 @@ pub fn untrusted(s: &HostState, ids: Option<(Account, Account)>) -> Untrusted {
     }
     u.gids.extend(&s.faber_groups);
     u.gids.extend(&s.vm_groups);
-    u.gids.extend(&s.mac_groups);
+    u.uids.extend(&s.mac_ids.uids);
+    u.gids.extend(&s.mac_ids.gids);
     if let Some((faber, vm)) = ids {
         u.uids.extend([faber.uid, vm.uid]);
         u.gids.extend([faber.gid, vm.gid]);
@@ -3070,8 +3067,7 @@ pub(crate) mod tests {
             operator_group: None,
             faber_groups: vec![],
             vm_groups: vec![],
-            mac_user: None,
-            mac_groups: vec![],
+            mac_ids: Untrusted::default(),
             admins: vec!["root".into(), "owner".into()],
             docker_group: None,
             cli_bin: BinProbe::File {
@@ -3863,17 +3859,10 @@ pub(crate) mod tests {
         let without = untrusted(&s, planned_ids(&s).ok());
         assert!(!without.uids.contains(&600) && !without.gids.contains(&20));
 
-        s.mac_user = Some(UserInfo {
-            name: crate::platform::layout::FABER_MAC_ACCOUNT.into(),
-            uid: 600,
-            gid: 20,
-            home: "/var/db/faber-mac".into(),
-            shell: "/bin/zsh".into(),
-            hidden: false,
-            password: None,
-            auth_authority: false,
-        });
-        s.mac_groups = vec![20, 12];
+        s.mac_ids = Untrusted {
+            uids: vec![600],
+            gids: vec![20, 12],
+        };
         let with = untrusted(&s, planned_ids(&s).ok());
         assert!(with.uids.contains(&600) && with.gids.contains(&20));
 
