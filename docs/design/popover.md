@@ -244,20 +244,27 @@ line, "3 jobs wait for memory". "Room for" is left out then, since it would
 contradict the wait. In two columns an open gate makes the left column taller,
 so the jobs column folds later (§ Two columns).
 
-`budget.headroom` is computed by the daemon (`LimiterView::headroom` in
-`src/limiter.rs`). The JS cannot compute it honestly, because it needs the
-learned per-class sizes, the hard ceiling, the CPU mode and the disk floor
-together:
+`budget.headroom` is computed by the daemon (`forecast` in
+`src/limiter/admission.rs`). The JS cannot compute it honestly, because it needs
+the learned per-class sizes and every gate admission checks, together:
 
 - The typical job is the median of the learned classes' reservations, or what
   an unknown dind class would reserve when nothing is learned yet.
-- When admission is shut outright, `jobs` is 0 and `binds` names why, in admission order: `held`, `paused`, the machine hold's gate,
-  `docker`, `disk` (closed), `adoption`, `vm-memory` (frozen) or
-  `cpu-pressure`.
-- Otherwise each gate in force counts how many such jobs it would still admit:
-  `ceiling`, `memory`, `vm-memory`, `cpu` (only when `cpu = "auto"`), and
-  `disk` (only when the gate is on and its reading is fresh). The smallest
-  count wins; on a tie, the gate admission checks first wins.
+- The daemon asks admission itself, the same function a real claim goes
+  through: would it take one typical job now, another after that, and so on, as
+  if no claim were waiting. `jobs` is how many it takes, counted up to 1000, and
+  `binds` is the gate that refuses the next, by the key a parked claim shows
+  (`waiting.gate`). So `jobs` is 0 exactly when admission would refuse a typical
+  job now: `held` covers the operator's hold and a grow of the Linux VM's disk,
+  and `wall` a wall that Docker needs and that is not green.
+- Two gates let one job in while nothing is running, and `jobs` is then 1, not 0:
+  a machine hold (`machine-pressure`, `swap`), and `cpu` when the typical job
+  wants more CPU than the whole budget. Once a job runs, both read 0, except that
+  a machine hold still counts the light extras `machine_hold_light_extras` allows.
+- Each job counted takes its reservation off the ledgers, its largest size (the
+  cap, also under `p75`) off the VM's free memory, and a light job's 3 GiB off
+  the free disk.
+- A gate with no gauge marks none.
 - The field is `null` while the memory budget is not measured yet.
 
 ### Limits view

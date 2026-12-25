@@ -60,6 +60,9 @@
 //! said no, which a parked claim carries to the dashboard, and which a per-gate
 //! tally counts for `/api/state` (issue #85, [`crate::parking`]).
 
+mod admission;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -88,6 +91,7 @@ use crate::vm::admit::{
 use crate::vm::proto::{StopReason, VmKind, VmRecord, VmState};
 use crate::vm::verify::{Standing, Summary};
 use crate::wall::report::Judgement;
+use admission::{decide, Decision, DiskGate, Facts, SetAside};
 
 /// A per-class key: `repo::workflow_id::job_name`. Stable across runs (matrix
 /// cells stay distinct via `job_name`), immutable across renames (`workflow_id`).
@@ -521,6 +525,54 @@ struct Inner {
     vm: VmLedger,
 }
 
+impl Inner {
+    /// The fairness set-aside against the claim holding `ticket`: unless it *is*
+    /// the longest-waiting caller, the head's reservation is off-limits, so freed
+    /// memory accumulates toward it instead of being taken by whoever happens to
+    /// fit. Only the head is protected, so smaller jobs still fill whatever room is
+    /// left beyond it.
+    ///
+    /// A head that cannot fit the whole budget is unsatisfiable and is *not* set
+    /// aside — protecting it would wedge the pool for everyone, forever. That
+    /// goes for its CPU too: it is never admitted, so CPU held for it is idle.
+    ///
+    /// The head's CPU is set aside clamped to the CPU budget, exactly as CPU Gate
+    /// 1 clamps its need — so a CPU-heavy head is protected until the ledger has
+    /// drained enough for it to run, alone if it must, and never wedges.
+    ///
+    /// The head is the oldest waiter of the highest tier (ADR-0036): the oldest
+    /// priority claim if any is parked, else the oldest claim not demoted as
+    /// likely wasted, else the oldest demoted one (ADR-0063 §5). With no
+    /// priority repos declared and nothing demoted that is the first entry,
+    /// exactly as before.
+    fn set_aside(&self, ticket: u64, p75: bool, budget_mib: u64, cpu_budget: u64) -> SetAside {
+        let head = self
+            .priority_tickets
+            .iter()
+            .next()
+            .and_then(|t| self.waiters.get_key_value(t))
+            .or_else(|| {
+                self.waiters
+                    .iter()
+                    .find(|(t, _)| !self.waste_tickets.contains(t))
+            })
+            .or_else(|| self.waiters.iter().next());
+        let head_is_priority = head.is_some_and(|(h, _)| self.priority_tickets.contains(h));
+        let priority = head_is_priority && !self.priority_tickets.contains(&ticket);
+        let (mib, mcpu) = match head {
+            Some((&head, res)) if head != ticket && debit_mib(res, p75) <= budget_mib => {
+                (debit_mib(res, p75), res.mcpu.min(cpu_budget))
+            }
+            _ => (0, 0),
+        };
+        SetAside {
+            mib,
+            mcpu,
+            priority,
+        }
+    }
+}
+
 /// The VM half of admission (ADR-0026): the wall's verdict, whether Docker is
 /// behind it, and what macOS VM jobs and the Linux VM hold.
 #[derive(Default)]
@@ -657,7 +709,7 @@ fn uncount_repo(counts: &mut BTreeMap<String, usize>, repo: &str) {
 /// What the disk gate reads (ADR-0024 §1): the operator's floor, the latest
 /// measurement of the Docker volume, and the recent admissions still counted as
 /// writing their first gigabytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DiskLedger {
     admission: DiskAdmission,
     /// The latest *successful* reading of the host volume. A failed one replaces
@@ -930,6 +982,19 @@ struct Admitted {
     extra: bool,
 }
 
+/// The part of admission's [`Facts`] that is read before `inner` is taken
+/// ([`Limiter::preset`]).
+struct Preset {
+    p75: bool,
+    held: Option<String>,
+    paused: Option<Pause>,
+    grow_hold: bool,
+    headroom_mib: u64,
+    band_mib: u64,
+    ceiling: Option<usize>,
+    cpu: CpuConfig,
+}
+
 /// What the ledger debits for `res` (ADR-0033 §1): its cap, or its p75 shadow
 /// while `"p75"` is in force. A reservation with no p75 figure (`shadow_mib` 0)
 /// debits its cap.
@@ -985,7 +1050,8 @@ pub struct Limiter {
     /// it, as it does the hold.
     pause: watch::Sender<Option<Pause>>,
     /// The machine faber runs on and the share declared for it (ADR-0021).
-    /// Locked on its own, never while `inner` is held.
+    /// Locked last: [`Self::facts`] reads it while `inner` is held, so nothing may
+    /// take `inner` or `cfg` while it holds this.
     machine: Mutex<MachineState>,
     /// Why the machine is holding admission, if it is: its memory pressure or
     /// growing swap. A channel rather than a flag so that a wait can hear the
@@ -2894,16 +2960,77 @@ impl Limiter {
             })
     }
 
-    /// The serialized admission critical section: check every gate and, on pass,
-    /// debit the ledger. Sync (no await while the lock is held) so it can't race.
-    ///
-    /// A refusal names the first gate that said no, with the numbers it said no
-    /// on. The hold is checked first: it is the operator's word, and the gates
-    /// below it are only the machine's. Pause comes next: a deliberate stop too,
-    /// but a passing one, where the hold names why and lasts until released. Then
-    /// the machine's own memory (ADR-0021 §2c), which holds macOS VM jobs too, and
-    /// then the host itself — a live daemon, then room on its disk — before any of
-    /// the ledgers.
+    /// What admission reads before it takes `inner`: the operator's word and the
+    /// settings. Each lock is taken alone and let go. `cfg` has to be, because
+    /// [`Self::snapshot`] holds it while it takes `inner`; so a caller calls this
+    /// before it takes either.
+    fn preset(&self) -> Preset {
+        let p75 = self.reserving_p75(now_ms());
+        let held = self.hold.lock().unwrap().as_ref().map(|h| h.reason.clone());
+        let paused = self.current_pause();
+        let grow_hold = self.grow_hold.load(Ordering::SeqCst);
+        let cfg = self.cfg.read().unwrap();
+        Preset {
+            p75,
+            held,
+            paused,
+            grow_hold,
+            headroom_mib: cfg.headroom_mib,
+            band_mib: cfg.band_mib,
+            ceiling: cfg.hard_ceiling.limit(),
+            cpu: cfg.cpu,
+        }
+    }
+
+    /// Everything [`decide`] judges a Docker job on, with nothing set aside for an
+    /// older claim. Read under `inner`, which the caller holds, so the machine
+    /// gate's floor and the ledgers are the counts an admission then adds to: two
+    /// callers cannot both see an empty host. The clock is read here too, never
+    /// before: a wall judged or a disk read later than `now_ms` would look dated in
+    /// the future.
+    fn facts<'a>(&self, preset: Preset, inner: &'a Inner) -> Facts<'a> {
+        let now = now_ms();
+        let available = self.available_mib.load(Ordering::SeqCst);
+        Facts {
+            now_ms: now,
+            held: preset.held,
+            paused: preset.paused,
+            grow_hold: preset.grow_hold,
+            machine: self.current_machine_hold().map(|h| self.machine_wait(h)),
+            light_extras_on: self.light_extras_on.load(Ordering::SeqCst),
+            docker_inflight: inner.docker_inflight,
+            light_extras: inner.light_extras,
+            macos_running: inner.vm.macos_running,
+            docker_reachable: self.docker_reachable(),
+            probe_fault: self.probe_fault(),
+            disk: Cow::Borrowed(&inner.disk),
+            wall: docker_wall_refusal(
+                inner.vm.wall_required,
+                &inner.vm.wall.at(inner.vm.wall_at_ms, now),
+            ),
+            ceiling: preset.ceiling,
+            adoption_pending: self.adoption_pending.load(Ordering::SeqCst),
+            p75: preset.p75,
+            budget_mib: self.budget_mib.load(Ordering::SeqCst),
+            reserved_mib: inner.reserved_mib,
+            cpu: preset.cpu,
+            cpu_budget_mcpu: (self.ncpu.load(Ordering::SeqCst) > 0)
+                .then(|| self.cpu_budget_mcpu.load(Ordering::SeqCst)),
+            reserved_mcpu: inner.reserved_mcpu,
+            set_aside: SetAside::default(),
+            available_mib: (available != AVAILABLE_UNKNOWN).then_some(available),
+            headroom_mib: preset.headroom_mib,
+            band_mib: preset.band_mib,
+            frozen: inner.frozen,
+            pressure: self.cpu_pressure(),
+            cpu_frozen: inner.cpu_frozen,
+        }
+    }
+
+    /// The serialized admission critical section: read the facts, ask [`decide`]
+    /// and, on pass, debit the ledger. Sync (no await while the lock is held) so it
+    /// can't race. The gates and their order are `decide`'s; what it moved is
+    /// recorded here, on a refusal too.
     ///
     /// On a pass, returns what [`Admitted`] holds: the disk-ledger entry, the
     /// reservation as debited, and whether it came in as a light extra.
@@ -2913,232 +3040,43 @@ impl Limiter {
         reservation: impl Into<Reservation>,
     ) -> Result<Admitted, Wait> {
         let res = reservation.into();
-        // Decided once, before any other lock: what the ledger debits. Gate 1 and
-        // the head set-aside read it; Gate 2 still asks for room for the cap.
-        let p75 = self.reserving_p75(now_ms());
-        let need = debit_mib(&res, p75);
-        if let Some(hold) = self.hold.lock().unwrap().as_ref() {
-            return Err(Wait::Held {
-                reason: hold.reason.clone(),
-            });
-        }
-        if let Some(by) = self.current_pause() {
-            return Err(Wait::Paused { by });
-        }
-        if self.grow_hold.load(Ordering::SeqCst) {
-            return Err(Wait::Held {
-                reason: crate::vm::grow::HOLD_REASON.to_string(),
-            });
-        }
-        let (headroom, band, hard_ceiling, cpu) = {
-            let cfg = self.cfg.read().unwrap();
-            (
-                cfg.headroom_mib,
-                cfg.band_mib,
-                cfg.hard_ceiling.limit(),
-                cfg.cpu,
-            )
-        };
-        // Taken here, after `cfg` is let go (`snapshot` takes `cfg` then `inner`),
-        // so the machine gate's floor reads the same count the admission below
-        // adds to: two callers cannot both see an empty host.
+        let preset = self.preset();
         let mut inner = self.inner.lock().unwrap();
-        // The machine before the daemon (ADR-0021 §2c): it stops CI adding work to
-        // a machine that is already paging, whatever the VM's own gates say.
-        //
-        // Both machine holds keep a floor of one job (#160): the VM never returns
-        // memory, so with nothing running the pressure cannot fall, and a gate that
-        // held at zero would take the host out of the pool for good. Growing swap
-        // keeps the same floor (ADR-0021, amendment of 2026-11-27): on a machine
-        // with other tenants it kept growing with no CI job running, so stopping
-        // CI did not clear it.
-        //
-        // With `[host] machine_hold_light_extras` on, a light claim may also run
-        // beside that job (ADR-0021, amendment of 2026-11-28): judged on its cap,
-        // `res.mib`, never the p75 debit, so what the machine pays is known
-        // whatever `reserve` is in force. Every gate below still binds it.
-        let mut extra = false;
-        if let Some(hold) = self.current_machine_hold() {
-            let running = inner.docker_inflight + inner.vm.macos_running;
-            if running > 0 {
-                extra = self.light_extras_on.load(Ordering::SeqCst)
-                    && light_extra_fits(res.mib, running, inner.light_extras);
-                if !extra {
-                    return Err(self.machine_wait(hold));
-                }
-            }
-        }
-        let budget = self.budget_mib.load(Ordering::SeqCst);
-        let available = self.available_mib.load(Ordering::SeqCst);
-        let cpu_budget = self.cpu_budget_mcpu.load(Ordering::SeqCst);
-        // An unprobed VM has no CPU budget to speak of; memory still bounds it.
-        let cpu_budget_known = self.ncpu.load(Ordering::SeqCst) > 0;
-        let pressure = self.cpu_pressure();
-
-        // Gate 0 — liveness. A dead Docker is indistinguishable from an idle one
-        // to the gates below: `budget` keeps its last good value and `reserved_mib`
-        // drops to zero as the dead jobs' guards release, so the ledger reads
-        // "plenty of room" and Gate 2 is skipped for want of a probe. Admitting
-        // there mints claims whose every `docker` call is doomed. Fail closed
-        // instead: no daemon, no admission.
-        if !self.docker_reachable() {
-            return Err(Wait::DockerUnreachable);
-        }
-        // Docker answers but the probe cannot run. Still closed: nothing reads the
-        // VM's memory, which a p75 reservation leans on (ADR-0033 §3), and a Docker
-        // that cannot start the probe may not start a job either.
-        if let Some(why) = self.probe_fault() {
-            return Err(Wait::MemoryProbe { why });
-        }
-
-        // The disk gate — ADR-0024 §1, right behind liveness because it guards the
-        // same thing: a VM that can keep running what it already has. The memory
-        // gates below know nothing of disk. On the incident host they admitted
-        // several jobs into a volume with little free, then another at even less,
-        // and the jobs filled it until containerd's own writes failed. A reading
-        // that is stale, failed or missing is no evidence, and the gate stays open.
-        //
-        // The job is charged its own disk as well as the window's (ADR-0032 §1): a
-        // dind job admitted alone, with free space barely over the floor, once got
-        // in on a charge of nothing and filled the disk inside minutes.
-        let now = now_ms();
+        let mut facts = self.facts(preset, &inner);
+        facts.set_aside = inner.set_aside(
+            ticket,
+            facts.p75,
+            facts.budget_mib,
+            facts.cpu_budget_mcpu.unwrap_or(0),
+        );
+        let now = facts.now_ms;
+        let Decision { verdict, after } = decide(&facts, &res);
         // ADR-0061 §2: thirty minutes of refusals is one of the two triggers for
         // growing the Linux VM's disk; one admission restarts the clock.
-        if let Some(refusal) = inner.disk.refusal(now, res.disk_mib) {
-            crate::vm::grow::global().gate_refused(now);
-            return Err(refusal);
+        match after.disk_gate {
+            Some(DiskGate::Refused) => crate::vm::grow::global().gate_refused(now),
+            Some(DiskGate::Passed) => crate::vm::grow::global().gate_passed(),
+            None => {}
         }
-        crate::vm::grow::global().gate_passed();
-        // The wall, once Docker runs in a VM behind it (ADR-0026): no admission
-        // while its verdict is not green. Jobs already running finish.
-        if let Some(refusal) = docker_wall_refusal(
-            inner.vm.wall_required,
-            &inner.vm.wall.at(inner.vm.wall_at_ms, now),
-        ) {
-            return Err(Wait::Vm(refusal));
-        }
-
-        if let Some(max) = hard_ceiling {
-            if inner.docker_inflight >= max {
-                return Err(Wait::Ceiling {
-                    inflight: inner.docker_inflight,
-                    max,
-                });
-            }
-        }
-        // Fairness set-aside: unless *we* are the longest-waiting caller, the head's
-        // reservation is off-limits, so freed memory accumulates toward it instead
-        // of being taken by whoever happens to fit. Only the head is protected, so
-        // smaller jobs still fill whatever room is left beyond it.
-        //
-        // A head that cannot fit the whole budget is unsatisfiable and is *not* set
-        // aside — protecting it would wedge the pool for everyone, forever. That
-        // goes for its CPU too: it is never admitted, so CPU held for it is idle.
-        //
-        // The head's CPU is set aside clamped to the CPU budget, exactly as CPU Gate
-        // 1 clamps its need — so a CPU-heavy head is protected until the ledger has
-        // drained enough for it to run, alone if it must, and never wedges.
-        //
-        // The head is the oldest waiter of the highest tier (ADR-0036): the oldest
-        // priority claim if any is parked, else the oldest claim not demoted as
-        // likely wasted, else the oldest demoted one (ADR-0063 §5). With no
-        // priority repos declared and nothing demoted that is the first entry,
-        // exactly as before.
-        let head = inner
-            .priority_tickets
-            .iter()
-            .next()
-            .and_then(|t| inner.waiters.get_key_value(t))
-            .or_else(|| {
-                inner
-                    .waiters
-                    .iter()
-                    .find(|(t, _)| !inner.waste_tickets.contains(t))
-            })
-            .or_else(|| inner.waiters.iter().next());
-        let head_is_priority = head.is_some_and(|(h, _)| inner.priority_tickets.contains(h));
-        let setaside_priority = head_is_priority && !inner.priority_tickets.contains(&ticket);
-        let (setaside_mib, setaside_mcpu) = match head {
-            Some((&head, head_res)) if head != ticket && debit_mib(head_res, p75) <= budget => {
-                (debit_mib(head_res, p75), head_res.mcpu.min(cpu_budget))
-            }
-            _ => (0, 0),
-        };
-        // Gate 0b — ADR-0011 §5. Until adoption has said what is already running,
-        // the ledger below is not a claim about this host, it is an absence of one.
-        if self.adoption_pending.load(Ordering::SeqCst) {
-            return Err(Wait::Adoption);
-        }
-        // Gate 1 — reservation ledger. A zero budget means "not probed yet";
-        // don't admit against an unknown ceiling.
-        if budget == 0 || inner.reserved_mib + need + setaside_mib > budget {
-            return Err(Wait::Memory {
-                need_mib: need,
-                reserved_mib: inner.reserved_mib,
-                budget_mib: budget,
-                setaside_mib,
-                setaside_priority,
-            });
-        }
-        // CPU Gate 1 — the same ledger in millicores (ADR-0019). A need larger than
-        // the whole budget is clamped to it, so a class that wants more than the VM
-        // has still runs — alone — rather than never. A VM whose reserve consumes
-        // its entire budget therefore admits CPU work one job at a time.
-        if cpu.mode.enabled() && cpu_budget_known {
-            let need = res.mcpu.min(cpu_budget);
-            if inner.reserved_mcpu + need + setaside_mcpu > cpu_budget {
-                return Err(Wait::Cpu {
-                    need_mcpu: need,
-                    reserved_mcpu: inner.reserved_mcpu,
-                    budget_mcpu: cpu_budget,
-                    setaside_mcpu,
-                    setaside_priority,
-                });
-            }
-        }
-        // Gate 2 — live pressure, with freeze hysteresis. Skipped entirely while
-        // availability is unknown (probe failing) — Gate 1 still bounds us.
-        if available != AVAILABLE_UNKNOWN {
-            if available < headroom {
-                inner.frozen = true;
-            } else if available >= headroom + band {
-                inner.frozen = false;
-            }
-            if inner.frozen || available < res.mib + headroom {
-                return Err(Wait::VmMemory {
-                    need_mib: res.mib,
-                    available_mib: available,
-                    headroom_mib: headroom,
-                    resume_mib: headroom + band,
-                    frozen: inner.frozen,
-                });
-            }
-        }
-        // CPU Gate 2 — VM CPU pressure (PSI `some avg60`), with its own hysteresis.
-        // Sees the co-tenant stacks and opaque containers the ledger cannot name.
-        // No reading (no PSI, probe failing) fails open, as Gate 2 does.
-        if let Some(pct) = pressure {
-            inner.cpu_frozen = cpu_hysteresis(inner.cpu_frozen, pct, &cpu);
-            if cpu.mode.enabled() && inner.cpu_frozen {
-                return Err(Wait::CpuPressure {
-                    pressure: pct,
-                    resume: cpu.resume_pressure,
-                });
-            }
-        }
-        inner.reserved_mib += need;
+        inner.frozen = after.frozen;
+        inner.cpu_frozen = after.cpu_frozen;
+        let pass = verdict?;
+        inner.reserved_mib += pass.debit_mib;
         inner.shadow_reserved_mib += res.shadow_mib;
         inner.shadow_reserved_p90_mib += res.shadow_p90_mib;
         inner.reserved_mcpu += res.mcpu;
         inner.docker_inflight += 1;
-        if extra {
+        if pass.extra {
             inner.light_extras += 1;
         }
         let baseline = inner.disk.docker_reading(now);
         Ok(Admitted {
             ramp: inner.disk.admitted(now, res.disk_mib, baseline),
-            reservation: Reservation { mib: need, ..res },
-            extra,
+            reservation: Reservation {
+                mib: pass.debit_mib,
+                ..res
+            },
+            extra: pass.extra,
         })
     }
 
@@ -3898,12 +3836,10 @@ impl Limiter {
 
     /// A snapshot for the dashboard.
     pub fn snapshot(&self) -> LimiterView {
-        // Read on its own, before the other locks: `try_admit` takes this one
+        // Read on their own, before the other locks: admission takes each of these
         // alone and lets it go before it takes `inner`.
         let hold = self.current_hold();
-        let paused = self.current_pause().is_some();
-        let machine_hold = self.current_machine_hold();
-        let adoption_pending = self.adoption_pending.load(Ordering::SeqCst);
+        let preset = self.preset();
         let warnings: Vec<WarningItem> = self
             .warnings
             .lock()
@@ -3922,7 +3858,6 @@ impl Limiter {
             })
             .collect();
         let docker_reachable = self.docker_reachable();
-        let probe_failing = self.probe_fault().is_some();
         // Before `inner` is taken: it locks `machine` and then `inner` itself.
         let vm = self.vm_view();
         let floor = self.cfg.read().unwrap().reserve_mib;
@@ -3975,53 +3910,15 @@ impl Limiter {
         let disk = inner
             .disk
             .view(now_ms(), inner.waiters.values().map(|r| r.disk_mib));
-        // Computed from values already in hand: `reservation_for` would take `cfg`
-        // and `classes` again while they are held here.
-        let unknown = Shares::profiling(&cfg);
-        // The ledger holds p75 debits while p75 is in force, so the typical job
-        // must be sized in the same unit.
-        let p75 = reserve.in_force == "p75";
-        let headroom = headroom(&HeadroomInputs {
-            budget_mib,
-            reserved_mib: inner.reserved_mib,
-            available_mib,
-            headroom_mib: cfg.headroom_mib,
-            budget_mcpu,
-            reserved_mcpu: inner.reserved_mcpu,
-            cpu_auto: cfg.cpu.mode.enabled(),
-            docker_inflight: inner.docker_inflight,
-            ceiling: cfg.hard_ceiling.limit(),
-            disk: &disk,
-            class_sizes: classes
-                .iter()
-                .map(|c| (c.debit(p75), c.runner_mcpu + c.dind_mcpu))
-                .collect(),
-            unknown_size: (
-                unknown.runner_mib + unknown.dind_mib,
-                unknown.runner_mcpu + unknown.dind_mcpu,
-            ),
-            shut: if hold.is_some() {
-                Some("held")
-            } else if paused {
-                Some("paused")
-            } else if let Some(m) = machine_hold {
-                Some(m.view().0)
-            } else if !docker_reachable {
-                Some("docker")
-            } else if probe_failing {
-                Some("memory-probe")
-            } else if disk.closed {
-                Some("disk")
-            } else if adoption_pending {
-                Some("adoption")
-            } else if inner.frozen && available_mib.is_some() {
-                Some("vm-memory")
-            } else if cfg.cpu.mode.enabled() && inner.cpu_frozen && pressure.is_some() {
-                Some("cpu-pressure")
-            } else {
-                None
-            },
-        });
+        // What admission itself would say, asked over the facts it would read, with
+        // no claim waiting. `reservation_for` would take `cfg` and `classes` again
+        // while they are held here.
+        let reserves: Vec<Reservation> = classes.iter().map(ClassCapView::reserves).collect();
+        let headroom = admission::forecast(
+            self.facts(preset, &inner),
+            &reserves,
+            Shares::profiling(&cfg).reservation(true),
+        );
         LimiterView {
             budget_mib,
             available_mib,
@@ -4032,7 +3929,13 @@ impl Limiter {
             window: cfg.window,
             reserve,
             docker_inflight: inner.docker_inflight,
-            frozen: inner.frozen,
+            // The flag is only stepped when a claim asks, so memory that recovered
+            // with nobody waiting must not read as frozen; nor, as for CPU below,
+            // must a stale flag without a reading.
+            frozen: inner.frozen
+                && available_mib.is_some_and(|mib| {
+                    admission::memory_hysteresis(true, mib, cfg.headroom_mib, cfg.band_mib)
+                }),
             reserve_mib: cfg.reserve_mib,
             headroom_mib: cfg.headroom_mib,
             margin: cfg.margin,
@@ -4748,18 +4651,16 @@ impl ClassCapView {
         self.runner_mib + self.dind_mib
     }
 
-    /// What admitting a job of this class debits in the mode in force: the cap,
-    /// or the p75 shadow while `p75` (the same rule admission applies).
-    fn debit(&self, p75: bool) -> u64 {
-        debit_mib(
-            &Reservation {
-                mib: self.reservation(),
-                shadow_mib: self.reserve_p75_mib,
-                shadow_p90_mib: self.reserve_p90_mib,
-                ..Default::default()
-            },
-            p75,
-        )
+    /// What a job of this class with both containers asks admission for: the cap
+    /// and the p75 figure it may debit instead, and the CPU shares.
+    fn reserves(&self) -> Reservation {
+        Reservation {
+            mib: self.reservation(),
+            mcpu: self.runner_mcpu + self.dind_mcpu,
+            shadow_mib: self.reserve_p75_mib,
+            shadow_p90_mib: self.reserve_p90_mib,
+            disk_mib: DISK_CHARGE_MIB,
+        }
     }
 }
 
@@ -5068,94 +4969,22 @@ pub struct OomHeldView {
 /// The gates each answer yes or no for one job; the tray wants "room for N more"
 /// and the gate that will say no first, which `/api/state` alone cannot give it
 /// honestly (the ledgers, the ceiling and the disk floor are in different units).
+///
+/// It is admission's own answer: [`admission::forecast`] asks [`decide`] for one
+/// typical job after another, as if no claim were waiting, until one is refused.
+/// So a job that goes in only because nothing is running counts: one under a
+/// machine hold, and one that wants more CPU than the whole budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadroomView {
-    /// More Docker jobs of `job_mib`/`job_mcpu` that would be admitted now.
+    /// More Docker jobs of `job_mib`/`job_mcpu` that would be admitted now, counted
+    /// up to a thousand.
     pub jobs: u64,
-    /// The gate that binds first, keyed like [`WaitView::gate`]: `ceiling`,
-    /// `memory`, `vm-memory`, `cpu`, `disk`, or — when admission is shut outright,
-    /// `jobs` 0 — `held`, `paused`, `machine-pressure`/`swap`, `docker`,
-    /// `memory-probe`, `disk`, `adoption`, `vm-memory` (frozen) or `cpu-pressure`.
+    /// The gate that refuses the job after those, keyed like [`WaitView::gate`]:
+    /// whichever one a real claim would then park at.
     pub binds: String,
-    /// The typical job size the count is in.
+    /// The typical job size the count is in: what the ledgers debit for it.
     pub job_mib: u64,
     pub job_mcpu: u64,
-}
-
-/// What [`headroom`] reads, gathered by [`Limiter::snapshot`] under its locks so
-/// the arithmetic itself needs no limiter.
-struct HeadroomInputs<'a> {
-    budget_mib: u64,
-    reserved_mib: u64,
-    available_mib: Option<u64>,
-    headroom_mib: u64,
-    budget_mcpu: u64,
-    reserved_mcpu: u64,
-    cpu_auto: bool,
-    docker_inflight: usize,
-    ceiling: Option<usize>,
-    disk: &'a DiskView,
-    /// `(mib, mcpu)` per learned class.
-    class_sizes: Vec<(u64, u64)>,
-    /// What a class never seen would reserve; the size when there are no classes.
-    unknown_size: (u64, u64),
-    /// The gate that is shut outright, in admission order, if any.
-    shut: Option<&'static str>,
-}
-
-/// The typical job is the median learned class, so one outlier does not set the
-/// count; with no classes, an unknown class's profiling reservation.
-fn typical_job(sizes: &[(u64, u64)], unknown: (u64, u64)) -> (u64, u64) {
-    if sizes.is_empty() {
-        return unknown;
-    }
-    let mut mib: Vec<u64> = sizes.iter().map(|s| s.0).collect();
-    let mut mcpu: Vec<u64> = sizes.iter().map(|s| s.1).collect();
-    mib.sort_unstable();
-    mcpu.sort_unstable();
-    (mib[mib.len() / 2], mcpu[mcpu.len() / 2])
-}
-
-/// Jobs of the typical size that fit, and the gate that fits fewest. Ties go to
-/// the earlier gate in admission order. `None` before the budget is measured.
-fn headroom(i: &HeadroomInputs<'_>) -> Option<HeadroomView> {
-    if i.budget_mib == 0 {
-        return None;
-    }
-    let (job_mib, job_mcpu) = typical_job(&i.class_sizes, i.unknown_size);
-    let view = |jobs: u64, binds: &str| HeadroomView {
-        jobs,
-        binds: binds.to_string(),
-        job_mib,
-        job_mcpu,
-    };
-    if let Some(gate) = i.shut {
-        return Some(view(0, gate));
-    }
-    let mib = job_mib.max(1);
-    let mut gates: Vec<(&str, u64)> = Vec::new();
-    if let Some(max) = i.ceiling {
-        gates.push(("ceiling", max.saturating_sub(i.docker_inflight) as u64));
-    }
-    gates.push(("memory", i.budget_mib.saturating_sub(i.reserved_mib) / mib));
-    if let Some(avail) = i.available_mib {
-        gates.push(("vm-memory", avail.saturating_sub(i.headroom_mib) / mib));
-    }
-    if i.cpu_auto && i.budget_mcpu > 0 {
-        gates.push((
-            "cpu",
-            i.budget_mcpu.saturating_sub(i.reserved_mcpu) / job_mcpu.max(1),
-        ));
-    }
-    if let (Some(floor), Some(free), true) = (i.disk.floor_gib, i.disk.free_mib, i.disk.fresh) {
-        let spare = free
-            .saturating_sub(i.disk.held_mib)
-            .saturating_sub(floor.saturating_mul(1024));
-        gates.push(("disk", spare / DISK_CHARGE_MIB));
-    }
-    // `min_by_key` keeps the first of equal minima.
-    let (binds, jobs) = gates.into_iter().min_by_key(|g| g.1)?;
-    Some(view(jobs, binds))
 }
 
 /// Who a set-aside is held for, in a refusal's text (ADR-0036).
@@ -5186,7 +5015,7 @@ struct ProbeFailures {
 }
 
 /// Why [`Limiter::try_admit_charged`] refused: the first gate that said no, with the
-/// numbers it said no on, in the order the gates are checked.
+/// numbers it said no on, in the order [`decide`] checks them.
 ///
 /// Every parked Docker claim carries its latest one (see [`Wait::view`]), so a
 /// host admitting nothing always says why. Before this, a claim parked behind a
@@ -5543,50 +5372,57 @@ mod tests {
         }
     }
 
-    fn disk_view(floor_gib: Option<u64>, free_mib: Option<u64>, fresh: bool) -> DiskView {
-        DiskView {
-            mode: if floor_gib.is_some() { "on" } else { "off" },
-            floor_gib,
-            free_mib,
-            volume: None,
-            reading_age_s: None,
-            fresh,
-            host_free_mib: free_mib,
-            vm_free_mib: None,
-            vm_reading_age_s: None,
-            vm_unreadable: None,
-            ramping: 0,
-            held_mib: 0,
-            charge_mib: None,
-            closed: false,
-            vm_grow: None,
+    /// An open host with room for ten 1 GiB jobs and nothing else binding; each
+    /// test narrows one thing.
+    fn open_facts() -> Facts<'static> {
+        Facts {
+            now_ms: 1_000_000,
+            held: None,
+            paused: None,
+            grow_hold: false,
+            machine: None,
+            light_extras_on: false,
+            docker_inflight: 0,
+            light_extras: 0,
+            macos_running: 0,
+            docker_reachable: true,
+            probe_fault: None,
+            disk: Cow::Owned(DiskLedger::default()),
+            wall: None,
+            ceiling: None,
+            adoption_pending: false,
+            p75: false,
+            budget_mib: 10 * 1024,
+            reserved_mib: 0,
+            cpu: CpuConfig {
+                mode: CpuMode::Off,
+                ..CpuConfig::default()
+            },
+            cpu_budget_mcpu: Some(8000),
+            reserved_mcpu: 0,
+            set_aside: SetAside::default(),
+            available_mib: None,
+            headroom_mib: 1024,
+            band_mib: 512,
+            frozen: false,
+            pressure: None,
+            cpu_frozen: false,
         }
     }
 
-    /// An open host with room for `budget_mib / 1024` 1 GiB jobs and nothing else
-    /// binding; each test narrows one thing.
-    fn open_inputs(disk: &DiskView) -> HeadroomInputs<'_> {
-        HeadroomInputs {
-            budget_mib: 10 * 1024,
-            reserved_mib: 0,
-            available_mib: None,
-            headroom_mib: 1024,
-            budget_mcpu: 8000,
-            reserved_mcpu: 0,
-            cpu_auto: false,
-            docker_inflight: 0,
-            ceiling: None,
-            disk,
-            class_sizes: vec![(1024, 1000)],
-            unknown_size: (8192, 4000),
-            shut: None,
-        }
+    /// The forecast over `facts` with these learned classes, `(mib, mcpu)` each.
+    fn headroom_of(facts: &Facts<'_>, classes: &[(u64, u64)]) -> Option<HeadroomView> {
+        let classes: Vec<_> = classes.iter().map(|&(mib, mcpu)| res(mib, mcpu)).collect();
+        admission::forecast(facts.clone(), &classes, res(8192, 4000))
+    }
+
+    fn headroom(facts: &Facts<'_>) -> Option<HeadroomView> {
+        headroom_of(facts, &[(1024, 1000)])
     }
 
     #[test]
     fn headroom_ceiling_binds() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.ceiling = Some(4);
         i.docker_inflight = 1;
         let h = headroom(&i).unwrap();
@@ -5623,29 +5459,26 @@ mod tests {
             censored_runner: vec![],
             censored_dind: vec![],
         };
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mib = 2048;
         // "max": the cap sizes the job, as before.
-        i.class_sizes = vec![(class.debit(false), 1000)];
-        let h = headroom(&i).unwrap();
+        let h = admission::forecast(i.clone(), &[class.reserves()], res(8192, 4000)).unwrap();
         assert_eq!((h.job_mib, h.jobs), (4096, 2));
         // "p75": the ledger holds p75 debits, so the job is sized in p75 too.
-        i.class_sizes = vec![(class.debit(true), 1000)];
-        let h = headroom(&i).unwrap();
+        i.p75 = true;
+        let h = admission::forecast(i, &[class.reserves()], res(8192, 4000)).unwrap();
         assert_eq!((h.job_mib, h.jobs), (2048, 4));
         // No p75 figure yet: debits the cap in either mode.
         let bare = ClassCapView {
             reserve_p75_mib: 0,
             ..class
         };
-        assert_eq!(bare.debit(true), 4096);
+        assert_eq!(debit_mib(&bare.reserves(), true), 4096);
     }
 
     #[test]
     fn headroom_memory_binds_and_wins_a_tie_by_admission_order() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mib = 7 * 1024;
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "memory"));
@@ -5656,8 +5489,7 @@ mod tests {
 
     #[test]
     fn headroom_vm_memory_binds_on_live_availability() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.available_mib = Some(3 * 1024 + 1024);
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "vm-memory"));
@@ -5665,11 +5497,10 @@ mod tests {
 
     #[test]
     fn headroom_ignores_cpu_unless_auto() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.reserved_mcpu = 7000;
         assert_eq!(headroom(&i).unwrap().binds, "memory");
-        i.cpu_auto = true;
+        i.cpu.mode = CpuMode::Auto;
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (1, "cpu"));
     }
@@ -5677,45 +5508,119 @@ mod tests {
     #[test]
     fn headroom_disk_binds_when_on_and_fresh_and_is_ignored_when_stale() {
         // 20 GiB free over a 10 GiB floor: 10 GiB spare = 3 light jobs of 3 GiB.
-        let fresh = disk_view(Some(10), Some(20 * 1024), true);
-        let h = headroom(&open_inputs(&fresh)).unwrap();
+        let with_disk = |admission, age_ms| {
+            let mut i = open_facts();
+            i.disk = Cow::Owned(DiskLedger {
+                admission,
+                reading: Some(DiskReading {
+                    free_mib: 20 * 1024,
+                    at_ms: i.now_ms - age_ms,
+                    volume: host::DiskVolume::Docker,
+                }),
+                ..DiskLedger::default()
+            });
+            i
+        };
+        let h = headroom(&with_disk(DiskAdmission::Floor(10), 0)).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (3, "disk"));
-        let stale = disk_view(Some(10), Some(20 * 1024), false);
-        assert_eq!(headroom(&open_inputs(&stale)).unwrap().binds, "memory");
-        let off = disk_view(None, Some(20 * 1024), true);
-        assert_eq!(headroom(&open_inputs(&off)).unwrap().binds, "memory");
+        let stale = with_disk(DiskAdmission::Floor(10), 900_000);
+        assert_eq!(headroom(&stale).unwrap().binds, "memory");
+        let off = with_disk(DiskAdmission::Off, 0);
+        assert_eq!(headroom(&off).unwrap().binds, "memory");
     }
 
     #[test]
     fn headroom_is_zero_when_admission_is_shut() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
-        i.shut = Some("held");
+        let mut i = open_facts();
+        i.held = Some("VM resize pending".to_string());
         let h = headroom(&i).unwrap();
         assert_eq!((h.jobs, h.binds.as_str()), (0, "held"));
     }
 
     #[test]
     fn headroom_job_size_is_the_median_class_else_the_unknown_reservation() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
-        i.class_sizes = vec![(500, 100), (4000, 900), (1000, 300)];
-        let h = headroom(&i).unwrap();
+        let i = open_facts();
+        let h = headroom_of(&i, &[(500, 100), (4000, 900), (1000, 300)]).unwrap();
         assert_eq!((h.job_mib, h.job_mcpu), (1000, 300));
-        i.class_sizes = vec![];
-        let h = headroom(&i).unwrap();
+        let h = headroom_of(&i, &[]).unwrap();
         assert_eq!((h.job_mib, h.job_mcpu), (8192, 4000));
-        // A zero-sized class must not divide by zero.
-        i.class_sizes = vec![(0, 0)];
-        assert!(headroom(&i).is_some());
+        // A zero-sized class must not be counted for ever.
+        assert!(headroom_of(&i, &[(0, 0)]).is_some());
     }
 
     #[test]
     fn headroom_is_none_until_the_budget_is_measured() {
-        let disk = disk_view(None, None, false);
-        let mut i = open_inputs(&disk);
+        let mut i = open_facts();
         i.budget_mib = 0;
         assert_eq!(headroom(&i), None);
+    }
+
+    #[test]
+    fn headroom_takes_the_cap_and_the_debit_from_one_class() {
+        let class = |cap, p75| Reservation {
+            shadow_mib: p75,
+            ..res(cap, 1000)
+        };
+        let classes = [class(9000, 1000), class(3000, 2000), class(2500, 2500)];
+        let mut i = open_facts();
+        i.p75 = true;
+        // The median debit is 2000, and that class's cap 3000: room for one cap.
+        i.available_mib = Some(i.headroom_mib + 3000);
+        let h = admission::forecast(i.clone(), &classes, res(8192, 4000)).unwrap();
+        assert_eq!(
+            (h.job_mib, h.jobs, h.binds.as_str()),
+            (2000, 1, "vm-memory")
+        );
+        i.available_mib = Some(i.headroom_mib + 2999);
+        let h = admission::forecast(i, &classes, res(8192, 4000)).unwrap();
+        assert_eq!((h.jobs, h.binds.as_str()), (0, "vm-memory"));
+    }
+
+    #[test]
+    fn headroom_stops_counting_at_a_thousand_jobs() {
+        let mut i = open_facts();
+        i.budget_mib = 1 << 30;
+        let h = headroom(&i).unwrap();
+        assert_eq!((h.jobs, h.binds.as_str()), (1000, "memory"));
+    }
+
+    #[test]
+    fn deciding_moves_only_what_the_gates_it_reached_move() {
+        let job = res(1024, 1000);
+        let after = |i: &Facts<'_>| {
+            let after = decide(i, &job).after;
+            (after.disk_gate, after.frozen, after.cpu_frozen)
+        };
+        // Both live gates have something to thaw, but only once they are reached.
+        let mut i = open_facts();
+        i.available_mib = Some(9000);
+        i.pressure = Some(0.0);
+        (i.frozen, i.cpu_frozen) = (true, true);
+        i.held = Some("VM resize pending".to_string());
+        assert_eq!(
+            after(&i),
+            (None, true, true),
+            "refused before the disk gate"
+        );
+        i.held = None;
+        i.disk = Cow::Owned(DiskLedger {
+            admission: DiskAdmission::Floor(10),
+            reading: Some(DiskReading {
+                free_mib: 1024,
+                at_ms: i.now_ms,
+                volume: host::DiskVolume::Docker,
+            }),
+            ..DiskLedger::default()
+        });
+        assert_eq!(after(&i), (Some(DiskGate::Refused), true, true));
+        i.disk = Cow::Owned(DiskLedger::default());
+        i.reserved_mib = i.budget_mib;
+        assert_eq!(after(&i), (Some(DiskGate::Passed), true, true));
+        i.reserved_mib = 0;
+        i.available_mib = Some(900);
+        assert_eq!(after(&i), (Some(DiskGate::Passed), true, true));
+        i.available_mib = Some(9000);
+        assert_eq!(after(&i), (Some(DiskGate::Passed), false, false));
     }
 
     #[test]
@@ -5729,6 +5634,226 @@ mod tests {
         for k in ["jobs", "binds", "job_mib", "job_mcpu"] {
             assert!(h.contains_key(k), "missing {k}");
         }
+    }
+
+    /// 20 GiB of budget and nothing learned, so the typical job is an unknown
+    /// class's: 8192 MiB and 5 CPUs, two of which fit. The machine's share is
+    /// declared, so its pressure holds admission, and is too small to narrow the
+    /// budget.
+    fn forecast_limiter(c: AutoLimitConfig) -> Arc<Limiter> {
+        let lim = Limiter::new(c, &HashMap::new());
+        lim.set_machine_share(MachineShare {
+            keep_memory_gib: Some(4),
+            keep_cpus: Some(2),
+        });
+        lim.set_vm_total_for_test(2048 + 20_480);
+        lim
+    }
+
+    fn forecast(lim: &Limiter) -> (u64, String) {
+        let h = lim.snapshot().headroom.expect("a measured budget");
+        (h.jobs, h.binds)
+    }
+
+    /// The forecast, checked against admission itself: that many typical jobs go
+    /// in, and the next is refused at the gate named. Leaves the jobs admitted.
+    /// Only for a limiter with no VM memory reading, which admitting does not move.
+    fn forecast_checked(lim: &Limiter, job: Reservation) -> (u64, String) {
+        let said = forecast(lim);
+        let mut jobs = 0;
+        let refusal = loop {
+            match lim.try_admit(NO_TICKET, job) {
+                Ok(()) => jobs += 1,
+                Err(wait) => break wait.view().gate,
+            }
+        };
+        assert_eq!(said, (jobs, refusal), "the forecast against admission");
+        said
+    }
+
+    const TYPICAL_MIB: u64 = 8192;
+    const TYPICAL_MCPU: u64 = 5000;
+
+    #[test]
+    fn the_forecast_has_no_room_behind_a_disk_grow() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_grow_hold(true);
+        assert_eq!(forecast_checked(&lim, job), (0, "held".to_string()));
+        lim.set_grow_hold(false);
+        assert_eq!(forecast_checked(&lim, job), (2, "memory".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_has_no_room_behind_a_required_wall_that_is_not_green() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.observe_wall(Judgement::Red("the checker found a hole".to_string()));
+        assert_eq!(forecast(&lim), (2, "memory".to_string()), "not required");
+        lim.set_wall_required(true);
+        assert_eq!(forecast_checked(&lim, job), (0, "wall".to_string()));
+        lim.observe_wall(Judgement::Green);
+        assert_eq!(forecast_checked(&lim, job), (2, "memory".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_counts_the_one_job_a_machine_hold_lets_in() {
+        let lim = forecast_limiter(cfg());
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        assert_eq!(
+            forecast_checked(&lim, job),
+            (1, "machine-pressure".to_string())
+        );
+        // That job is running now.
+        assert_eq!(forecast(&lim), (0, "machine-pressure".to_string()));
+    }
+
+    #[test]
+    fn the_forecast_counts_the_light_extras_beside_a_machine_holds_job() {
+        let lim = forecast_limiter(cfg());
+        lim.set_light_extras(true);
+        lim.pin("owner/demo::1::lint", container_limits(512, 256, 0.0));
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        // The floor's job and two extras, as `LIGHT_EXTRAS_MAX` has it.
+        assert_eq!(
+            forecast_checked(&lim, res(768, TYPICAL_MCPU)),
+            (3, "machine-pressure".to_string())
+        );
+    }
+
+    #[test]
+    fn the_forecast_admits_a_job_wider_than_the_cpu_budget_alone() {
+        let lim = forecast_limiter(cfg_cpu(CpuMode::Auto));
+        lim.set_ncpu_for_test(4);
+        assert_eq!(lim.snapshot().cpu.budget_mcpu, 4000);
+        let h = lim.snapshot().headroom.unwrap();
+        assert_eq!(h.job_mcpu, TYPICAL_MCPU, "shown as reserved, not clamped");
+        assert_eq!(
+            forecast_checked(&lim, res(TYPICAL_MIB, TYPICAL_MCPU)),
+            (1, "cpu".to_string())
+        );
+        // Anything on the CPU ledger, however small, and it no longer fits.
+        let lim = forecast_limiter(cfg_cpu(CpuMode::Auto));
+        lim.set_ncpu_for_test(4);
+        let _running = lim.adopt(res(100, 100));
+        assert_eq!(forecast(&lim), (0, "cpu".to_string()));
+    }
+
+    #[test]
+    fn a_vm_memory_freeze_that_has_cleared_leaves_room_and_reading_it_changes_nothing() {
+        let lim = forecast_limiter(cfg());
+        let flags = || {
+            let inner = lim.inner.lock().unwrap();
+            (inner.frozen, inner.cpu_frozen)
+        };
+        lim.available_mib.store(900, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+        assert_eq!(flags(), (false, false), "a snapshot freezes nothing");
+        assert!(lim.try_admit(NO_TICKET, 100).is_err());
+        assert_eq!(flags(), (true, false));
+
+        // Inside the band the freeze stands, whatever the job.
+        lim.available_mib.store(1100, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+        assert!(lim.snapshot().frozen);
+
+        // Recovered, with no claim having asked since.
+        lim.available_mib.store(20_000, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (2, "memory".to_string()));
+        assert!(!lim.snapshot().frozen, "nor does the state call it frozen");
+        assert_eq!(flags(), (true, false), "and thaws nothing");
+        assert_eq!(
+            forecast_checked(&lim, res(TYPICAL_MIB, TYPICAL_MCPU)),
+            (2, "memory".to_string())
+        );
+        assert_eq!(flags(), (false, false), "an admission does");
+    }
+
+    #[test]
+    fn under_p75_the_forecast_keeps_a_jobs_whole_cap_free_in_the_vm() {
+        let (lim, k) = skewed(ReserveSetting::P75);
+        lim.set_vm_total_for_test(2048 + 14 * 1024);
+        let job = lim.reservation_for(k, true);
+        assert_eq!((job.mib, job.shadow_mib), (9256, 1000), "cap and debit");
+        assert_eq!(lim.snapshot().headroom.unwrap().job_mib, 1000);
+
+        // Room for five debits above the headroom, and for no cap.
+        lim.available_mib.store(1024 + 5000, Ordering::SeqCst);
+        assert_eq!(
+            lim.try_admit(NO_TICKET, job).unwrap_err().view().gate,
+            "vm-memory"
+        );
+        assert_eq!(forecast(&lim), (0, "vm-memory".to_string()));
+
+        // Exactly one cap's room: one job, by both.
+        lim.available_mib.store(1024 + 9256, Ordering::SeqCst);
+        assert_eq!(forecast(&lim), (1, "vm-memory".to_string()));
+        assert_eq!(lim.try_admit(NO_TICKET, job), Ok(()));
+    }
+
+    #[test]
+    fn the_forecast_names_the_gate_admission_names_as_each_one_opens() {
+        // Every gate closed at once, then opened one at a time in admission's
+        // order: at each step the forecast must stop where a real claim stops.
+        let mut c = cfg_cpu(CpuMode::Auto);
+        c.hard_ceiling = HardCeiling::Fixed(1);
+        let lim = forecast_limiter(c);
+        let job = res(TYPICAL_MIB, TYPICAL_MCPU);
+        lim.set_ncpu_for_test(4); // a CPU budget of 4000
+        let running = lim.adopt(res(20_000, 100)); // the ceiling's slot, and the memory
+        lim.hold("VM resize pending".to_string(), 1_000);
+        lim.pause(Pause::Operator);
+        lim.set_grow_hold(true);
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Warn))), now_ms());
+        lim.probe_misses.store(UNHEALTHY_AFTER, Ordering::SeqCst);
+        lim.set_disk_admission(DiskAdmission::Floor(10));
+        lim.set_disk_free_for_test(Some(1024), now_ms());
+        lim.set_wall_required(true);
+        lim.hold_for_adoption();
+        lim.available_mib.store(900, Ordering::SeqCst);
+        lim.set_cpu_pressure_for_test(Some(90.0));
+
+        let shut_at = |gate: &str| {
+            let refused = lim.try_admit(NO_TICKET, job).unwrap_err().view().gate;
+            assert_eq!(refused, gate, "admission");
+            assert_eq!(forecast(&lim), (0, gate.to_string()), "the forecast");
+        };
+        shut_at("held");
+        assert!(lim.release_hold());
+        shut_at("paused");
+        assert!(lim.resume(Pause::Operator));
+        shut_at("held"); // the disk grow's
+        lim.set_grow_hold(false);
+        shut_at("machine-pressure");
+        lim.set_machine_for_test(Some(machine(Some(PressureLevel::Normal))), now_ms());
+        shut_at("docker");
+        lim.probe_misses.store(0, Ordering::SeqCst);
+        *lim.probe_failures.lock().unwrap() = ProbeFailures {
+            run: UNHEALTHY_AFTER,
+            answered: Some("the memory probe fails".to_string()),
+        };
+        shut_at("memory-probe");
+        *lim.probe_failures.lock().unwrap() = ProbeFailures::default();
+        shut_at("disk");
+        lim.set_disk_free_for_test(Some(400 * 1024), now_ms());
+        shut_at("wall");
+        lim.observe_wall(Judgement::Green);
+        shut_at("ceiling");
+        lim.cfg.write().unwrap().hard_ceiling = HardCeiling::Off;
+        shut_at("adoption");
+        lim.adoption_settled();
+        shut_at("memory");
+        drop(running);
+        let running = lim.adopt(res(0, 100)); // holds CPU alone
+        shut_at("cpu");
+        drop(running);
+        shut_at("vm-memory");
+        lim.available_mib.store(200_000, Ordering::SeqCst);
+        shut_at("cpu-pressure");
+        lim.set_cpu_pressure_for_test(Some(5.0));
+        assert_eq!(forecast(&lim), (1, "cpu".to_string()));
+        assert_eq!(lim.try_admit(NO_TICKET, job), Ok(()));
     }
 
     #[test]
