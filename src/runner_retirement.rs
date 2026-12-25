@@ -27,6 +27,12 @@
 //! calendar date. Nothing of the raw annotation reaches a log or a page; only the
 //! fields this parses out of it, each already checked.
 //!
+//! **It is a job's report, and shown as one.** A job's own steps can write an
+//! annotation too, and GitHub does not say which of the two it was. So the warning
+//! names the job and repo it came from, a date already past is not believed (that
+//! job just ran), and on a profile that several repos use it turns urgent only once
+//! jobs of two of them agree.
+//!
 //! This module is the pure state; the fetches live in [`crate::reconcile`].
 
 use std::collections::BTreeMap;
@@ -161,11 +167,13 @@ pub fn parse_deprecation(msg: &str) -> Option<Deprecation> {
 }
 
 /// The deprecation among a job's annotation messages, if any. Should a job ever
-/// carry two, the earlier cutoff is the one that matters.
-pub fn find_deprecation(messages: &[&str]) -> Option<Deprecation> {
+/// carry two, the earlier cutoff is the one that matters. One already past is left
+/// out: the job that carries it just ran on that runner.
+pub fn find_deprecation(messages: &[&str], now_ms: u64) -> Option<Deprecation> {
     messages
         .iter()
         .filter_map(|m| parse_deprecation(m))
+        .filter(|d| days_remaining(d.cutoff, now_ms) >= 0)
         .min_by_key(|d| d.cutoff)
 }
 
@@ -181,7 +189,8 @@ pub fn days_remaining(cutoff: Date, now_ms: u64) -> i64 {
 
 /// The warning for one profile, in the words the log and the dashboard both use.
 /// From [`URGENT_DAYS`] out it stops being advice and says what will break.
-pub fn warning_text(profile: &str, image: Option<&str>, d: &Deprecation, now_ms: u64) -> String {
+pub fn warning_text(profile: &str, image: Option<&str>, w: &Warning, now_ms: u64) -> String {
+    let d = &w.deprecation;
     let days = days_remaining(d.cutoff, now_ms);
     let date = d.cutoff.iso();
     let image = image.map(|i| format!(" (image {i})")).unwrap_or_default();
@@ -189,7 +198,14 @@ pub fn warning_text(profile: &str, image: Option<&str>, d: &Deprecation, now_ms:
     let fix = "rebuild the image with a newer RUNNER_VERSION, point the profile at the new \
                tag, then drain and restart faber";
     let plural = |n: i64| if n == 1 { "" } else { "s" };
-    match days {
+    let from = format!("reported on job {} of {}", w.job_id, w.repo);
+    if w.unconfirmed {
+        return format!(
+            "profile {profile}{image} may run an actions/runner that GitHub retires on {date}: \
+             {v}, {from}, and on no other repo's job yet. If the image has that release, {fix}"
+        );
+    }
+    let text = match days {
         n if n > URGENT_DAYS => format!(
             "profile {profile}{image} runs actions/runner {v}, which GitHub retires on {date} \
              ({n} days from now) — {fix}"
@@ -209,7 +225,8 @@ pub fn warning_text(profile: &str, image: Option<&str>, d: &Deprecation, now_ms:
             -n,
             plural(-n)
         ),
-    }
+    };
+    format!("{text} ({from})")
 }
 
 /// A finished job worth sampling: one of this host's runners ran it.
@@ -225,10 +242,23 @@ pub struct Candidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
     pub deprecation: Deprecation,
-    /// The job whose annotation it came from, and when faber read it.
+    /// The job whose annotation it came from, its repo, and when faber read it.
     pub job_id: u64,
+    pub repo: String,
     pub seen_ms: u64,
+    /// Several repos use the profile, and only one's jobs have said so.
+    pub unconfirmed: bool,
 }
+
+impl Warning {
+    /// At most [`URGENT_DAYS`] remain, and it is not one repo's word alone.
+    pub fn urgent(&self, now_ms: u64) -> bool {
+        !self.unconfirmed && days_remaining(self.deprecation.cutoff, now_ms) <= URGENT_DAYS
+    }
+}
+
+/// How many repos' finished jobs a profile keeps for its next sample.
+const MAX_PENDING: usize = 16;
 
 /// What one observation changed, so the caller logs each edge once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,12 +273,49 @@ pub enum Change {
 #[derive(Debug, Default)]
 struct Entry {
     last_sample_ms: Option<u64>,
-    pending: Option<Candidate>,
+    /// The latest finished job of each repo since the last sample, newest last.
+    pending: Vec<Candidate>,
     warning: Option<Warning>,
+    /// Up to two repos whose jobs ran here: whether the profile is shared.
+    repos: Vec<String>,
+    /// Up to two repos whose jobs reported the standing warning.
+    reporters: Vec<String>,
     /// The runner release GitHub last named for a job on this profile.
     runner_version: Option<String>,
     /// The UTC day the warning was last logged, for once-a-day logging.
     logged_day: Option<u64>,
+}
+
+/// Add `repo` to a list that only has to tell one repo from several.
+fn note_repo(list: &mut Vec<String>, repo: &str) {
+    if list.len() < 2 && !list.iter().any(|r| r == repo) {
+        list.push(repo.to_string());
+    }
+}
+
+impl Entry {
+    fn unconfirmed(&self) -> bool {
+        self.reporters.len() < 2 && self.repos.iter().any(|r| !self.reporters.contains(r))
+    }
+
+    /// The warning as it stands at `now_ms`. An unconfirmed one ends with its date.
+    fn standing(&self, now_ms: u64) -> Option<Warning> {
+        let mut w = self.warning.clone()?;
+        w.unconfirmed = self.unconfirmed();
+        (!w.unconfirmed || days_remaining(w.deprecation.cutoff, now_ms) >= 0).then_some(w)
+    }
+
+    /// The job to sample next: the latest, or while a warning is unconfirmed the
+    /// latest of a repo that has not reported it.
+    fn to_sample(&self) -> Option<&Candidate> {
+        let other = (self.warning.is_some() && self.unconfirmed())
+            .then(|| {
+                let mut newest = self.pending.iter().rev();
+                newest.find(|c| !self.reporters.contains(&c.repo))
+            })
+            .flatten();
+        other.or(self.pending.last())
+    }
 }
 
 /// The per-profile state, keyed by profile name.
@@ -258,13 +325,16 @@ pub struct Retirements {
 }
 
 impl Retirements {
-    /// A job one of this host's runners ran for `profile` has finished. Only the
-    /// latest is kept: one is all a sample needs.
+    /// A job one of this host's runners ran for `profile` has finished. Only each
+    /// repo's latest is kept, for the [`MAX_PENDING`] repos seen last.
     pub fn finished(&mut self, profile: &str, c: Candidate) {
-        self.profiles
-            .entry(profile.to_string())
-            .or_default()
-            .pending = Some(c);
+        let e = self.profiles.entry(profile.to_string()).or_default();
+        note_repo(&mut e.repos, &c.repo);
+        e.pending.retain(|p| p.repo != c.repo);
+        e.pending.push(c);
+        if e.pending.len() > MAX_PENDING {
+            e.pending.remove(0);
+        }
     }
 
     /// The candidates to sample now: one per profile that has one and was not
@@ -281,7 +351,9 @@ impl Retirements {
             if !due {
                 continue;
             }
-            if let Some(c) = e.pending.take() {
+            if let Some(c) = e.to_sample().cloned() {
+                // The rest go too: by the next sample they would be old news.
+                e.pending.clear();
                 e.last_sample_ms = Some(now_ms);
                 out.push((profile.clone(), c));
             }
@@ -297,22 +369,35 @@ impl Retirements {
     pub fn observed(
         &mut self,
         profile: &str,
+        repo: &str,
         job_id: u64,
         found: Option<Deprecation>,
         ran: bool,
         now_ms: u64,
     ) -> Change {
         let e = self.profiles.entry(profile.to_string()).or_default();
+        note_repo(&mut e.repos, repo);
         // An annotation read for free counts as this profile's sample.
         e.last_sample_ms = Some(now_ms);
         match found {
             Some(d) => {
                 e.runner_version = Some(d.version.clone());
                 let new = e.warning.as_ref().is_none_or(|w| w.deprecation != d);
+                if new {
+                    e.reporters.clear();
+                }
+                let was_unconfirmed = e.unconfirmed();
+                note_repo(&mut e.reporters, repo);
+                if was_unconfirmed && !e.unconfirmed() {
+                    // It may be urgent now, which is not left for tomorrow's line.
+                    e.logged_day = None;
+                }
                 e.warning = Some(Warning {
                     deprecation: d,
                     job_id,
+                    repo: repo.to_string(),
                     seen_ms: now_ms,
+                    unconfirmed: false, // filled in by `standing`
                 });
                 if new {
                     // A new or changed warning is logged at once, not tomorrow.
@@ -324,6 +409,7 @@ impl Retirements {
             }
             None if ran && e.warning.is_some() => {
                 e.warning = None;
+                e.reporters.clear();
                 e.logged_day = None;
                 Change::Cleared
             }
@@ -333,25 +419,27 @@ impl Retirements {
 
     /// The profiles whose warning has not been logged yet today (UTC), marking
     /// each as logged.
-    pub fn log_due(&mut self, now_ms: u64) -> Vec<(String, Deprecation)> {
+    pub fn log_due(&mut self, now_ms: u64) -> Vec<(String, Warning)> {
         let today = now_ms / DAY_MS;
         let mut out = Vec::new();
         for (profile, e) in &mut self.profiles {
-            let Some(w) = &e.warning else { continue };
+            let Some(w) = e.standing(now_ms) else {
+                continue;
+            };
             if e.logged_day == Some(today) {
                 continue;
             }
             e.logged_day = Some(today);
-            out.push((profile.clone(), w.deprecation.clone()));
+            out.push((profile.clone(), w));
         }
         out
     }
 
     /// Every standing warning, by profile name.
-    pub fn warnings(&self) -> Vec<(String, Warning)> {
+    pub fn warnings(&self, now_ms: u64) -> Vec<(String, Warning)> {
         self.profiles
             .iter()
-            .filter_map(|(p, e)| e.warning.clone().map(|w| (p.clone(), w)))
+            .filter_map(|(p, e)| e.standing(now_ms).map(|w| (p.clone(), w)))
             .collect()
     }
 
@@ -375,6 +463,7 @@ mod tests {
         month: 9,
         day: 24,
     };
+    const REPO: &str = "owner/demo";
     const IMG: &str = "ghcr.io/owner/my-runner:2.335.1";
 
     fn at(date: &str) -> u64 {
@@ -385,9 +474,19 @@ mod tests {
         parse_deprecation(ANN).unwrap()
     }
 
+    fn warn() -> Warning {
+        Warning {
+            deprecation: dep(),
+            job_id: 5,
+            repo: REPO.into(),
+            seen_ms: 0,
+            unconfirmed: false,
+        }
+    }
+
     fn cand(job_id: u64) -> Candidate {
         Candidate {
-            repo: "owner/demo".into(),
+            repo: REPO.into(),
             job_id,
             runner: format!("faber-{job_id}-1-abc"),
         }
@@ -474,13 +573,16 @@ mod tests {
     fn the_earliest_cutoff_among_a_jobs_annotations_wins() {
         let later = "Runner Version 2.336.0 will no longer be able to run jobs on \
                      December 1, 2026, please update your runner version.";
-        let found = find_deprecation(&["Process completed with exit code 1.", later, ANN]);
+        let found = find_deprecation(
+            &["Process completed with exit code 1.", later, ANN],
+            at("2026-09-01T00:00:00Z"),
+        );
         assert_eq!(found.unwrap().cutoff, SEPT_24);
         assert_eq!(
-            find_deprecation(&["Process completed with exit code 1."]),
+            find_deprecation(&["Process completed with exit code 1."], 0),
             None
         );
-        assert_eq!(find_deprecation(&[]), None);
+        assert_eq!(find_deprecation(&[], 0), None);
     }
 
     // --- days and wording ------------------------------------------------------
@@ -496,7 +598,7 @@ mod tests {
 
     #[test]
     fn the_warning_names_profile_image_version_date_and_days() {
-        let t = warning_text("docker", Some(IMG), &dep(), at("2026-09-01T10:00:00Z"));
+        let t = warning_text("docker", Some(IMG), &warn(), at("2026-09-01T10:00:00Z"));
         for part in [
             "docker",
             IMG,
@@ -512,7 +614,7 @@ mod tests {
 
     #[test]
     fn the_warning_escalates_from_three_days_out() {
-        let d = dep();
+        let d = warn();
         let four = warning_text("docker", Some(IMG), &d, at("2026-09-20T10:00:00Z"));
         assert!(!four.contains("URGENT"), "{four}");
         let three = warning_text("docker", Some(IMG), &d, at("2026-09-21T10:00:00Z"));
@@ -524,6 +626,98 @@ mod tests {
         assert!(today.contains("today (2026-09-24)"), "{today}");
         let past = warning_text("docker", None, &d, at("2026-09-25T10:00:00Z"));
         assert!(past.contains("retired on 2026-09-24 (1 day ago)"), "{past}");
+    }
+
+    #[test]
+    fn the_warning_says_whose_job_reported_it() {
+        let now = at("2026-09-22T10:00:00Z");
+        let t = warning_text("docker", None, &warn(), now);
+        assert!(t.ends_with("(reported on job 5 of owner/demo)"), "{t}");
+        let one_repo = Warning {
+            unconfirmed: true,
+            ..warn()
+        };
+        assert!(warn().urgent(now) && !one_repo.urgent(now));
+        let t = warning_text("docker", None, &one_repo, now);
+        assert!(!t.contains("URGENT"), "{t}");
+        assert!(
+            t.contains("job 5 of owner/demo, and on no other repo's"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_cutoff_already_past_is_not_believed() {
+        assert!(find_deprecation(&[ANN], at("2026-09-24T23:00:00Z")).is_some());
+        assert_eq!(find_deprecation(&[ANN], at("2026-09-25T00:00:00Z")), None);
+    }
+
+    /// On a profile two repos share, one repo's word is not enough to turn a
+    /// warning urgent, and the other's next job is what is read to settle it.
+    #[test]
+    fn a_shared_profile_needs_two_repos_to_agree() {
+        let every = SAMPLE_EVERY.as_millis() as u64;
+        let now = at("2026-09-22T10:00:00Z");
+        let other = |job_id| Candidate {
+            repo: "owner/other".into(),
+            ..cand(job_id)
+        };
+        let mut r = Retirements::default();
+        r.finished("docker", other(1));
+        r.finished("docker", cand(2));
+        assert_eq!(r.due(now)[0].1, cand(2), "the latest");
+        r.observed("docker", REPO, 2, Some(dep()), true, now);
+        assert!(r.warnings(now)[0].1.unconfirmed);
+        assert_eq!(r.log_due(now).len(), 1);
+        // Saying it again does not confirm it.
+        r.observed("docker", REPO, 3, Some(dep()), true, now);
+        assert!(r.warnings(now)[0].1.unconfirmed);
+        assert!(r.log_due(now).is_empty());
+
+        r.finished("docker", other(4));
+        r.finished("docker", cand(5));
+        assert_eq!(r.due(now + every)[0].1, other(4), "the one to settle it");
+        r.observed("docker", "owner/other", 4, Some(dep()), true, now + every);
+        assert!(r.warnings(now + every)[0].1.urgent(now + every));
+        assert_eq!(r.log_due(now + every).len(), 1, "urgent is logged at once");
+        // Confirmed, it stands past its date.
+        assert_eq!(r.warnings(now + 72 * every).len(), 1);
+    }
+
+    #[test]
+    fn an_unconfirmed_warning_ends_with_its_date() {
+        let now = at("2026-09-24T10:00:00Z");
+        let mut r = Retirements::default();
+        r.observed("docker", "owner/other", 1, None, true, now);
+        r.observed("docker", REPO, 2, Some(dep()), true, now);
+        assert_eq!(r.warnings(now).len(), 1);
+        let next_day = at("2026-09-25T10:00:00Z");
+        assert!(r.warnings(next_day).is_empty());
+        assert!(r.log_due(next_day).is_empty());
+    }
+
+    /// With one repo on the profile there is nobody to agree with, and nobody
+    /// else to mislead.
+    #[test]
+    fn a_profile_of_one_repo_escalates_on_its_word() {
+        let now = at("2026-09-22T10:00:00Z");
+        let mut r = Retirements::default();
+        r.observed("docker", REPO, 1, Some(dep()), true, now);
+        assert!(r.warnings(now)[0].1.urgent(now));
+    }
+
+    #[test]
+    fn the_jobs_kept_for_a_sample_are_bounded() {
+        let mut r = Retirements::default();
+        for i in 0..100 {
+            let c = Candidate {
+                repo: format!("owner/demo-{i}"),
+                ..cand(i)
+            };
+            r.finished("docker", c);
+        }
+        assert_eq!(r.profiles["docker"].pending.len(), MAX_PENDING);
+        assert_eq!(r.due(1_000)[0].1.job_id, 99);
     }
 
     // --- per-profile state -----------------------------------------------------
@@ -548,7 +742,7 @@ mod tests {
     #[test]
     fn an_annotation_read_for_free_counts_as_the_sample() {
         let mut r = Retirements::default();
-        r.observed("docker", 7, None, true, 1_000);
+        r.observed("docker", REPO, 7, None, true, 1_000);
         r.finished("docker", cand(8));
         assert!(r.due(2_000).is_empty());
     }
@@ -557,27 +751,30 @@ mod tests {
     fn a_warning_is_raised_once_and_cleared_by_a_job_that_ran_clean() {
         let mut r = Retirements::default();
         assert_eq!(
-            r.observed("docker", 1, Some(dep()), true, 1_000),
+            r.observed("docker", REPO, 1, Some(dep()), true, 1_000),
             Change::Raised
         );
         assert_eq!(
-            r.observed("docker", 2, Some(dep()), true, 2_000),
+            r.observed("docker", REPO, 2, Some(dep()), true, 2_000),
             Change::Unchanged
         );
         assert_eq!(r.runner_version("docker"), Some("2.335.1"));
-        let w = r.warnings();
+        let w = r.warnings(1_000);
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].1.job_id, w[0].1.seen_ms), (2, 2_000));
         // A runner that died before its first step says nothing either way.
         assert_eq!(
-            r.observed("docker", 3, None, false, 3_000),
+            r.observed("docker", REPO, 3, None, false, 3_000),
             Change::Unchanged
         );
-        assert_eq!(r.warnings().len(), 1);
-        assert_eq!(r.observed("docker", 4, None, true, 4_000), Change::Cleared);
-        assert!(r.warnings().is_empty());
+        assert_eq!(r.warnings(1_000).len(), 1);
         assert_eq!(
-            r.observed("docker", 5, None, true, 5_000),
+            r.observed("docker", REPO, 4, None, true, 4_000),
+            Change::Cleared
+        );
+        assert!(r.warnings(1_000).is_empty());
+        assert_eq!(
+            r.observed("docker", REPO, 5, None, true, 5_000),
             Change::Unchanged
         );
     }
@@ -585,11 +782,14 @@ mod tests {
     #[test]
     fn a_changed_deprecation_is_raised_again() {
         let mut r = Retirements::default();
-        r.observed("docker", 1, Some(dep()), true, 1_000);
+        r.observed("docker", REPO, 1, Some(dep()), true, 1_000);
         let next = parse_deprecation(
             "Runner Version 2.337.0 will no longer be able to run jobs on March 1, 2027.",
         );
-        assert_eq!(r.observed("docker", 2, next, true, 2_000), Change::Raised);
+        assert_eq!(
+            r.observed("docker", REPO, 2, next, true, 2_000),
+            Change::Raised
+        );
         assert_eq!(r.runner_version("docker"), Some("2.337.0"));
     }
 
@@ -598,7 +798,7 @@ mod tests {
         let mut r = Retirements::default();
         let day1 = at("2026-09-01T10:00:00Z");
         assert!(r.log_due(day1).is_empty());
-        r.observed("docker", 1, Some(dep()), true, day1);
+        r.observed("docker", REPO, 1, Some(dep()), true, day1);
         assert_eq!(r.log_due(day1).len(), 1);
         assert!(r.log_due(day1 + 60_000).is_empty(), "same day");
         assert_eq!(r.log_due(at("2026-09-02T00:00:01Z")).len(), 1, "next day");
@@ -606,17 +806,17 @@ mod tests {
         let next = parse_deprecation(
             "Runner Version 2.337.0 will no longer be able to run jobs on March 1, 2027.",
         );
-        r.observed("docker", 2, next, true, at("2026-09-02T00:00:02Z"));
+        r.observed("docker", REPO, 2, next, true, at("2026-09-02T00:00:02Z"));
         assert_eq!(r.log_due(at("2026-09-02T00:00:03Z")).len(), 1);
     }
 
     #[test]
     fn profiles_are_independent() {
         let mut r = Retirements::default();
-        r.observed("docker", 1, Some(dep()), true, 1_000);
-        r.observed("other", 2, None, true, 1_000);
-        assert_eq!(r.warnings().len(), 1);
-        assert_eq!(r.warnings()[0].0, "docker");
+        r.observed("docker", REPO, 1, Some(dep()), true, 1_000);
+        r.observed("other", REPO, 2, None, true, 1_000);
+        assert_eq!(r.warnings(1_000).len(), 1);
+        assert_eq!(r.warnings(1_000)[0].0, "docker");
         assert_eq!(r.runner_version("other"), None);
     }
 }
