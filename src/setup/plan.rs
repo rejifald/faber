@@ -3877,7 +3877,7 @@ pub(crate) mod tests {
         let with = untrusted(&s, planned_ids(&s).ok());
         assert!(with.uids.contains(&600) && with.gids.contains(&20));
 
-        let dir = |uid, mode| {
+        let dir = |uid, mode: u32| {
             [PathFacts {
                 path: "/opt/build".into(),
                 uid,
