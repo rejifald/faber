@@ -269,8 +269,8 @@ profile it: run at a **generous bounded ceiling** and read the real peak.
 - **A container nothing measured keeps its cap.** No reading is not a reading of
   zero, so it is not dropped to the 256 MiB floor. A class with no reading for
   either container stays `profiling`. A run without a daemon sets the dind cap to 0,
-  which is not a cap to keep: the next run that has one takes its cap from the
-  window, or the profiling ceiling when that is empty.
+  which is not a cap to keep: the next run that has one launches, and is charged,
+  at a cap taken from the window, or at the profiling ceiling when that is empty.
 - First-ever rollout has a one-time dip (everything profiles ~2-at-a-time until
   each class has run once), then self-heals. No bootstrap is possible — the old
   audit recorded duration, never memory. Best-fit admission softens it: once a

@@ -187,6 +187,50 @@ impl Shares {
         }
     }
 
+    /// What `key`'s next job launches at, with a daemon or without: [`Self::of`],
+    /// except that a launch with a daemon never takes a dind cap or share of 0.
+    ///
+    /// Stored, that 0 says the class last ran without a daemon. Handed to Docker it
+    /// would mean no `--memory` at all, and to the ledger a daemon that costs
+    /// nothing. So the dind half comes from what the windows still hold from earlier
+    /// runs with a daemon, and from the profiling defaults where they hold nothing.
+    /// It stays within the profiling ceiling: a class grows past that only in
+    /// [`apply_want`], once a run with a daemon has finished.
+    fn launching(
+        classes: &HashMap<String, ClassCap>,
+        key: &str,
+        dind: bool,
+        rules: &Rules,
+    ) -> Self {
+        let mut shares = Self::of(classes, key, Self::profiling(rules));
+        let Some(class) = classes.get(key).filter(|_| dind) else {
+            return shares;
+        };
+        if shares.dind_mib == 0 {
+            let ceiling = rules.profiling_cap_mib;
+            let is_unmeasured =
+                class.peaks_dind.is_empty() || reprofiles(&class.peaks_dind, &class.censored_dind);
+            shares.dind_mib = if is_unmeasured {
+                ceiling
+            } else {
+                cap_from(&class.peaks_dind, rules.margin).min(ceiling)
+            }
+            .max(MIN_CAP_MIB);
+            shares.shadow_dind_mib = shares.dind_mib;
+            shares.shadow_p90_dind_mib = shares.dind_mib;
+        }
+        if shares.dind_mcpu == 0 {
+            shares.dind_mcpu = if class.cpu_peaks_dind.is_empty() {
+                PROFILING_DIND_MCPU
+            } else {
+                cap_from(&class.cpu_peaks_dind, rules.margin)
+                    .min(cpu_ceiling(&rules.cpu))
+                    .max(MIN_DIND_MCPU)
+            };
+        }
+        shares
+    }
+
     /// What admitting a job of this class debits. A class served by a profile that
     /// was granted no daemon pays for one container, in both units (issue #43),
     /// and is charged a light job's disk (ADR-0032 §1).
@@ -507,7 +551,7 @@ impl Learner {
     #[cfg(test)]
     pub fn limits_for(&self, class: &str, dind: bool, rules: &Rules, ncpu: u64) -> (Limits, bool) {
         let classes = self.classes.lock().unwrap();
-        let own = Shares::of(&classes, class, Shares::profiling(rules));
+        let own = Shares::launching(&classes, class, dind, rules);
         let limits = container_limits(
             own.runner_mib,
             own.dind_mib,
@@ -520,7 +564,7 @@ impl Learner {
     /// CPU share.
     pub fn reservation_for(&self, class: &str, dind: bool, rules: &Rules) -> Reservation {
         let classes = self.classes.lock().unwrap();
-        Shares::of(&classes, class, Shares::profiling(rules)).reservation(dind)
+        Shares::launching(&classes, class, dind, rules).reservation(dind)
     }
 
     /// The CPU to charge for an adopted container that carries no
@@ -587,7 +631,7 @@ impl Learner {
                 .get(key)
                 .map_or_else(|| key.to_string(), |c| c.label.clone())
         };
-        let own = Shares::of(&classes, class, defaults);
+        let own = Shares::launching(&classes, class, dind, rules);
         let profiling = !classes.contains_key(class);
 
         let mut runner_mib = own.runner_mib;
@@ -1697,6 +1741,93 @@ mod tests {
             .unwrap();
         assert_eq!(entry.runner_mib, 1500, "1000 × 1.5");
         assert_eq!(entry.dind_mib, 0);
+    }
+
+    /// `class` as two learners hold it after the same runs, each a runner peak and,
+    /// for a run that had a daemon, a (MiB, millicores) dind peak: one learned them
+    /// live, the other replayed them from the audit log after a restart.
+    fn live_and_replayed(class: &str, runs: &[(u64, Option<(u64, u64)>)]) -> [Bench; 2] {
+        let live = budgeted(cfg(), 18432);
+        let mut replayed = Bench::new(cfg(), &HashMap::new());
+        for &(runner, dind) in runs {
+            let report = RunReport {
+                job_ok: true,
+                runner_peak_mib: Some(runner),
+                dind_peak_mib: dind.map(|(mib, _)| mib),
+                dind_cpu: dind.and_then(|(_, mcpu)| usage(mcpu, 0.0)),
+                dind: Some(dind.is_some()),
+                ..Default::default()
+            };
+            live.record_run(class, class, &report);
+            let grant = if dind.is_some() { "granted" } else { "denied" };
+            let line = OutcomeReplay {
+                mem_peak_runner_mib: Some(runner),
+                mem_peak_dind_mib: dind.map(|(mib, _)| mib),
+                cpu_peak_dind_mcpu: dind.map(|(_, mcpu)| mcpu),
+                dind: Some(grant.to_string()),
+                ..Default::default()
+            };
+            replayed.learn(class, class, &FinishedRun::from(&line));
+        }
+        replayed.measure(18432);
+        [live, replayed]
+    }
+
+    #[test]
+    fn a_class_that_last_ran_without_a_daemon_is_capped_when_it_gets_one() {
+        // A 0 dind cap at launch is no `--memory` flag and no charge: a daemon
+        // free to take the whole VM, with nothing in the ledger for it.
+        let k = "owner/demo::1::build";
+        let never_had_one = vec![(1000, None)];
+        let had_one_before = vec![(1000, Some((400, 200))), (1000, None)];
+        for (runs, dind_mib, dind_mcpu) in [
+            (never_had_one, 4096, 1000), // the profiling defaults
+            (had_one_before, 600, 300),  // 400 and 200 × 1.5
+        ] {
+            for lim in live_and_replayed(k, &runs) {
+                let stored = class_view(&lim, k);
+                assert_eq!((stored.dind_mib, stored.dind_mcpu), (0, 0));
+
+                let sizing = lim.sizing_for(k, &[k.to_string()], true);
+                assert_eq!(sizing.limits.dind.memory_mib, dind_mib);
+                let reserved = sizing.reservation;
+                assert_eq!(reserved.mib, 1500 + dind_mib, "runner + dind");
+                assert_eq!(reserved.mcpu, stored.runner_mcpu + dind_mcpu);
+                assert_eq!(reserved.shadow_mib, 1500 + dind_mib);
+                assert_eq!(reserved.shadow_p90_mib, 1500 + dind_mib);
+                assert_eq!(lim.reservation_for(k, true), reserved);
+
+                let without = lim.sizing_for(k, &[k.to_string()], false);
+                assert_eq!(without.limits.dind.memory_mib, 0);
+                assert_eq!(without.reservation.mib, 1500);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dind_killed_before_a_daemonless_run_is_profiled_again_when_it_returns() {
+        let k = "owner/demo::1::e2e";
+        let lim = budgeted(default_learning(), 20480);
+        lim.record_run(k, "e2e", &report(1000, 100));
+        lim.record_run(k, "e2e", &oom_run(false, true, 1000, 250));
+        lim.record_run(k, "e2e", &runner_run(1000, 4096, false));
+        assert_eq!(class_view(&lim, k).dind_mib, 0);
+        let sizing = lim.sizing_for(k, &[], true);
+        assert_eq!(sizing.limits.dind.memory_mib, 4096);
+        assert_eq!(lim.reservation_for(k, true), sizing.reservation);
+    }
+
+    #[test]
+    fn a_daemonless_peer_does_not_raise_a_dind_ceiling() {
+        // Only the class being launched has its 0 replaced: a peer that never used
+        // a daemon would otherwise put every dind in its queue at the ceiling.
+        let lim = budgeted(cfg(), 18432);
+        lim.record_run("repo::1::e2e", "e2e", &report(1000, 400));
+        lim.record_run("repo::1::lint", "lint", &runner_run(300, 4096, false));
+        let cohort = vec!["repo::1::e2e".to_string(), "repo::1::lint".to_string()];
+        let sizing = lim.sizing_for("repo::1::e2e", &cohort, true);
+        assert_eq!(sizing.limits.dind.memory_mib, 600, "400 × 1.5");
+        assert!(sizing.raised_by.is_none());
     }
 
     #[test]
