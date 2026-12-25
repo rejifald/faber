@@ -30,6 +30,9 @@ git_mirror = true
 - **Docker profiles only.** `faber check-config` and the settings save refuse it
   on any other profile; a daemon that boots on one anyway warns and ignores it.
 - **Restart-applied**, like `cache_volume`.
+- **Every job of the profile can read its repo's whole history,** whatever the
+  workflow's `permissions:` say, and recently force-pushed commits with it. Give a job
+  you narrow on purpose, such as one with `permissions: {}`, a profile without the key.
 - **Not beside dind.** `faber check-config` and the settings save refuse it while
   any docker profile grants dind, and a daemon that boots on that anyway leaves the
   mirror off. See [Not beside dind](#not-beside-dind).

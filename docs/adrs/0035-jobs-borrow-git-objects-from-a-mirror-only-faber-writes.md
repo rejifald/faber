@@ -231,8 +231,14 @@ in the permission table. It is asked for only while a profile has `git_mirror` o
   mirror at `/runner/_git` with `:ro`. That is a sibling of `/runner/_cache`,
   outside `_work`. JIT runners are minted per repo
   (`/repos/{owner}/{repo}/actions/runners/generate-jitconfig`), so a job only
-  ever sees the mirror of the repo whose token it already holds. The mirror shows
-  it nothing that `actions/checkout` could not fetch.
+  ever sees the mirror of the repo whose token it already holds. For a job that may
+  read its repo's contents, the mirror shows nothing that `actions/checkout` could
+  not fetch.
+- **A job's `permissions:` do not narrow it.** *Added 2026-12-25.* The mirror is
+  mounted whatever the job's own token may read, so `git_mirror = true` gives every
+  job of the profile read access to its repo's whole history. That includes commits a
+  force-push replaced, until faber prunes them. Jobs that must not have it belong on a
+  profile without the key.
 - **The variable is the contract.** `FABER_GIT_MIRROR=/runner/_git` is exported
   only when the volume was mounted, and after the profile's `env`, so it always
   describes the real mount. That mirrors `FABER_CACHE_DIR` (ADR-0005).
