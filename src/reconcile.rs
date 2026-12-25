@@ -9798,14 +9798,17 @@ impl Orchestrator {
             }
             let trust_7d = {
                 let mut m = self.metrics.lock().await;
-                if !m.note_bypass(b.job_id, b.class, now) {
-                    continue;
-                }
-                m.recent_bypasses.push_back(b.clone());
-                while m.recent_bypasses.len() > BYPASS_RECENT_CAP {
-                    m.recent_bypasses.pop_front();
-                }
-                m.trust_bypasses_since(now)
+                m.note_bypass(b.job_id, b.class, now).then(|| {
+                    m.recent_bypasses.push_back(b.clone());
+                    while m.recent_bypasses.len() > BYPASS_RECENT_CAP {
+                        m.recent_bypasses.pop_front();
+                    }
+                    m.trust_bypasses_since(now)
+                })
+            };
+            let Some(trust_7d) = trust_7d else {
+                self.requeue_owed_kill(&b, on_bypass).await;
+                continue;
             };
             warn!(
                 "{repo}: gate bypass ({}) — job {} ran on runner {}, minted for job {}, \
@@ -9919,6 +9922,28 @@ impl Orchestrator {
         };
         if let Err(e) = self.audit.append(&rec).await {
             warn!("audit append failed: {e}");
+        }
+    }
+
+    /// Queue the kill still owed for `b`, a bypass already on record, for
+    /// [`Self::retry_bypass_kills`]. `kill_retries` does not outlive the process,
+    /// and a bypass read back from the audit log is not answered again, so a kill
+    /// that failed before a restart would otherwise be forgotten while the runner
+    /// goes on with the refused job (ADR-0059 §4). Nothing is owed once the kill
+    /// is on record, or once no container of the runner has a claim.
+    async fn requeue_owed_kill(&self, b: &BypassView, on_bypass: OnBypass) {
+        if !bypass_response(on_bypass, b.class).kill || self.was_force_killed(b.job_id).await {
+            return;
+        }
+        let running = self.inflight.lock().await.values().any(|c| {
+            c.containerized && c.runner_name.lock().unwrap().as_deref() == Some(&*b.runner)
+        });
+        if running {
+            self.kill_retries
+                .lock()
+                .unwrap()
+                .entry(b.runner.clone())
+                .or_insert_with(|| (b.clone(), true));
         }
     }
 
@@ -22159,6 +22184,90 @@ pub(crate) mod tests {
         assert_eq!(holds[0].by, BYPASS_HOLD_BY);
         assert!(holds[0].reason.contains("job 8"), "{}", holds[0].reason);
         assert!(orch.cache_purges.lock().unwrap().contains("owner/demo"));
+    }
+
+    /// ADR-0059 §4 across a restart: a bypassed runner whose kill failed is still
+    /// running the refused job, and the process that owed the kill is gone. The
+    /// next one reads the bypass back as recorded, and must still kill the runner.
+    /// One with a job-started hook is stopped by its watch too; one without has
+    /// nothing else.
+    #[tokio::test]
+    async fn a_bypass_whose_kill_failed_is_killed_after_a_restart() {
+        const RUNNER: &str = "faber-5-1000";
+        let runs = ran_on(RUNNER, "dependabot[bot]");
+        // The process that found the bypass wrote it down and no `killed` line,
+        // which is all a failed kill leaves in the log.
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        before.note_minted(RUNNER, 5, 0);
+        before
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        let boot = |on_bypass: OnBypass| {
+            let log = log.path.join("audit.jsonl");
+            async move {
+                let (orch, tmp) = test_orch_with(bypass_profiles(on_bypass));
+                std::fs::copy(log, tmp.path.join("audit.jsonl")).expect("the first log");
+                let week = orch.audit.read_since(0);
+                {
+                    let mut m = orch.metrics.lock().await;
+                    for (job_id, ts, class) in replayed_bypasses(&week) {
+                        m.bypassed.insert(job_id, (ts, class));
+                    }
+                    for (job_id, ts) in replayed_kills(&week) {
+                        m.killed.insert(job_id, ts);
+                    }
+                }
+                assert!(orch.was_bypass(7).await, "read back as recorded");
+                (orch, tmp)
+            }
+        };
+        let adopt = |orch: Arc<Orchestrator>| async move {
+            let scan = crate::docker::Scan {
+                adoptable: vec![adopted("/faber-runner-5-1000", "owner/demo")],
+                opaque: Vec::new(),
+            };
+            assert_eq!(orch.adopt_scan(scan, |_, _, _, _, _| {}).await, 1);
+        };
+        let owed = |orch: &Orchestrator| -> Vec<String> {
+            orch.kill_retries.lock().unwrap().keys().cloned().collect()
+        };
+
+        let (after, log_after) = boot(OnBypass::Enforce).await;
+        // Not adopted: there is no claim, so nothing is known to be running.
+        after.note_minted(RUNNER, 5, 0);
+        after
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&after).is_empty(), "nothing left to kill");
+        // Adopted: the refused job is still running, so its kill is still owed.
+        adopt(after.clone()).await;
+        for _ in 0..2 {
+            after
+                .detect_bypasses("owner/demo", &runs, &Codes::new())
+                .await;
+        }
+        assert_eq!(owed(&after), vec![RUNNER.to_string()]);
+        let trust = audit_lines(&log_after)
+            .iter()
+            .filter(|l| l["result"] == "gate_bypass" && l["action"] == "trust")
+            .count();
+        assert_eq!(trust, 1, "the bypass itself is still recorded once");
+
+        // Once the kill has landed nothing is owed, while the claim winds down.
+        after.kill_retries.lock().unwrap().clear();
+        after.metrics.lock().await.note_killed(7, now_ms());
+        after
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&after).is_empty(), "killed already");
+
+        // A host that records kills nothing.
+        let (recording, _log) = boot(OnBypass::Record).await;
+        adopt(recording.clone()).await;
+        recording
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&recording).is_empty());
     }
 
     #[tokio::test]
