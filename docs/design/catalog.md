@@ -51,7 +51,7 @@ How many stories show each entry. Counted per story file.
 | Tooltip | Kit | 5 |
 | TooltipProvider | Kit | 5 |
 | AttentionCard | Blocks | 11 |
-| AttentionRow | Blocks | 12 |
+| AttentionRow | Blocks | 13 |
 | BudgetRail | Blocks | 5 |
 | ClassDetail | Blocks | 9 |
 | CodeBlock | Blocks | 2 |
@@ -96,7 +96,7 @@ How many stories show each entry. Counted per story file.
 | VmRow | Blocks | 10 |
 | VmSection | Blocks | 5 |
 | Activity | Screens | 7 |
-| Dashboard | Screens | 10 |
+| Dashboard | Screens | 12 |
 | Jobs | Screens | 10 |
 | LimitsView | Screens | 10 |
 | Maintenance | Screens | 11 |
@@ -707,7 +707,7 @@ A plain link in the accent text colour, underlined on hover, for going to anothe
 
 ### ToggleRow
 
-A whole row that switches on and off, wrapping Base UI's Toggle: a filter value in a list of several that may all be on at once. On, it rests on the accent wash in accent text, as the dashboard nav's selected row does; children that colour themselves should follow the `data-pressed` state (a count turns `text-accent-text`, since faint fails on the wash).
+A whole row that switches on and off, wrapping Base UI's Toggle: a filter value in a list of several that may all be on at once. On, it rests on a neutral fill in strong, semibold ink, as the dashboard nav's selected row does, never on the accent (decisions/the-accent-is-a-mark-never-a-surface.md); children that colour themselves should follow the `data-pressed` state (a count turns `text-fg`, since faint fails on the fill).
 
 - **Use when:** one of many independent filter values in a column (Activity's facets). For one choice among a few use SegmentedControl; for a setting use Switch.
 - **States:** off, hover, on, focus-visible, regular weight
@@ -783,7 +783,7 @@ One active issue in the popover's attention list: a full-bleed band tinted by se
 - **Use when:** the popover's attention list, one per active issue, worst first (popover.md). Not for the healthy state: a healthy popover shows no row. An action with `confirm` asks in place first: its question and consequence, Cancel and the confirmed action, where the actions were. Focus moves to Cancel, Escape cancels, and either answer hands focus back to the action that asked. A row that does not stop jobs carries a quiet Dismiss (×) at its end (ADR-0064). A row with `details` (acknowledged trust changes) opens in place to list them.
 - **States:** bad, warn, info, with actions, action pending, action failed, confirming, dismissable, dismiss pending, dismiss failed, with details, details open
 - **Source:** `src/blocks/AttentionRow.tsx`
-- **Stories:** 12
+- **Stories:** 13
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1309,7 +1309,7 @@ One profile in the Profiles list: its order number, name and labels, its backend
 
 ### RawEditor
 
-config.toml as text: a line-number gutter, the text in mono, changed lines tinted and an error line marked in red. No highlighting.
+config.toml as text: a line-number gutter, the text in mono, a changed line lifted in neutral with its number in the accent, and an error line marked in red. No highlighting.
 
 - **Use when:** the operator edits the whole file as text, the last item of the Settings nav.
 - **States:** clean, changed, TOML error
@@ -1517,12 +1517,12 @@ Activity (A1): everything the daemon kept in memory, newest first, filtered by f
 
 ### Dashboard
 
-The dashboard: the sidebar (brand, host card, the views, an update card) and the view chosen in it. A pure function of the polled state; the entry polls, routes and runs actions.
+The dashboard: the sidebar (brand, host card, the views, an update card) and the view chosen in it. A pure function of the polled state; the entry polls, routes and runs actions. The update card shows only on a view that does not offer the update itself.
 
 - **Use when:** the dashboard entry at `/`, `/activity`, `/jobs`, `/memory` and `/maintenance`. Settings is its own page.
-- **States:** connecting, overview, activity, jobs, memory, maintenance, stale, session ended, update pending, quiet
+- **States:** connecting, overview, activity, jobs, memory, maintenance, stale, session ended, update pending, update offered by the view, quiet
 - **Source:** `src/screens/Dashboard.tsx`
-- **Stories:** 10
+- **Stories:** 12
 
 | Prop | Type | Description |
 | --- | --- | --- |

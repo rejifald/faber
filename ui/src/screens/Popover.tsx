@@ -676,7 +676,7 @@ export function PopoverFallback({ invoke }: PopoverFallbackProps) {
           <p role="status" className="text-body text-muted">
             The popover could not draw the daemon’s latest state. It tries again with the next one.
           </p>
-          <div className="flex items-center gap-sm">
+          <div className="flex flex-wrap items-center gap-sm">
             <Button size="lg" variant="primary" onClick={() => void send(invoke, commands.showPanel()).catch(() => {})}>
               Open panel
             </Button>

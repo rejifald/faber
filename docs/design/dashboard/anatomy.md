@@ -75,11 +75,14 @@ Memory M1) are in [`screens.md`](screens.md).
 - **O10 → DataTable's row toggle is a chevron in a lead column.** Diverges from the reference,
   which draws a row already open and no control to open it: a narrow first column holds a
   ghost ▸/▾ button on rows with detail, empty on rows without. Confirmed 2026-10-28.
-- **O11 → The selected nav row keeps the accent wash** (`bg-accent-soft text-accent-text`), as
-  drawn, not SettingsNav's quieter `bg-surface`: the main nav's "you are here" is louder than a
-  sub-nav's. On it, a trailing count takes the row's `text-accent-text`, whatever its tone:
-  `faint` (2.99:1 light, 2.53:1 dark) and `red` (4.08:1 dark) fail AA on the wash
-  (`tests/design_tokens.rs`). The count's words stay in the link's name. Confirmed 2026-10-28.
+- **O11 → The selected nav row is a neutral fill with an accent icon** (`bg-border
+  font-semibold text-fg-strong`, icon `text-accent-text`), not the accent wash as drawn and not
+  SettingsNav's quieter `bg-surface`: the main nav's "you are here" is still louder than a
+  sub-nav's. On it, a trailing count takes the ink (`text-fg`), whatever its tone: `faint`
+  (2.67:1 light, 2.60:1 dark) fails on the fill (`tests/design_tokens.rs` holds the pairs that
+  are drawn). The count's words stay in the link's name. Confirmed 2026-10-28 as the accent
+  wash; reversed 2026-12-25 by
+  [the accent is a mark, never a surface](../decisions/the-accent-is-a-mark-never-a-surface.md).
 - **O12 → Status words are sentence case** ("Delivered", "Timed out", "Live", "Stale"), per the
   guidelines, not lowercase as drawn. Confirmed 2026-10-28.
 - **O13 → AttentionCard and AttentionRow stay two blocks.** They share the attention model
@@ -354,9 +357,10 @@ Shared token map for the dashboard family:
 - **Tokens:** `w-sidebar shrink-0 bg-surface-2 border-r border-border p-lg flex flex-col
   gap-xl` (SettingsNav's family); brand row `Mark` + `text-title font-semibold` + version
   `font-mono text-caption text-faint`; rows `rounded-sm px-sm py-xs text-body gap-sm`, icon at
-  the `md` icon size `text-muted`; selected `bg-accent-soft text-accent-text font-semibold`
-  (as drawn), rest `text-fg hover:bg-border-soft`; count `ml-auto font-mono text-caption
-  text-faint` (toned → `text-amber`/`text-red` `font-semibold`).
+  the `md` icon size `text-muted`; selected `bg-border text-fg-strong font-semibold` with its
+  icon `text-accent-text` (O11), rest `text-fg hover:bg-border-soft`; count `ml-auto font-mono
+  text-caption text-faint` (toned → `text-amber`/`text-red` `font-semibold`; on the selected
+  row, `text-fg`).
 - **Responsive:** below `narrow` it becomes a `Select` of the items above the content, as
   `SettingsNav` does.
 - **A11y:** `<nav aria-label="Dashboard">`; `aria-current` is `page` or `location` by `mode`;
@@ -381,7 +385,9 @@ Shared token map for the dashboard family:
 
 ### UpdateCard (block, new)
 - **For:** a pending faber update, at the foot of the sidebar: "0.3.5 is ready — installs
-  when this host goes idle", Install now / Skip.
+  when this host goes idle", Install now / Skip. Not drawn on a view that offers the update
+  itself, Maintenance and Overview while its alarm shows
+  ([each fact appears once per surface](../decisions/each-fact-appears-once-per-surface.md)).
 - **Props:** `version`, `body`, `onInstall`, `onSkip`, `pending?: 'install' | 'skip'`,
   `error?: string`.
 - **States:** default, installing (pending), failed.

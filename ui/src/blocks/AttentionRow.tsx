@@ -103,7 +103,7 @@ export function AttentionRow({ row, pending, error, onAction, onDismiss, default
             <p id={consequenceId} className="text-muted">
               {asking.confirm.consequence}
             </p>
-            <div className="flex items-center gap-sm">
+            <div className="flex flex-wrap items-center gap-sm">
               <Button ref={cancel} size="sm" variant="link" onClick={() => close(false)}>
                 Cancel
               </Button>

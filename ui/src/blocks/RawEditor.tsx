@@ -23,8 +23,8 @@ export interface RawEditorProps {
 }
 
 /**
- * config.toml as text: a line-number gutter, the text in mono, changed lines tinted and an error
- * line marked in red. No highlighting.
+ * config.toml as text: a line-number gutter, the text in mono, a changed line lifted in neutral
+ * with its number in the accent, and an error line marked in red. No highlighting.
  *
  * @useWhen the operator edits the whole file as text, the last item of the Settings nav.
  * @states clean, changed, TOML error
@@ -46,13 +46,16 @@ export function RawEditor({ text, loaded, path, error, onChange }: RawEditorProp
       <div className={`flex overflow-hidden rounded-sm border bg-surface outline-hidden focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent-text focus-within:outline-solid ${error ? 'border-red' : 'border-border-control'}`}>
         <div aria-hidden className="shrink-0 select-none bg-surface-2 px-md text-right font-mono text-small leading-code text-muted">
           {shown.map((_, i) => (
-            <div key={i}>{i + 1}</div>
+            // A changed line is marked on its number, in the accent, and lifted in neutral beside it.
+            <div key={i} className={changed.has(i + 1) ? 'font-semibold text-accent-text' : ''}>
+              {i + 1}
+            </div>
           ))}
         </div>
         <div className="relative min-w-0 flex-1">
           <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 font-mono text-small leading-code">
             {shown.map((_, i) => (
-              <div key={i} className={error?.line === i + 1 ? 'bg-red-soft' : changed.has(i + 1) ? 'bg-accent-soft' : ''}>
+              <div key={i} className={error?.line === i + 1 ? 'bg-red-soft' : changed.has(i + 1) ? 'bg-surface-2' : ''}>
                 {' '}
               </div>
             ))}

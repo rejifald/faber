@@ -37,7 +37,7 @@ export function Notice({ tone, title, body, command, actions }: NoticeProps) {
       </h3>
       {body && <p className="text-small text-muted">{body}</p>}
       {command && <code className="rounded-sm bg-surface-2 px-sm py-2xs font-mono text-small text-fg">{command}</code>}
-      {actions && <div className="flex justify-end gap-sm">{actions}</div>}
+      {actions && <div className="flex flex-wrap justify-end gap-sm">{actions}</div>}
     </section>
   );
 }

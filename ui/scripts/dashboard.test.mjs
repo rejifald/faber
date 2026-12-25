@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
 const ui = join(import.meta.dirname, '..');
@@ -628,4 +630,41 @@ test('Dismiss, Restore and Acknowledge map onto the daemon routes', () => {
   assert.deepEqual(screen.alarmAction('ack_trust', { untilMs: 5 }), { cmd: 'ack_trust', until_ms: 5 });
   assert.deepEqual(screen.alarmAction('ack_trust', { untilMs: null }), { cmd: 'ack_trust', until_ms: null });
   assert.equal(screen.alarmAction('ack_trust', {}), null);
+});
+
+// decisions/each-fact-appears-once-per-surface.md: the shell as drawn, on every view.
+test('a screen offers a ready update once', async () => {
+  const { Dashboard } = await server.ssrLoadModule('/src/screens/Dashboard.tsx');
+  const { jobsWeek, runFootprint, quiet, NOW } = fx;
+  const state = {
+    ...quiet,
+    update: { ...quiet.update, available: '0.4.2', candidate_reason: 'newest release', phase: { phase: 'waiting_idle', version: '0.4.2' } },
+  };
+  const draw = (view, s = state) =>
+    renderToStaticMarkup(
+      React.createElement(Dashboard, {
+        state: s,
+        now: NOW,
+        stale: false,
+        sessionEnded: null,
+        run: () => Promise.resolve(),
+        loadJobs: async () => jobsWeek,
+        loadRun: async () => runFootprint,
+        view,
+        onNavigate: () => {},
+      }),
+    );
+  const offers = (html) => html.split('Install now').length - 1;
+  for (const view of ['overview', 'activity', 'jobs', 'memory', 'maintenance']) {
+    const html = draw(view);
+    assert.equal(offers(html), 1, `${view} offers the update once`);
+    assert.equal(html.includes('0.4.2 is ready'), !['overview', 'maintenance'].includes(view), `${view}: the foot card shows only where the view does not offer it`);
+  }
+  assert.equal(offers(draw('activity', quiet)), 0, 'no update, no offer');
+  // A dismissed alarm no longer offers it on Overview, so the foot card does (ADR-0064).
+  const staged = alarms.dashboardAlarms(state, NOW).find((a) => a.actions?.some((x) => x.cmd === 'apply_update'));
+  const dismissed = { ...state, attention: { dismissed: [{ key: staged.key, ident: attention.rowIdent(staged), at_ms: NOW - 1000 }], trust_acked_ms: null } };
+  const html = draw('overview', dismissed);
+  assert.equal(offers(html), 1, 'overview with the alarm dismissed still offers it once');
+  assert.ok(html.includes('0.4.2 is ready'), 'and the foot card is what offers it');
 });

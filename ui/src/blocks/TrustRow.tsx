@@ -81,8 +81,8 @@ export function TrustRow({ field, value, profile, pending, onNarrow, onUndo }: T
   };
 
   return (
-    <div className={`flex min-w-0 flex-col gap-2xs rounded-sm ${isPending ? 'bg-accent-soft p-sm' : ''}`}>
-      <div className="flex items-start gap-sm">
+    <div className={`flex min-w-0 flex-col gap-2xs rounded-sm ${isPending ? 'bg-surface-2 p-sm' : ''}`}>
+      <div className="flex flex-wrap items-start gap-sm">
         <div className="flex min-w-0 flex-1 flex-col gap-2xs">
           {isPending ? (
             <span className="font-mono text-small text-fg-strong wrap-anywhere">

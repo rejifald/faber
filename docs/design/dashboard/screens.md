@@ -95,7 +95,9 @@ ship together, then both are deleted. Repositories stays out of the sidebar unti
 - **S14 → Maintenance review answers** (owner, 2026-10-28): the Updates panel's version row
   is "Installed"; its update-ready row says the version once; every row action is `md`, Pause
   included; a nav count that is a word (Paused, Draining, Held) is set in sans, numbers stay
-  mono. The sidebar's update card follows the Updates panel and links to it.
+  mono. The sidebar's update card follows the Updates panel and links to it; since 2026-12-25
+  it is not drawn on Maintenance or beside Overview's alarm, which offer the update themselves
+  ([DDR](../decisions/each-fact-appears-once-per-surface.md)).
 
 - **S15 → Maintenance uses the width** (owner, 2026-10-28, over S13's single column): a row of
   four control tiles (Host, Docker admission, Updates, Jobs), each its state as the hero plus
@@ -277,7 +279,9 @@ links here.
   `aria-pressed`.
 - **Tokens:** card `rounded-lg border bg-surface p-lg`; group label `text-caption font-semibold
   text-muted`; item `text-small`; count `font-mono text-caption text-faint`; a tone shows a
-  `StatusDot`.
+  `StatusDot`. A selected item rests on `bg-border` in strong, semibold ink with its count in
+  `text-fg`, never on the accent wash
+  ([DDR](../decisions/the-accent-is-a-mark-never-a-surface.md)).
 
 ### CodeBlock (block, new)
 - **For:** a multi-line message from the daemon or GitHub, set as text.
@@ -322,7 +326,7 @@ links here.
 ### RunPhases (block, new)
 - **For:** Activity's finished-run row detail. Reads `/api/runs/:runner` when the row opens.
 - **States:** loading, measured, partly measured, not recorded (a run older than the fields),
-  failed.
+  failed (the daemon's reason, with Retry).
 
 ### ClassDetail (block, new)
 - **For:** Memory's side panel for the selected class.
@@ -350,7 +354,9 @@ links here.
 - **Below 1280 px (`wide:`):** the right column drops under the left. Below `narrow`, facets collapse into
   a disclosure above the table, and the sidebar becomes a Select.
 - **States per view:** loading (first poll: skeleton-free, the header says "Connecting…"),
-  stale (S10), session ended, empty (a sentence per panel).
+  stale (S10), session ended, empty (a sentence per panel that gives its reason), and, for a
+  read made on request (Jobs, a run's phases), failed with Retry
+  ([DDR](../decisions/every-screen-ships-four-states.md)).
 
 ## 7. Out of scope (step 3)
 
