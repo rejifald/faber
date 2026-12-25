@@ -4626,6 +4626,11 @@ pub(crate) async fn deliver_verdict(runner_name: &str, archive: Vec<u8>) -> anyh
     Ok(())
 }
 
+/// For a container of faber's own that sits on several job networks: it must not
+/// carry packets from one to another. A container inherits the VM's
+/// `ip_forward`, which Docker turns on, so it is turned off by name.
+pub(crate) const NO_FORWARDING: [&str; 2] = ["--sysctl", "net.ipv4.ip_forward=0"];
+
 /// Label key stamped on every resource faber creates. Its presence is the
 /// authoritative answer to "is this mine?".
 pub(crate) const LABEL_OWNED: &str = "org.faber.owned";

@@ -897,6 +897,7 @@ fn run_args(policy: &MirrorPolicy, image: &str, credential: Option<&Credential>)
         "--memory-swap".into(),
         MEMORY.into(),
     ];
+    a.extend(crate::docker::NO_FORWARDING.map(String::from));
     a.extend(mirror_marks());
     if let Some(c) = credential {
         a.extend([
@@ -3050,6 +3051,7 @@ mod tests {
         assert_eq!(&a[..3], &["run", "-d", "--pull=never"]);
         assert!(has(&a, ["--name", CONTAINER]));
         assert!(has(&a, ["--restart", "unless-stopped"]));
+        assert!(has(&a, ["--sysctl", "net.ipv4.ip_forward=0"]));
         assert!(has(&a, ["--label", "org.faber.owned=true"]));
         assert!(has(&a, ["--label", "org.faber.kind=mirror"]));
         assert!(has(&a, ["-v", "faber-mirror-cache:/cache"]));

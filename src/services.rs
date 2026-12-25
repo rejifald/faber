@@ -1201,6 +1201,7 @@ fn server_run_args(version: &str, image: &str, memory_mib: u64) -> Vec<String> {
         "--shm-size".into(),
         format!("{SHM_MIB}m"),
     ];
+    a.extend(docker::NO_FORWARDING.map(String::from));
     a.extend(server_marks(&format!("postgres-{version}")));
     a.extend([
         "-v".into(),
@@ -1509,14 +1510,19 @@ fn template_sql(extensions: &[String]) -> anyhow::Result<Vec<u8>> {
 
 /// §4: the runner's role and database. Fed on stdin, the only place the
 /// password goes besides the runner's environment.
+///
+/// Postgres lets every role connect to a new database, so this one takes no
+/// connections until that is revoked: it is never open to another job's role, and
+/// a script that stops half-way leaves it closed.
 fn create_sql(role: &Role, password: &str) -> Vec<u8> {
     debug_assert!(password.bytes().all(|b| b.is_ascii_hexdigit()));
     let r = &role.0;
     format!(
         "\\o /dev/null\n{SAFE_PATH}\
          CREATE ROLE {r} LOGIN CREATEDB PASSWORD '{password}';\n\
-         CREATE DATABASE {r} TEMPLATE {TEMPLATE_DB} OWNER {r};\n\
-         REVOKE CONNECT ON DATABASE {r} FROM PUBLIC;\n"
+         CREATE DATABASE {r} TEMPLATE {TEMPLATE_DB} OWNER {r} ALLOW_CONNECTIONS false;\n\
+         REVOKE CONNECT ON DATABASE {r} FROM PUBLIC;\n\
+         ALTER DATABASE {r} ALLOW_CONNECTIONS true;\n"
     )
     .into_bytes()
 }
@@ -1705,6 +1711,7 @@ mod tests {
             ("--network", SERVER_NETWORK),
             ("--memory", "2048m"),
             ("--memory-swap", "2048m"),
+            ("--sysctl", "net.ipv4.ip_forward=0"),
             ("--label", "org.faber.owned=true"),
             ("--label", "org.faber.kind=service-server"),
             ("--label", "org.faber.service=postgres-16"),
@@ -2000,10 +2007,12 @@ mod tests {
         let sql = String::from_utf8(create_sql(&role(), "00ff")).unwrap();
         let r = "faber_r_1001_1756000000000";
         assert!(sql.contains(&format!("CREATE ROLE {r} LOGIN CREATEDB PASSWORD '00ff';")));
-        assert!(sql.contains(&format!(
-            "CREATE DATABASE {r} TEMPLATE faber_tpl OWNER {r};"
+        // Closed until nobody else may connect, in this order.
+        assert!(sql.ends_with(&format!(
+            "CREATE DATABASE {r} TEMPLATE faber_tpl OWNER {r} ALLOW_CONNECTIONS false;\n\
+             REVOKE CONNECT ON DATABASE {r} FROM PUBLIC;\n\
+             ALTER DATABASE {r} ALLOW_CONNECTIONS true;\n"
         )));
-        assert!(sql.contains(&format!("REVOKE CONNECT ON DATABASE {r} FROM PUBLIC;")));
         assert!(sql.starts_with("\\o /dev/null\n"));
     }
 
