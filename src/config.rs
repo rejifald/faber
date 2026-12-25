@@ -3532,6 +3532,25 @@ pub const REGISTRY_AUTH_HELD: &str =
      so faber mounts none and pulls anonymously; it returns when faber pulls images on the \
      job's behalf. Set registry_auth.enabled = false or remove the section.";
 
+/// Whether `topic` is one GitHub would accept: 1 to 50 lowercase letters,
+/// digits and hyphens.
+pub(crate) fn topic_ok(topic: &str) -> bool {
+    (1..=50).contains(&topic.len())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Why `topic` is not a GitHub topic, or `None` when it is one. A blank one is
+/// left to [`FileConfig::validate_structural`], which refuses it.
+pub fn topic_problem(topic: &str) -> Option<String> {
+    (!topic.trim().is_empty() && !topic_ok(topic)).then(|| {
+        format!(
+            "topic {topic:?} is not a GitHub topic: 1 to 50 lowercase letters, digits and hyphens"
+        )
+    })
+}
+
 /// The boot warning for `[registry_auth] enabled = true`. `None` when it is off.
 ///
 /// [`FileConfig::validate`] refuses the switch, so a config that carries it came
@@ -4107,6 +4126,11 @@ impl FileConfig {
         // (issue #191).
         if let Some(problem) = crate::docker::password_env_problem(&self.registry_auth.password_env)
         {
+            errs.push(problem);
+        }
+        // Policy, not structure: an odd topic still starts (boot only warns),
+        // and an update must not be held back over it.
+        if let Some(problem) = topic_problem(&self.topic) {
             errs.push(problem);
         }
         // Policy, not structure: the daemon boots on the new key alone.
@@ -6193,6 +6217,38 @@ mod tests {
         // not stop the daemon: boot warns about it instead (AGENTS.md).
         let cfg = with_host("disk_floor_gib = 25\ndisk_admission_floor_gib = 30");
         assert!(cfg.into_profiles("2.330.0").is_ok());
+    }
+
+    /// A topic outside GitHub's grammar is refused where a human is looking,
+    /// and never by the check that decides whether a release starts.
+    #[test]
+    fn a_topic_outside_githubs_grammar_is_policy_not_structure() {
+        let mut cfg = FileConfig::default();
+        let structural = cfg.validate_structural();
+        let refused = |cfg: &FileConfig| {
+            cfg.validate()
+                .iter()
+                .any(|e| e.contains("is not a GitHub topic"))
+        };
+        for good in ["faber", "my-ci-2", &"a".repeat(50)] {
+            cfg.topic = good.to_string();
+            assert!(!refused(&cfg), "{good:?}");
+        }
+        for odd in [
+            "Faber",
+            "faber ",
+            "a b",
+            "a+b",
+            "a_b",
+            "x&q=user:owner",
+            "a#b",
+            &"a".repeat(51),
+        ] {
+            cfg.topic = odd.to_string();
+            assert!(refused(&cfg), "{odd:?}");
+            assert!(topic_problem(odd).is_some(), "{odd:?}");
+            assert_eq!(cfg.validate_structural(), structural, "{odd:?}");
+        }
     }
 
     #[test]

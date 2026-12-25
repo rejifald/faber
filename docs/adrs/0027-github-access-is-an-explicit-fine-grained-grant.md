@@ -263,6 +263,13 @@ repository list is already the explicit grant, and the topic is a second opt-in
 that belongs to the repository's own admins. Turning it off would remove a
 defence and save only clicks. A real need comes back as an ADR of its own.
 
+Which topic it is can be set (note, 2026-12-25). Changing it changes which
+repositories are served, so it takes `sudo`
+([ADR-0028](0028-the-control-api-knows-its-caller.md)). `check-config` and a
+settings save require GitHub's topic grammar: 1 to 50 lowercase letters, digits
+and hyphens. A daemon booting on another value warns, and the search sends it as
+text.
+
 faber flags two mismatches:
 
 - a repository granted but not opted in: "remove it from the token"

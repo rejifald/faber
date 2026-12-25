@@ -834,6 +834,10 @@ async fn cli() -> anyhow::Result<()> {
                     text,
                 });
             }
+            // Warned, never refused: `check-config` and a settings save refuse it.
+            if let Some(problem) = faber::config::topic_problem(&boot.topic) {
+                tracing::warn!("{problem}");
+            }
             // `[registry_auth]` is held: validation refuses it on, and a daemon
             // that boots with it on mounts nothing, so this warning and the
             // banner are all it does. Warned, never refused (AGENTS.md).

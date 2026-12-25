@@ -2200,13 +2200,15 @@ impl Github {
         owner: &str,
         topic: &str,
     ) -> Result<Vec<String>, GithubError> {
+        // Both are text in the `q` parameter, so neither may end it or add one.
+        let (owner_q, topic_q) = (escape_ref(owner), escape_ref(topic));
         let mut out: Vec<String> = Vec::new();
         let mut total = None;
         for n in 1..=SEARCH_PAGES {
             let page: SearchPage = self
                 .get(
                     &format!(
-                        "search/repositories?q=user:{owner}+topic:{topic}\
+                        "search/repositories?q=user:{owner_q}+topic:{topic_q}\
                          &per_page={SEARCH_PAGE_SIZE}&page={n}"
                     ),
                     None,
@@ -3907,6 +3909,24 @@ mod tests {
         let gh = Github::at(format!("http://{addr}"));
         assert_eq!(gh.run_jobs("owner/demo", 7).await.expect("jobs").len(), 4);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Whatever the owner and topic hold, the search has one `q`, and they are
+    /// text inside it.
+    #[tokio::test]
+    async fn the_topic_search_sends_the_topic_as_text() {
+        let (addr, seen) = spawn_scripted_api(vec![(200, search_body(0, false, 0..0))]).await;
+        let gh = Github::at(format!("http://{addr}"));
+        gh.repos_with_topic("own&er", "x&q=user:other+y#z %20")
+            .await
+            .expect("answer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /search/repositories?q=user:own%26er\
+                 +topic:x%26q%3Duser%3Aother%2By%23z%20%2520&per_page=100&page=1"
+            ]
+        );
     }
 
     /// A whole answer comes back whole, one page or several.
