@@ -117,13 +117,13 @@ final class VMDialer: GuestDialer, @unchecked Sendable {
 /// poll(2) rather than socket timeouts, so any descriptor the framework hands over works.
 func readReply(_ fd: Int32, max: Int, milliseconds: Int, stopAtLF: Bool) -> [UInt8] {
     var out: [UInt8] = []
-    let deadline = Date().addingTimeInterval(Double(milliseconds) / 1000)
+    let deadline = MonotonicTime.now() + Double(milliseconds) / 1000
     var chunk = [UInt8](repeating: 0, count: max + 1)
     while out.count <= max {
-        let left = Int(deadline.timeIntervalSinceNow * 1000)
+        let left = millisecondsLeft(deadline)
         guard left > 0 else { break }
         var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        let r = poll(&p, 1, Int32(left))
+        let r = poll(&p, 1, left)
         if r < 0, errno == EINTR { continue }
         guard r > 0 else { break }
         let room = max + 1 - out.count

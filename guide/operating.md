@@ -619,23 +619,6 @@ then the share charges the larger of the old and the new size.
 
 ## Updating
 
-### Until releases install
-
-No faber release can install yet. The release check compiled into faber does not yet
-name the repository releases will come from, so it refuses every one
-([ADR-0031](../docs/adrs/0031-releases-are-signed-by-github-from-a-fresh-public-repository.md)).
-`faber provenance-policy` prints that policy and says when it refuses everything.
-
-Until then you update a Mac by hand, from source.
-[guide/manual-update.md](manual-update.md) is the procedure: build `main` in a worktree
-of its own, check your config against the new binary, drain, and run `sudo faber setup`
-from the new build. Setup drains the running daemon again before it swaps anything, and
-puts the previous daemon back if the new one fails to start. On a Mac set up with
-`sudo faber setup`, `deploy/update-from-source.sh` runs the whole procedure in one go,
-from the build to the checks afterwards.
-
-### Once releases install
-
 A Mac that opts in follows releases on its own
 ([ADR-0006](../docs/adrs/0006-fleet-autoupdate.md)):
 
@@ -659,8 +642,11 @@ new one, it:
    compiled into faber. No setting skips this. Then every asset must match
    `SHA256SUMS`, and the binary must report the release's version.
 3. **Checks your config** with the new binary before it swaps anything.
-4. **Waits for an idle moment.** After `[update] escalate_after_secs` (6 hours unless
-   set) it stops claiming and drains instead.
+4. **Waits until it can swap without cutting off a job.** That is when no job is
+   running, or when the new daemon can take over every running one
+   ([ADR-0011](../docs/adrs/0011-adopt-in-flight-work-across-restarts.md)). If neither
+   happens within `[update] escalate_after_secs` (6 hours unless set), it stops claiming
+   and drains instead.
 5. **Swaps, and watches the next boot.** A version that crash-loops on boot is rolled
    back, and never tried again on this Mac.
 
@@ -682,6 +668,29 @@ The menu-bar app and the CLI copy follow on their own terms
   daemon is newer, every `faber` command prints one line saying so.
   `sudo faber upgrade-cli` copies the daemon's binary, checks the copy against its
   signed release, and asks before installing it. `sudo faber setup` runs it first.
+
+### A Mac on a build older than v0.4.0
+
+v0.4.0 is the first release from this repository. An older build may refuse every
+release, because the check compiled into it names no repository to trust
+([ADR-0031](../docs/adrs/0031-releases-are-signed-by-github-from-a-fresh-public-repository.md)).
+`faber provenance-policy` prints that policy and says when it refuses everything.
+
+Install the latest release on such a Mac by hand, once. [install.md](install.md) steps 1
+and 2 download it, check that GitHub signed it, and run `sudo … setup` from it, which
+shows its plan and asks before it changes anything. Then turn updates on as above, if
+they aren't already.
+
+### Running a build of `main`
+
+To run what hasn't been released yet, update the Mac by hand, from source.
+[guide/manual-update.md](manual-update.md) is the procedure: build `main` in a worktree
+of its own, stamped with the last release's version so that a follower doesn't replace
+it with that release, check your config against the new binary, drain, and run
+`sudo faber setup` from the new build. Setup drains the running daemon again before it
+swaps the daemon, and puts the previous one back if the new one fails to start. On a Mac
+set up with `sudo faber setup`, `deploy/update-from-source.sh` runs the whole procedure
+in one go, from the build to the checks afterwards.
 
 ## When something goes wrong
 

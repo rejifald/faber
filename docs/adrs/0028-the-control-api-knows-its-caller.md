@@ -159,6 +159,11 @@ its narrowing direction stays one call.
   pull-request job can seed what a later push job, which has secrets, reads.
   The command is `sudo faber config set profile.<name>.cache_volume true`;
   turning it off is routine.
+- `[gate] job_start_search_secs` or `job_start_deadline_secs` lowered
+  ([ADR-0059](0059-the-gate-runs-again-when-a-job-starts.md) §2; added
+  2026-12-24). With less time to find and judge a job, more jobs end at the
+  hook's deadline outcome, which on a private repository under `record` runs
+  them unverified. Raising either is routine.
 - A macos-vm profile's `image` and `tools` stay routine: the VM is the
   boundary.
 
