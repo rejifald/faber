@@ -1092,8 +1092,8 @@ mod tests {
             let mut directory = three_accounts(session, half);
             let found = probe_faber_accounts(Os::MacOs, &mut directory).expect("probed");
             let uids = &found.untrusted.uids;
-            assert!(uids.contains(&451) && uids.contains(&452), "{uids:?}");
-            assert_eq!(uids.contains(&600), session, "{uids:?}");
+            assert!(uids.contains(&451) && uids.contains(&452));
+            assert_eq!(uids.contains(&600), session);
             assert_eq!(found.untrusted.gids.contains(&20), session);
             let names: Vec<&str> = found.users.iter().map(|u| u.name.as_str()).collect();
             assert_eq!(names, [FABER_ACCOUNT, FABER_VM_ACCOUNT]);

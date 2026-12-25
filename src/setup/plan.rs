@@ -3879,11 +3879,8 @@ pub(crate) mod tests {
             assert!(exe::verdict(&chain, &with).is_err());
         }
         let why = exe::verdict(&dir(501, 0o775), &with).unwrap_err();
-        assert!(
-            why.contains("group-writable") && why.contains("_faber_mac"),
-            "{why}"
-        );
-        assert!(why.contains("chmod g-w"), "{why}");
+        assert!(why.contains("group-writable") && why.contains("_faber_mac"));
+        assert!(why.contains("chmod g-w"));
     }
 
     /// Root never runs a binary the operator group can write: `_faber` is in
