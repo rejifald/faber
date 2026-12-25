@@ -834,7 +834,7 @@ async fn cli() -> anyhow::Result<()> {
                     text,
                 });
             }
-            // Warned, never refused: `check-config` and a settings save refuse it.
+            // Warned, never refused: only a save that sets such a topic is.
             if let Some(problem) = faber::config::topic_problem(&boot.topic) {
                 tracing::warn!("{problem}");
             }
@@ -1668,6 +1668,7 @@ fn check_config(
             }
             if errors.is_empty() {
                 let mut warnings = Vec::new();
+                warnings.extend(faber::config::topic_problem(&cfg.topic));
                 warnings.extend(faber::config::recreatable_ignored_warning(&cfg.host));
                 // ADR-0051: a layout key this host has nothing for.
                 warnings.extend(faber::config::vm_layout_warnings(

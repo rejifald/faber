@@ -265,10 +265,11 @@ defence and save only clicks. A real need comes back as an ADR of its own.
 
 Which topic it is can be set (note, 2026-12-25). Changing it changes which
 repositories are served, so it takes `sudo`
-([ADR-0028](0028-the-control-api-knows-its-caller.md)). `check-config` and a
-settings save require GitHub's topic grammar: 1 to 50 lowercase letters, digits
-and hyphens. A daemon booting on another value warns, and the search sends it as
-text.
+([ADR-0028](0028-the-control-api-knows-its-caller.md)). A change has to meet
+GitHub's topic grammar: 1 to 50 lowercase letters, digits and hyphens. A host that
+already runs on another value keeps it; boot and `check-config` warn. The search
+percent-encodes the topic, so it cannot add a parameter to the request, and a
+qualifier once written into it with `+` no longer works.
 
 faber flags two mismatches:
 

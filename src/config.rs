@@ -3542,7 +3542,9 @@ pub(crate) fn topic_ok(topic: &str) -> bool {
 }
 
 /// Why `topic` is not a GitHub topic, or `None` when it is one. A blank one is
-/// left to [`FileConfig::validate_structural`], which refuses it.
+/// left to [`FileConfig::validate_structural`], which refuses it. A save that
+/// changes the topic is refused over it; boot and `check-config` warn, since a
+/// host that already runs on such a topic must still be able to save and update.
 pub fn topic_problem(topic: &str) -> Option<String> {
     (!topic.trim().is_empty() && !topic_ok(topic)).then(|| {
         format!(
@@ -4126,11 +4128,6 @@ impl FileConfig {
         // (issue #191).
         if let Some(problem) = crate::docker::password_env_problem(&self.registry_auth.password_env)
         {
-            errs.push(problem);
-        }
-        // Policy, not structure: an odd topic still starts (boot only warns),
-        // and an update must not be held back over it.
-        if let Some(problem) = topic_problem(&self.topic) {
             errs.push(problem);
         }
         // Policy, not structure: the daemon boots on the new key alone.
@@ -6219,20 +6216,14 @@ mod tests {
         assert!(cfg.into_profiles("2.330.0").is_ok());
     }
 
-    /// A topic outside GitHub's grammar is refused where a human is looking,
-    /// and never by the check that decides whether a release starts.
+    /// A topic outside GitHub's grammar is a problem of its own, not one of the
+    /// config's: a host that runs on one can still save something else.
     #[test]
-    fn a_topic_outside_githubs_grammar_is_policy_not_structure() {
+    fn a_topic_outside_githubs_grammar_is_told_apart() {
         let mut cfg = FileConfig::default();
-        let structural = cfg.validate_structural();
-        let refused = |cfg: &FileConfig| {
-            cfg.validate()
-                .iter()
-                .any(|e| e.contains("is not a GitHub topic"))
-        };
+        let valid = cfg.validate();
         for good in ["faber", "my-ci-2", &"a".repeat(50)] {
-            cfg.topic = good.to_string();
-            assert!(!refused(&cfg), "{good:?}");
+            assert_eq!(topic_problem(good), None, "{good:?}");
         }
         for odd in [
             "Faber",
@@ -6245,9 +6236,8 @@ mod tests {
             &"a".repeat(51),
         ] {
             cfg.topic = odd.to_string();
-            assert!(refused(&cfg), "{odd:?}");
             assert!(topic_problem(odd).is_some(), "{odd:?}");
-            assert_eq!(cfg.validate_structural(), structural, "{odd:?}");
+            assert_eq!(cfg.validate(), valid, "{odd:?}");
         }
     }
 
