@@ -822,6 +822,9 @@ const UNREACHED_GAP: Duration = Duration::from_secs(600);
 /// ([`scan_overrun`]). No limit can ever choose such an entry. One complete scan
 /// that reads everything ends the count. A scan that failed for another reason, or
 /// of a mounted volume, whose files may change mid-walk, says nothing either way.
+/// The mount is asked about after a scan that found something, and from the second
+/// such scan on before it as well, so a job that ended while a scan ran does not
+/// count against its volume more than once ([`scan_noting`]).
 #[derive(Debug, Default)]
 pub struct Unreached {
     volumes: BTreeMap<String, Strikes>,
@@ -935,12 +938,30 @@ fn scan_overrun(err: &str) -> bool {
         || err.contains("exit status: 137")
 }
 
-/// Note in `unreached` what one scan says about whether `volume` can be bounded by
-/// its entries.
+/// Scan `volume`, and note in `unreached` what the scan says about whether the
+/// volume can be bounded by its entries.
+///
+/// A volume already in `unreached` is checked for a mount before the scan too: a job
+/// that ended mid-scan may have been changing files under it. A volume that reads
+/// clean costs no mount check at all.
+async fn scan_noting(
+    docker: &impl CacheDocker,
+    volume: &str,
+    unreached: &mut Unreached,
+) -> anyhow::Result<Scan> {
+    let mounted_before =
+        unreached.volumes.contains_key(volume) && volume_in_use(docker, volume).await;
+    let scanned = scan_volume(docker, volume).await;
+    note_reach(docker, volume, &scanned, mounted_before, unreached).await;
+    scanned
+}
+
+/// [`scan_noting`]'s judgement of one scan.
 async fn note_reach(
     docker: &impl CacheDocker,
     volume: &str,
     scanned: &anyhow::Result<Scan>,
+    mounted_before: bool,
     unreached: &mut Unreached,
 ) {
     let reachable = match scanned {
@@ -952,7 +973,7 @@ async fn note_reach(
         Err(e) if scan_overrun(&e.to_string()) => 0,
         Err(_) => return,
     };
-    if !volume_in_use(docker, volume).await {
+    if !mounted_before && !volume_in_use(docker, volume).await {
         unreached.count(volume, reachable, Instant::now());
     }
 }
@@ -1279,9 +1300,7 @@ async fn trim_plan_on(
     let targets = docker.targets(served).await;
     unreached.keep_only(&targets);
     for volume in targets {
-        let scanned = scan_volume(docker, &volume).await;
-        note_reach(docker, &volume, &scanned, unreached).await;
-        let scan = match scanned {
+        let scan = match scan_noting(docker, &volume, unreached).await {
             Ok(scan) => scan,
             Err(e) => {
                 warn!("cache: {volume}: {e}");
@@ -1370,9 +1389,7 @@ async fn relieve_on(
     let targets = docker.targets(served).await;
     unreached.keep_only(&targets);
     for volume in targets {
-        let scanned = scan_volume(docker, &volume).await;
-        note_reach(docker, &volume, &scanned, unreached).await;
-        match scanned {
+        match scan_noting(docker, &volume, unreached).await {
             Ok(scan) => {
                 if volume_in_use(docker, &volume).await {
                     continue;
@@ -2954,6 +2971,20 @@ mod tests {
         assert!(unreached.fault_note().is_none());
     }
 
+    /// A job that was there when the scan began and gone when it ended was changing
+    /// files under the walk just the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_ends_during_the_scan_does_not_count_against_its_volume() {
+        // Checks alternate from the second pass on: before the scan, after it.
+        let docker = FakeDocker::new(vec![(VOL, odd_volume(host_now()))], |_, nth| {
+            Ok(nth % 2 == 1)
+        });
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES * 3).await;
+        assert!(unreached.due().is_empty(), "only the first scan counted");
+        assert!(unreached.fault_note().is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_a_scan_that_failed_by_its_size_counts() {
         let mut docker = FakeDocker::new(vec![(VOL, odd_volume(host_now()))], |_, _| Ok(false));
@@ -3044,12 +3075,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_whole_volume_goes_only_unmounted_and_a_refusal_means_not_now() {
         let now = host_now();
-        // Unmounted for every scan, mounted by the check right before the removal.
+        // Unmounted for every scan (one check for the first, two for each after it),
+        // mounted by the check right before the removal.
         let docker = FakeDocker::new(vec![(VOL, odd_volume(now))], |_, nth| {
-            Ok(nth >= UNREACHED_PASSES as usize)
+            Ok(nth >= 2 * UNREACHED_PASSES as usize - 1)
         });
         let mut unreached = Unreached::default();
         passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+        assert_eq!(unreached.due(), vec![VOL]);
         assert!(!remove_unreached_on(&docker, &mut unreached, VOL, "why").await);
         assert!(!docker.calls().contains(&Call::Remove(VOL.to_string())));
 

@@ -3625,6 +3625,11 @@ pub(crate) enum CacheRemoval {
 /// The label is read again here, right before the removal: a volume without
 /// `org.faber.kind=cache` is never removed, whatever its name. No `-f`, as in
 /// [`remove_repo_cache_volumes`].
+///
+/// The volume is made again at once, empty and with its labels. A job creates its
+/// cache volume early and mounts it only once its network, dind and services are up,
+/// so one can be between the two here; `docker run` would then make the volume
+/// itself, without labels, and faber could never find it by label again.
 pub(crate) async fn remove_cache_volume(name: &str) -> anyhow::Result<CacheRemoval> {
     let labelled = volume_names(
         docker_lines(&labelled_cache_ls_args(), CLI_TIMEOUT).await?,
@@ -3633,11 +3638,33 @@ pub(crate) async fn remove_cache_volume(name: &str) -> anyhow::Result<CacheRemov
     if !labelled.iter().any(|n| n == name) {
         return Ok(CacheRemoval::Unlabelled);
     }
+    let labels = docker_lines(
+        &["volume", "inspect", "-f", "{{json .Labels}}", name],
+        CLI_TIMEOUT,
+    )
+    .await?;
+    let marks = own_marks(&labels.concat());
     match docker_rm(&["volume", "rm", name]).await {
-        Ok(_) => Ok(CacheRemoval::Removed),
+        Ok(_) => {
+            if let Err(e) = docker_ok(&volume_create_args(name, &marks), LAUNCH_TIMEOUT).await {
+                warn!("cache: {name}: removed, and not made again: {e} — the next job makes it");
+            }
+            Ok(CacheRemoval::Removed)
+        }
         Err(e) if volume_in_use(&e.to_string()) => Ok(CacheRemoval::InUse),
         Err(e) => Err(e),
     }
+}
+
+/// faber's own labels among `labels`, a volume's as Docker prints them in JSON, as
+/// [`volume_create_args`] takes them. Pure.
+fn own_marks(labels: &str) -> Vec<String> {
+    let labels: BTreeMap<String, String> = serde_json::from_str(labels.trim()).unwrap_or_default();
+    labels
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("org.faber."))
+        .flat_map(|(key, value)| ["--label".to_string(), format!("{key}={value}")])
+        .collect()
 }
 
 /// Every cache volume faber labelled, of any repo.
@@ -7429,6 +7456,25 @@ mod tests {
         );
         assert_eq!(sizes, HashMap::from([("a".to_string(), 2 * 1024 * 1024)]));
         assert!(cache_sizes_from("not json").is_empty());
+    }
+
+    /// A cache volume made again after its removal carries the labels it had, and
+    /// only faber's.
+    #[test]
+    fn a_volume_made_again_keeps_fabers_labels() {
+        let made = marks(KIND_CACHE, "owner/demo", "42-1000");
+        let mut labels: BTreeMap<&str, &str> =
+            made.iter().filter_map(|m| m.split_once('=')).collect();
+        labels.insert("com.example.other", "x");
+        let again = own_marks(&serde_json::to_string(&labels).unwrap());
+        let sorted = |marks: &[String]| {
+            let mut kv: Vec<String> = marks.iter().filter(|m| *m != "--label").cloned().collect();
+            kv.sort();
+            kv
+        };
+        assert_eq!(sorted(&again), sorted(&made));
+        assert_eq!(again.len(), made.len());
+        assert!(own_marks("null").is_empty());
     }
 
     #[test]

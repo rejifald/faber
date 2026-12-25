@@ -342,8 +342,10 @@ fill the volume while Docker jobs were frozen for it.
 
 **What stays.** No new key. With `disk_admission_floor_gib` unstated or `0`, nothing
 is stopped or frozen. The loop now also runs on a host with macOS VM profiles and no
-Docker profile, and still decides on a macOS job while Docker does not answer. A
-macOS VM taken over at boot with no claim faber can rebuild is not weighed: nothing
+Docker profile, and still decides on a macOS job while Docker does not answer. When
+Docker answers and one listing of its jobs fails, a macOS job is stopped only if it is
+newer than every running Docker job: a newer Docker job is frozen first, on a later tick,
+since a freeze can be undone and a stop cannot. A macOS VM taken over at boot with no claim faber can rebuild is not weighed: nothing
 says which repo's job it is.
 
 ## Addendum (2026-12-25): a cache volume stays bounded whatever its entries look like
@@ -366,7 +368,9 @@ then came out of every other repository's jobs. Three changes:
   - **Three scans in a row** say so, counted at least 10 minutes apart, the last one in
     the pass that removes it. One scan that reads everything ends the count, and so does a
     restart of faber. A scan of a mounted volume does not count, nor one that failed for
-    another reason, such as an image whose tools do not work.
+    another reason, such as an image whose tools do not work. The mount is checked after
+    the scan, and from the second such scan on before it too, so a job that ends while a
+    scan runs costs its volume one count at most.
   - **A limit asks for it.** Either Docker's own size of the volume is over
     `cache_max_gib` while the entries within reach are not, or free space is still under
     `disk_floor_gib` after everything else the pressure pass does. In the second case the
@@ -377,7 +381,8 @@ then came out of every other repository's jobs. Three changes:
   - **Nothing mounts it.** Admission is paused, the settle wait has passed, and the mount
     is checked again right before the removal. The removal is not forced, so Docker
     refuses it while any container, even a stopped one, refers to the volume. faber takes
-    that as "not now".
+    that as "not now". The volume is made again at once, empty and with its labels, since a
+    job may have created it already and not mounted it yet.
 
 The volume is rebuildable: ADR-0005 already lets it be removed at any time, and the next
 job starts it empty. The `host` `disk` fault that a fruitless pass raises names the

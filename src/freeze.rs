@@ -402,6 +402,25 @@ impl Ctx {
         }
     }
 
+    /// [`Self::decide`] when Docker did not list its jobs, so none can be moved. A
+    /// macOS VM job newer than every Docker job still running is stopped all the
+    /// same. One that is not waits for a tick that can freeze the newer job first: a
+    /// freeze can be undone, and a stop cannot.
+    fn decide_unlisted(&self, claims: &[Admitted]) -> Option<Action> {
+        if let Ctx::Disk { vm: Some(vm), .. } = self {
+            let newer = |c: &Admitted| {
+                let admitted_ms = faber_mint_ts(&c.runner).unwrap_or(c.started_ms);
+                !c.job_over
+                    && c.frozen.lock().unwrap().is_none()
+                    && (admitted_ms, c.job_id) > (vm.admitted_ms, vm.job_id)
+            };
+            if claims.iter().any(newer) {
+                return None;
+            }
+        }
+        self.decide(&[])
+    }
+
     /// Why a freeze (`freezing`) or a thaw happened.
     fn cause(&self, freezing: bool) -> String {
         match *self {
@@ -1044,7 +1063,7 @@ async fn tick<E: Engine>(
         Ok(found) => found,
         Err(e) => {
             debug!("critical floor: listing job containers: {e} — no Docker job moves this tick");
-            return ctx.decide(&[]);
+            return ctx.decide_unlisted(&claims);
         }
     };
     let now = now_ms();
@@ -2362,6 +2381,8 @@ mod tests {
         /// `(kind, claim, pause)`, in the order the loop moved them.
         moves: Mutex<Vec<(String, String, bool)>>,
         lists: AtomicUsize,
+        /// Docker answers, but not with a listing.
+        list_fails: bool,
     }
 
     impl Fake {
@@ -2386,6 +2407,7 @@ mod tests {
                 containers: Mutex::new(containers),
                 moves: Mutex::default(),
                 lists: AtomicUsize::new(0),
+                list_fails: false,
             }
         }
     }
@@ -2401,6 +2423,7 @@ mod tests {
 
         async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
             self.lists.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.list_fails, "docker ps timed out");
             Ok(self.containers.lock().unwrap().clone())
         }
 
@@ -2641,6 +2664,29 @@ mod tests {
         };
         let stopped = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
         assert_eq!(stopped, Some(Action::Stop(9)));
+    }
+
+    /// One listing that fails must not cost a macOS job for good while a newer Docker
+    /// job, which a freeze would only hold, is running.
+    #[tokio::test]
+    async fn a_listing_that_fails_stops_only_a_macos_job_newer_than_every_docker_job() {
+        for (docker_jobs, stopped) in [
+            // Admitted at 1000 and 2000, before macOS job 9 at 5000.
+            (Claims::new(&[1, 2]), Some(Action::Stop(9))),
+            // Job 3 was admitted after it.
+            (Claims(vec![(3, 6000, Arc::default())]), None),
+        ] {
+            let (fake, vms, orch, _tmp) = mixed_host(GIB);
+            let fake = Fake {
+                claims: docker_jobs,
+                list_fails: true,
+                ..fake
+            };
+            let (book, mut failures) = (Book::default(), Failures::default());
+            let step = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+            assert_eq!(step, stopped);
+            assert_eq!(vms.stoppable("9-5000"), stopped.is_none());
+        }
     }
 
     #[tokio::test]
