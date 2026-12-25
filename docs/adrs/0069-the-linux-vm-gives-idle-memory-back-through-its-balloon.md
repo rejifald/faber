@@ -1,7 +1,7 @@
 ---
 title: The Linux VM gives idle memory back through its balloon
 type: adr
-status: proposed
+status: accepted
 date: 2026-11-29
 owner: rejifald
 ---
@@ -10,10 +10,17 @@ owner: rejifald
 
 ## Status
 
-proposed (2026-11-29), for
-[rejifald/faber#38](https://github.com/rejifald/faber/issues/38). Nothing is decided. The
-owner chooses among the options in *Decisions for the owner*; the rest of this ADR is the
-design those choices plug into, and it is open to change with them.
+accepted (2026-12-25), for
+[rejifald/faber#38](https://github.com/rejifald/faber/issues/38). Proposed on 2026-11-29
+with three choices left open. The owner settled them on 2026-12-25, in their simplest form:
+
+- the guest keeps a **fixed floor** of memory while the balloon is inflated, and the balloon
+  is emptied **in full** for each job (*Decisions taken*, B);
+- it **ships off** behind a config key, which also has an observe-only value (C);
+- the guest kernel **keeps zeroing memory** as it does today: no `init_on_alloc=0` (A).
+
+Nothing is built yet. The *Validation* rows are still to be measured, before the key is
+turned on anywhere.
 
 Every statement below about faber's code was checked against `main` at
 `21fcc2a6ebeeeb6e5e9eaacc9a8e3481cada3356`.
@@ -23,8 +30,8 @@ It qualifies the finding in
 not return memory", and *Alternatives*, "Drive the balloon"), and proposes the rule that
 ADR-0065 §3 names but leaves unspecified, returning idle memory. It builds on
 [ADR-0021](0021-the-machine-share-is-declared-not-left-over.md) and
-[ADR-0026](0026-job-code-runs-only-inside-vms-faber-owns.md). Like ADR-0065, it is a
-proposal, and either can be accepted without the other (§6).
+[ADR-0026](0026-job-code-runs-only-inside-vms-faber-owns.md). ADR-0065 is still proposed, and
+this ADR does not depend on it (§6).
 
 ## Context
 
@@ -145,16 +152,16 @@ sizes:
 
 - **Empty** (the VM's full `memory_mib`) while any Docker job runs, and from the moment a
   claim is about to be admitted.
-- **Inflated** (the guest left a floor, *Decision B*) once the VM has had no busy Docker
-  runner for a short wait, a named constant tuned before any default is chosen.
+- **Inflated** (the guest left a fixed floor) once the VM has had no busy Docker runner for a
+  short wait. Both are named constants, tuned before any default is chosen.
 
 When it inflates:
 
 - **After the last job leaves, promptly.** The test shows the order matters: a balloon that
   fills while the jobs' pages are still resident returns them at the Mac's next reclaim; one
-  that fills after the Mac has paged them out pages them all back in first (unless the guest
-  runs `init_on_alloc=0`, *Decision A*). So the wait is short, of the order of a minute, and
-  the inflate does not wait for pressure.
+  that fills after the Mac has paged them out pages them all back in first, because the guest
+  kernel zeroes each page it hands over (*Decisions taken*, A). So the wait is short, of the
+  order of a minute, and the inflate does not wait for pressure.
 - **Never under a running job.** No inflate while a Docker runner is busy. A job is never
   squeezed by the balloon mid-run, so Gate 2, the memory freeze and the job's own cap see
   the VM they were planned on.
@@ -208,9 +215,9 @@ extras beside it where the key is on. What changes is what that job costs the Ma
 
 - **Today** the floor's job starts in a VM whose whole size the Mac already holds,
   compressed or swapped, and pages back in as the guest reuses it.
-- **With the balloon** the idle VM has given most of that back, and the floor's job takes
-  back what the deflate returns. How much that is depends on the deflate target (*Decision
-  B*): the whole VM, or about the job's own reservation.
+- **With the balloon** the idle VM has given most of that back. The deflate for the floor's
+  job empties the balloon, so over the job's life the guest can take back the whole VM's
+  worth, as it reuses its pages.
 
 Inflating is not a reaction to pressure. It happens at every idle moment, pressure or not,
 because the cheapest moment to give memory back is right after the jobs leave (§1), and an
@@ -251,7 +258,7 @@ balloon pages back, but never more memory than the VM's configured size.
 
 ### 6. With and without ADR-0065
 
-Both are proposed, and they do different things:
+ADR-0065 is proposed, and the two do different things:
 
 - **ADR-0065 moves the VM's size** by restarting it, and its step back drains running jobs
   when the machine needs memory now.
@@ -259,93 +266,93 @@ Both are proposed, and they do different things:
   It is the rule ADR-0065 §3 names and leaves out ("Returning idle memory is a separate
   rule").
 
-If both are accepted, the balloon works inside whatever size ADR-0065 last chose, and
+If ADR-0065 is accepted too, the balloon works inside whatever size ADR-0065 last chose, and
 ADR-0065's footprint reading (§5, `usage`) sees what the balloon returned without any
 change to its arithmetic. ADR-0065 §3's floor case, a VM already at `memory_mib` under
 pressure, is where this ADR adds the most: there ADR-0065 does nothing, and an idle VM
 here still gives back all but its floor. ADR-0065's *Alternatives* line rejecting the
 balloon would then gain a status note pointing here.
 
-If only this ADR is accepted, the VM keeps its declared size (ADR-0021), and the balloon
+Until then, the VM keeps its declared size (ADR-0021), and the balloon
 is the only way an idle VM's memory comes back short of the idle stop
 ([rejifald/faber#39](https://github.com/rejifald/faber/issues/39)).
 
-## Decisions for the owner
+## Decisions taken
 
-None of these is decided. Each lists its options and what each costs.
+The owner took these on 2026-12-25. Each names what was turned down, and what
+that would have cost.
 
-### A. Does the guest kernel run `init_on_alloc=0`?
+### A. The guest kernel keeps `init_on_alloc` on
 
-This is a security trade-off.
+Nothing about the guest changes: Debian's default stays, and its kernel zeroes memory as it
+allocates it. It is the safer choice and the slightly slower one. The balloon helps only if it
+fills while the jobs' pages are still resident, and the footprint then falls at the Mac's next
+reclaim, not at once. A VM that idles long enough to be paged out before the inflate pays a
+page-in of everything the balloon takes. §1's short wait is load-bearing.
 
-1. **Keep Debian's default (`init_on_alloc` on).** Nothing about the guest changes.
-   The balloon helps only if it fills while the jobs' pages are still resident, and the
-   footprint then falls at the Mac's next reclaim, not at once. A VM that idles long enough
-   to be paged out before the inflate pays a page-in of everything the balloon takes. §1's
-   short wait is load-bearing.
-2. **`init_on_alloc=0` on the guest's kernel command line.** The footprint falls at once,
-   with no page-in, whenever the balloon fills. The cost:
-   - The guest's kernel stops zeroing its own allocations. That default exists so a kernel
-     bug that hands out uninitialised memory leaks zeros instead of earlier contents. The
-     Linux VM is one kernel shared by every Docker job of every repository it serves
-     (ADR-0026), so such a leak could carry one job's data, a token for example, to
-     another job. Pages given to user space are still zeroed.
-   - It changes the guest image (`launcher/linux/`, part of `PROVISION_DIGEST` in
-     `src/setup/linux_image.rs`), so setup shows the image out of date. The engine's bundle
-     is never recreated by faber (AGENTS.md), so a host already running gets the new
-     command line only by an operator step that moves it to a new bundle.
-3. **`init_on_alloc=0` with `init_on_free=1`.** Freed pages are zeroed instead, which keeps
-   most of the protection against stale contents. Not measured together. Alone,
-   `init_on_free=1` held the footprint at the full VM from boot, and whether the pair still
-   lets the balloon lower the footprint is unknown. It would need its own validation row.
+Turned down:
 
-### B. Inflate and deflate targets
+- **`init_on_alloc=0` on the guest's kernel command line.** The footprint would fall at once,
+  with no page-in, whenever the balloon fills. But the guest's kernel would stop zeroing its
+  own allocations. That default exists so a kernel bug that hands out uninitialised memory
+  leaks zeros instead of earlier contents. The Linux VM is one kernel shared by every Docker
+  job of every repository it serves (ADR-0026), so such a leak could carry one job's data, a
+  token for example, to another job. It would also change the guest image, which a host already
+  running gets only by an operator step that moves it to a new bundle.
+- **`init_on_alloc=0` with `init_on_free=1`.** Freed pages would be zeroed instead, which keeps
+  most of the protection against stale contents. Not measured together. Alone, `init_on_free=1`
+  held the footprint at the full VM from boot.
 
-1. **A fixed guest floor**, for example 1 GiB as in the test, or a named constant. Simple
-   and predictable. Too low for a VM whose co-tenants (shared services, ADR-0046; mirrors,
-   ADR-0035 and ADR-0047) need more while idle, which `DEFLATE_ON_OOM` then corrects by
-   taking pages back under the guest's own pressure.
-2. **A learned floor**: the co-tenant reserve in force (ADR-0021 §3) plus Docker's own
-   overhead and a margin. It follows the host, but it inherits the reserve's 24-hour peak,
-   so it returns less on a host whose co-tenants were busy once that day.
-3. **Deflate fully on admission** (the design above). Every admitted job sees the VM it was
-   planned on. Under a machine hold, the floor's job takes back the whole VM's worth of the
-   Mac's memory over the job's life, as the guest reuses its pages.
-4. **Deflate by about what the job needs**: Gate 1's debit for its class plus Gate 2's
-   headroom, deflating further for each job admitted after it. The floor's job costs the
-   Mac about its own reservation. More moving parts: Gate 2 then plans against a partly
-   inflated VM, and a job that outgrows its debit leans on `DEFLATE_ON_OOM`.
+### B. A fixed floor, and a full deflate for each job
 
-Smaller VMs, a cold page cache after every idle spell (image layers, checkouts read again
-from disk), and more deflates per hour are the cost of a lower floor. The *Validation* rows
-say how large each is.
+- **Inflate** leaves the guest a fixed floor, a named constant. The test used 1 GiB, and the
+  *Validation* rows tune it before the key is turned on anywhere. It is too low for a VM whose
+  co-tenants (shared services, ADR-0046; mirrors, ADR-0035 and ADR-0047) need more while idle.
+  `DEFLATE_ON_OOM` then corrects it, by taking pages back under the guest's own pressure.
+- **Deflate** empties the balloon on admission. Every admitted job sees the VM it was planned
+  on. Under a machine hold, the floor's job can take back the whole VM's worth of the Mac's
+  memory over the job's life, as the guest reuses its pages.
 
-### C. Does it ship off, behind a key?
+Turned down:
 
-AGENTS.md: a new behaviour ships off, and an absent key keeps today's behaviour.
+- **A learned floor**: the co-tenant reserve in force (ADR-0021 §3) plus Docker's own overhead
+  and a margin. It follows the host, but it inherits the reserve's 24-hour peak, so it returns
+  less on a host whose co-tenants were busy once that day.
+- **Deflate by about what the job needs**: Gate 1's debit for its class plus Gate 2's headroom,
+  deflating further for each job admitted after it. The floor's job would cost the Mac about
+  its own reservation. But Gate 2 would plan against a partly inflated VM, and a job that
+  outgrows its debit would lean on `DEFLATE_ON_OOM`.
 
-1. **Off behind a key, absent meaning off.** For example `[linux_vm] balloon = "off"`
-   (absent), `"observe"` or `"on"`. A host turns it on by choice, and flipping the default
-   is a later, release-noted change. The cost is a host that never turns it on gains
-   nothing, and the builder host has to be turned on by hand.
-2. **Off behind a key, with an `"observe"` value** that computes §1's decisions and logs
-   them ("would inflate to 1 GiB: no busy runner for 60 s") without touching the balloon.
-   It measures how often idle moments come and how long they last on a host. It cannot
-   measure what the balloon returns, which only acting shows.
-3. **On by default.** Every host gains at once, unattended, through the release channel
-   (ADR-0006). It goes against the AGENTS.md rule, and a defect in deflate timing would
-   park jobs on hosts nobody is watching. Listed for completeness.
+### C. It ships off, behind a key with an observe-only value
 
-Whatever is chosen, `faber check-config` and the settings save reject a value they do not
-know, and a daemon that boots with one warns and keeps the balloon empty.
+One key with three values, for example `[linux_vm] balloon`:
+
+- **`"off"`, and an absent key:** today's behaviour. The balloon stays empty.
+- **`"observe"`:** faber computes §1's decisions and logs them ("would inflate to 1 GiB: no
+  busy runner for 60 s") without touching the balloon. It measures how often idle moments come
+  and how long they last on a host. It cannot measure what the balloon returns, which only
+  acting shows.
+- **`"on"`:** faber drives the balloon.
+
+A host turns it on by choice, and flipping the default is a later, release-noted change. The
+cost is that a host that never turns it on gains nothing. `faber check-config` and the settings
+save reject a value they do not know, and a daemon that boots with one warns and keeps the
+balloon empty.
+
+Turned down:
+
+- **On by default.** Every host would gain at once, unattended, through the release channel
+  (ADR-0006). It goes against AGENTS.md's rule that new behaviour ships off, and a defect in
+  deflate timing would park jobs on hosts nobody is watching.
+- **A key without `"observe"`.** One value less to build, but a host would have to act before
+  anyone knew how often its VM idles.
 
 ## Consequences
 
 **Positive.** An idle Linux VM stops costing the Mac its full size. The compressor holds
 the page cache the guest keeps, not the balloon, so the memory pressure that holds CI at
-the one-job floor on a busy host falls between bursts of jobs. With `init_on_alloc=0` the
-footprint falls at once; without it, at the Mac's next reclaim, if the inflate came while
-the pages were still resident.
+the one-job floor on a busy host falls between bursts of jobs. The footprint falls at the
+Mac's next reclaim, if the inflate came while the pages were still resident.
 
 **Cost: admission can wait for a deflate.** How long is not measured (*Validation*). The
 fill took seconds in the test; a deflate gives the guest its pages back, and the guest
@@ -362,7 +369,7 @@ in full. The balloon changes what an idle VM costs, not what a busy one does, so
 encroachment warning and AGENTS.md's "a bigger VM is not spare capacity" still hold for a
 busy VM.
 
-**What changes elsewhere, once accepted, in the change that implements it:** the two docs in
+**What changes elsewhere, in the change that implements it:** the two docs in
 §5, `docs/vm-supervisor-protocol.md` (the new protocol version), AGENTS.md (*faber owns the
 Docker host*: "a Linux VM never gives memory back" gains the idle balloon), and status notes
 on ADR-0021 and, if accepted, ADR-0065.
@@ -371,8 +378,7 @@ on ADR-0021 and, if accepted, ADR-0065.
 
 **Inflate under pressure only.** Wait for `warn` before giving anything back. By then the
 Mac has usually paged the idle VM out, and filling the balloon then pages it all back in
-first (*Context*), unless the guest runs `init_on_alloc=0`. Inflating at every idle moment
-returns the pages at their cheapest.
+first (*Context*). Inflating at every idle moment returns the pages at their cheapest.
 
 **Inflate beside a running job, under pressure.** It would return more memory sooner on a
 busy host. Rejected: the job was admitted against a VM of a given size, Gate 2 and the
@@ -401,11 +407,9 @@ says otherwise:
 
 | what | how | what decides |
 |---|---|---|
-| deflate under load | inflate to the floor, then admit a job that allocates fast; time from the `balloon` request to `MemAvailable` restored, and the job's duration against one admitted with an empty balloon | the admission bound in §1, and Decision B between options 3 and 4 |
-| a warm inflate with `init_on_alloc=0` | the harness's resident-first case, run with the flag off; footprint and compressor share at the stop | whether Decision A option 2 also changes the warm case, or only the cold one |
-| `init_on_alloc=0` with `init_on_free=1` | the harness's cold case with both flags | whether Decision A option 3 is viable |
+| deflate under load | inflate to the floor, then admit a job that allocates fast; time from the `balloon` request to `MemAvailable` restored, and the job's duration against one admitted with an empty balloon | the admission bound in §1 |
 | the real VM with Docker in it | the engine at its production size, after a real burst of jobs: inflate at the idle moment, then read the footprint, and the compressor share at the next idle restart (ADR-0061) | the effect on a real host, not a 4 GiB harness |
-| the first job after an idle spell | duration of the first jobs after an inflate, against the same classes with no inflate | the cold-cache cost of a low floor |
+| the first job after an idle spell | duration of the first jobs after an inflate, against the same classes with no inflate | the cold-cache cost of a low floor, and the floor's value |
 | how fast an idle VM is paged out | on the builder host, the engine's resident size over the minutes after its last job leaves | the wait before inflating in §1 |
 | reading the balloon from a probe | `/proc/vmstat`'s `balloon_inflate` and `balloon_deflate` from a probe container, against the target set | §2's co-tenant correction |
 | repeated cycles | many inflates and deflates over a day: footprint and compressor share after each | that nothing creeps |
