@@ -841,12 +841,11 @@ fn utf16_text(bytes: &[u8]) -> Option<(usize, String)> {
             }
         }
     };
-    let units = bytes[start..].chunks_exact(2).map(|pair| {
-        let pair = [pair[0], pair[1]];
+    let units = bytes[start..].as_chunks::<2>().0.iter().map(|pair| {
         if big_endian {
-            u16::from_be_bytes(pair)
+            u16::from_be_bytes(*pair)
         } else {
-            u16::from_le_bytes(pair)
+            u16::from_le_bytes(*pair)
         }
     });
     let text = char::decode_utf16(units)
