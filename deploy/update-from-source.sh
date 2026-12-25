@@ -30,11 +30,13 @@
 #   2. Preflight, changing nothing: the new binary's `check-config` and its
 #      setup plan (`setup --dry-run`). Stop on a refused item, on a build setup
 #      would not install over the running daemon, and on any planned change to
-#      accounts or directories (the host drifted from its setup). Stop too when
+#      accounts or directories (the host drifted from its setup). Stop on a new
+#      password too: setup shows it once, and here it would stay in the log. Stop when
 #      the Linux VM runs at another size than [linux_vm] asks for and
 #      --restart-vm was not given.
-#   3. sudo, once, kept alive for the rest of the run; the plan is checked again
-#      as root.
+#   3. sudo, once, kept alive for the rest of the run. The build is copied into a
+#      directory only root can write, and has to match what step 1 checked; every
+#      later sudo runs that copy. The plan is checked again as root.
 #   4. Drain with `faber drain`. Then confirm through the control socket that no
 #      claim is admitted, and through GitHub that none of this host's runners is
 #      busy: a runner is not pinned to the job it was claimed for.
@@ -135,6 +137,9 @@ WT_BASE=""        # the build worktree's parent, while it exists
 OUT=""            # the build: faber, faber-vm, faber-agent, the app archive
 MADE_OUT=0
 KEEPALIVE=""
+SUMS=""           # the checked build's SHA-256 sums
+ROOT_BASE=/private/var/db/faber-update
+ROOT_OUT=""       # root's own copy of the build, while it exists
 CAFFEINATE=""
 
 # launchctl print needs no sudo: 0 while the service is loaded, 113 ("Could not find
@@ -217,11 +222,20 @@ recover() {
   fi
 }
 
+# The copy of the build that root runs from (step 3).
+drop_root_copy() {
+  [[ "$ROOT_OUT" == "$ROOT_BASE".* ]] || return 0
+  sudo -n rm -rf "$ROOT_OUT" 2>/dev/null \
+    || warn "could not remove the build's copy. Run: sudo rm -rf $ROOT_OUT"
+  ROOT_OUT=""
+}
+
 on_exit() {
   local rc=$?
   set +e
   trap - ERR
   [[ "$rc" != 0 && "$TOUCHED" == 1 ]] && recover
+  drop_root_copy
   [[ -n "$KEEPALIVE" ]] && kill "$KEEPALIVE" 2>/dev/null
   [[ -n "$CAFFEINATE" ]] && kill "$CAFFEINATE" 2>/dev/null
   drop_worktree
@@ -349,6 +363,21 @@ check_versions() {
     die "faber reports commit ${f##*+g}, but the worktree is at $BUILT_SHA"
   fi
   NEW="$f"
+  # What was checked is what root runs later (copy_for_root).
+  SUMS="$(cd "$OUT" && /usr/bin/shasum -a 256 faber faber-vm faber-agent "$APP_TGZ")"
+}
+
+# The drain can take hours, and until it ends the build sits in a directory of
+# yours. So root gets its own copy now, in a directory only root can write. Setup
+# takes the other three from beside faber, so all four move together.
+copy_for_root() {
+  ROOT_OUT="$(sudo mktemp -d "$ROOT_BASE.XXXXXX")" || die "could not make a directory for root's copy"
+  sudo install -o root -g wheel -m 755 "$OUT/faber" "$OUT/faber-vm" "$OUT/faber-agent" "$ROOT_OUT/"
+  sudo install -o root -g wheel -m 644 "$OUT/$APP_TGZ" "$ROOT_OUT/"
+  # Setup runs probes as _faber, which has to be able to enter it.
+  sudo chmod 755 "$ROOT_OUT"
+  ( cd "$ROOT_OUT" && /usr/bin/shasum -a 256 -c - >/dev/null ) <<<"$SUMS" \
+    || die "the build in $OUT changed after it was checked: build again"
 }
 
 if [[ -n "$FROM" ]]; then
@@ -408,6 +437,11 @@ check_plan() {
   if grep -Eq 'kept: its version marker|newer than this binary|CLI [^ ]+ < daemon' <<<"$plan"; then
     grep -E 'kept: its version marker|newer than this binary|CLI [^ ]+ < daemon' <<<"$plan" | sed 's/^ */    /'
     die "setup would keep the running daemon: this build is not stamped with the release the host runs"
+  fi
+  # setup shows a new password of the macOS session's account once, on its output,
+  # and this script keeps that in a log. The plan may break the line.
+  if tr -s '[:space:]' ' ' <<<"$plan" | grep -Eq 'and shown once|you type it into .dscl'; then
+    die "setup would set a password, and shows a new one once: run setup by hand, where no log keeps it (guide/manual-update.md)"
   fi
   for section in accounts directories; do
     line="$(grep -m1 -E "^$section +" <<<"$plan" || true)"
@@ -483,9 +517,11 @@ KEEPALIVE=$!
 caffeinate -i -w "$$" &
 CAFFEINATE=$!
 
+copy_for_root
+
 # The same plan as root: a dry run without sudo cannot read everything it checks.
 say "setup's plan again, as root: still a dry run"
-PLAN="$( cd / && sudo "$OUT/faber" setup --dry-run --verbose --color never 2>&1 )" \
+PLAN="$( cd / && sudo "$ROOT_OUT/faber" setup --dry-run --verbose --color never 2>&1 )" \
   || die "setup could not make a plan as root:"$'\n'"$PLAN"
 check_plan "$PLAN"
 
@@ -574,7 +610,7 @@ fi
 # From /, since setup runs probes as _faber, which cannot enter your working
 # directory; stdin is /dev/null, so nothing can wait on an answer.
 run_setup() {
-  ( cd / && sudo "$OUT/faber" setup --yes --color never </dev/null )
+  ( cd / && sudo "$ROOT_OUT/faber" setup --yes --color never </dev/null )
 }
 say "setup: install $NEW"
 run_setup || die "setup failed. It puts the previous daemon back itself: read its output above"

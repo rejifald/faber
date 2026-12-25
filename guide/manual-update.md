@@ -50,13 +50,16 @@ passed, and for nothing else. In order, it:
 2. runs the new binary's `check-config` and `setup --dry-run`, prints the
    plan's "At a glance", and stops on a refused item, on a build setup would
    not install over the running daemon (an unstamped one), and on any change
-   to accounts or directories (step 5's "the host drifted"). Once it has
-   sudo, it checks the plan again as root, since some probes need root;
+   to accounts or directories (step 5's "the host drifted"). It stops as well
+   when setup would set a password, which setup shows once and the script's log
+   would keep. Once it has sudo, it copies the build into a directory only root
+   can write, checks that nothing changed since step 1, and checks the plan again
+   as root from there, since some probes need root;
 3. drains (step 4), then waits until GitHub shows none of this host's runners
    busy, since a runner can run a different job from the one it was claimed
    for;
 4. with `--restart-vm`, stops the daemon and then the Linux VM;
-5. runs `sudo <build>/faber setup --yes`, and restarts a daemon setup left in
+5. runs `sudo <root's copy>/faber setup --yes`, and restarts a daemon setup left in
    place, since only a restart ends a drain;
 6. checks step 6 through `/api/state`, and re-runs setup once if the wall or
    the macOS session is not up. It also checks that the Linux VM runs at the
