@@ -6336,7 +6336,8 @@ async fn process_run_jobs(
 /// `faber.*` labels a job can add to its own runner (ADR-0010, ADR-0026,
 /// ADR-0046). Wide on purpose: it only picks the jobs worth judging, and
 /// [`refused_could_take`] then compares each with the labels of the one runner
-/// about to be minted.
+/// about to be minted. A job with no label at all is left out: it asks for a runner
+/// group, and faber's runners are in none.
 fn could_be_handed(profile: &Profile, job_labels: &[String]) -> bool {
     let host = instance::host_label("");
     let added = |l: &str| {
@@ -6344,6 +6345,7 @@ fn could_be_handed(profile: &Profile, job_labels: &[String]) -> bool {
         l == crate::dind::LABEL || l.starts_with(needs::PREFIX) || l.starts_with(&host)
     };
     !profile.labels.is_empty()
+        && !job_labels.is_empty()
         && job_labels
             .iter()
             .all(|l| added(l) || carries(&profile.labels, l))
@@ -9879,7 +9881,8 @@ impl Orchestrator {
                     // ADR-0059 §5: a refusal faber let through at start is
                     // recorded as a bypass: a trust refusal on a host that
                     // records, and a policy refusal in either mode. A job the
-                    // gate itself had allowed is none.
+                    // gate itself had allowed is none, unless the policy has been
+                    // narrowed since it started: then it is recorded, no more.
                     if !record_only && b.class.may_be_hostile() {
                         continue;
                     }
@@ -11024,8 +11027,11 @@ impl Orchestrator {
             WaitView::new(
                 "refused-job",
                 format!(
-                    "a refused {} job in this repo could take this runner",
-                    r.verdict.strip_prefix("refuse:").unwrap_or(&r.verdict)
+                    "a refused {} job in this repo could take this runner: {:?} in {:?}, run {}",
+                    r.verdict.strip_prefix("refuse:").unwrap_or(&r.verdict),
+                    r.job_name,
+                    r.workflow,
+                    r.run_id
                 ),
             )
         })
@@ -22605,10 +22611,11 @@ pub(crate) mod tests {
             bool,
         );
         let cases: [Case; 12] = [
-            // Fewer labels than the profile, or other spelling, or none.
+            // Fewer labels than the profile, or other spelling.
             (vm(), &["docker"], &[], true),
             (vm(), &["SELF-HOSTED", "Docker"], &[], true),
-            (vm(), &[], &[], true),
+            // None: a runner group's job, which no repository runner is handed.
+            (vm(), &[], &[], false),
             (docker(), &["docker"], &[], true),
             // A label faber adds to some runners: only those cover the job.
             (docker(), &["docker", "DinD"], &["dind"], true),
