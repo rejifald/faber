@@ -52,7 +52,7 @@ use futures_util::StreamExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{service_fn, Service as _};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -81,6 +81,12 @@ const BUDGET_WAIT: Duration = Duration::from_secs(30);
 
 /// The downloads from upstream one job network may have open at once.
 pub const UPSTREAM_STREAMS: usize = 32;
+
+/// How long a connection may wait for a request, or for the rest of its headers.
+/// A client keeps an idle connection for seconds, so this never closes one under
+/// it; it closes the ones whose other end went away without a word. Docker gives a
+/// job network's address to a later job's, and those would count against it.
+const IDLE: Duration = Duration::from_secs(300);
 
 /// The size bodies are forwarded in.
 pub const PIECE: usize = 16 << 10;
@@ -319,8 +325,8 @@ pub fn forwarded(body: ByteStream, slot: OwnedSemaphorePermit) -> ByteStream {
 }
 
 /// Serve `app` on `listener` until `stop` resolves, then let what is in flight
-/// finish. As `axum::serve`, with hyper's per-connection buffer capped, and
-/// each request told its [`Peer`].
+/// finish. As `axum::serve`, with hyper's per-connection buffer capped, idle
+/// connections closed after [`IDLE`], and each request told its [`Peer`].
 pub async fn serve(mut listener: Guarded, app: Router, stop: impl Future<Output = ()>) {
     let (stopping, watch) = tokio::sync::watch::channel(());
     tokio::pin!(stop);
@@ -332,6 +338,7 @@ pub async fn serve(mut listener: Guarded, app: Router, stop: impl Future<Output 
         let peer = Peer {
             local: conn.get_ref().local_addr().ok(),
         };
+        let idle = listener.idle;
         let app = TowerToHyperService::new(app.clone());
         let service = service_fn(move |mut req: Request<Incoming>| {
             req.extensions_mut().insert(ConnectInfo(peer));
@@ -340,7 +347,9 @@ pub async fn serve(mut listener: Guarded, app: Router, stop: impl Future<Output 
         let mut watch = watch.clone();
         tokio::spawn(async move {
             let mut http = http1::Builder::new();
-            http.max_buf_size(SERVER_BUFFER);
+            http.max_buf_size(SERVER_BUFFER)
+                .timer(TokioTimer::new())
+                .header_read_timeout(idle);
             let conn = http.serve_connection(TokioIo::new(conn), service);
             tokio::pin!(conn);
             let served = tokio::select! {
@@ -383,11 +392,12 @@ impl Drop for Slot {
 }
 
 /// The service's listener: [`NETWORK_CONNECTIONS`] per job network, each
-/// closed when a write stalls.
+/// closed when a write stalls, or when it waits [`IDLE`] for a request.
 pub struct Guarded {
     inner: TcpListener,
     cap: usize,
     stall: Duration,
+    idle: Duration,
     open: Open,
 }
 
@@ -416,6 +426,7 @@ impl Guarded {
             inner,
             cap,
             stall,
+            idle: IDLE,
             open: Open::default(),
         }
     }
@@ -628,6 +639,43 @@ mod tests {
         assert_eq!(sizes, [PIECE, PIECE, 1]);
         let again = tokio::time::timeout(Duration::from_secs(5), slots.take(net(1))).await;
         assert!(again.is_ok(), "given back");
+    }
+
+    /// One that never asks, and one that asks once and then says nothing more: each
+    /// is closed, and the next client of its network gets its place. One that waits
+    /// for its answer is not idle.
+    #[tokio::test]
+    async fn an_idle_connection_is_closed_and_its_place_given_back() {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = inner.local_addr().unwrap();
+        let mut listener = Guarded::with_limits(inner, 1, Duration::from_secs(60));
+        listener.idle = Duration::from_millis(300);
+        // Three times as long to answer as a connection may idle.
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            "served"
+        };
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "served" }))
+            .route("/slow", axum::routing::get(slow));
+        let server = tokio::spawn(serve(listener, app, std::future::pending()));
+
+        for request in [
+            "",
+            "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            // Ends only when the service closes the connection.
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_string(&mut answer))
+                .await
+                .expect("closed")
+                .unwrap();
+            assert_eq!(answer.ends_with("served"), !request.is_empty(), "{answer}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

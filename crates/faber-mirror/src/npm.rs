@@ -91,7 +91,7 @@ pub const ABBREVIATED: &str = "application/vnd.npm.install-v1+json";
 /// packages; abbreviated ones are far smaller) is streamed through as the
 /// registry sent it, its tarball links not rewritten: npm's own
 /// `replace-registry-host` still sends those to the mirror. The service runs in
-/// 256 MiB, so a request holds at most this, and its rewritten copy, and all
+/// 384 MiB, so a request holds at most this, and its rewritten copy, and all
 /// requests together at most the budget ([`crate::limits`]).
 const PACKUMENT_MAX: usize = 16 << 20;
 
@@ -104,7 +104,7 @@ fn with_copy(len: usize) -> usize {
     2 * len + len / 16
 }
 
-/// The cache's whole size, in memory: a quarter of the service's.
+/// The cache's whole size, in memory: a sixth of the service's.
 const CACHE_MAX: usize = 64 << 20;
 
 /// The largest tarball the mirror stores. The registry refuses packages much

@@ -365,9 +365,9 @@ what a job controls:
   of it: a packument that gets none is streamed from the registry as it came,
   neither kept nor rewritten.
 - **Connections.** 128 per job network; the next one is closed. A connection
-  whose write makes no progress for 60 s is closed. Each holds little: the
-  server's and the socket's buffers are capped, and bodies go out in 16 KiB
-  pieces.
+  whose write makes no progress for 60 s, or that waits 5 minutes for a
+  request, is closed. Each holds little: the server's and the socket's buffers
+  are capped, and bodies go out in 16 KiB pieces.
 - **Upstream downloads.** 32 open per job network; the next request waits.
 - **LFS batches.** Read only after the token is checked, at most 256 KiB within
   30 s, from a budget of 4 MiB per job network.
