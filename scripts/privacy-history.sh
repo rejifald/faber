@@ -10,8 +10,11 @@
 #   people.txt         every author's and committer's name and address
 #   paths.txt          every path a commit adds or changes
 #   added.txt          every line a commit adds
-#   binary-<n>-<commit>.bin   every file a commit adds or changes that git shows
-#                      as binary, whole
+#   blob-<id>.bin      every file a commit adds or changes that is not plain UTF-8
+#                      text, or is a PDF, whole: the scanner decides what it is
+#                      (`git log --find-object=<id>` names its commit)
+#
+# Attributes are ignored: one can hide a file from diffs, or show a binary as text.
 #
 # Added lines only: what a commit takes out was published before it. A merge
 # counts for what it adds to its parents (`remerge`), so merging the base branch in
@@ -27,8 +30,15 @@ range="$1..$2"
 out=$3
 mkdir -p "$out"
 
+# `remerge` shows nothing of a merge of three or more.
+if [ -n "$(git rev-list --min-parents=3 "$range")" ]; then
+  echo "$0: a merge with more than two parents is in the range, and cannot be read" >&2
+  exit 1
+fi
+
+no_attributes=$(git hash-object -t tree /dev/null)
 history() {
-  git -c core.quotePath=false log --no-ext-diff --no-textconv \
+  git -c core.quotePath=false --attr-source="$no_attributes" log --no-color --no-ext-diff --no-textconv \
     --diff-merges=remerge --diff-filter=d "$@" "$range"
 }
 
@@ -42,17 +52,19 @@ git log --format='%an%n%ae%n%cn%n%ce' "$range" | text | LC_ALL=C sort -u > "$out
 history --format= --name-only | text | LC_ALL=C sort -u > "$out/paths.txt"
 history --format= --patch | text | LC_ALL=C sed -n 's/^+//p' > "$out/added.txt"
 
-# `--numstat` counts no lines in a binary file, or in one .gitattributes hides from
-# diffs: the patch above has neither.
-n=0
-commit=
-history --format='commit %H' --numstat --no-renames |
-  while IFS=$'\t' read -r added _ path; do
-    case $added in
-      "commit "*) commit=${added#commit } ;;
-      -)
-        n=$((n + 1))
-        git cat-file blob "$commit:$path" > "$out/binary-$n-${commit:0:12}.bin"
-        ;;
-    esac
+# What the patch above does not show whole: git leaves a binary out, and may take a
+# compressed file for text. A PDF or a bzip2 file can be all ASCII.
+plain_text() { # <file>
+  case $(LC_ALL=C head -c 5 "$1" | LC_ALL=C tr '\0' '?') in %PDF- | BZh*) return 1 ;; esac
+  [ "$(LC_ALL=C tr -d '\0' < "$1" | wc -c)" -eq "$(wc -c < "$1")" ] || return 1
+  iconv -f UTF-8 -t UTF-8 "$1" > /dev/null 2>&1
+}
+
+# By id, so that no path has to be read back. Mode 160000 is a submodule's commit.
+history --format= --raw --no-abbrev --no-renames |
+  awk '/^:/ && $2 != "160000" { print $4 }' | sort -u |
+  while read -r blob; do
+    file="$out/blob-$blob.bin"
+    git cat-file blob "$blob" > "$file"
+    if plain_text "$file"; then rm "$file"; fi
   done

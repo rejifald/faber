@@ -30,9 +30,13 @@ printf 'bin\0passing\n' > picture.bin
 printf 'hidden line\n' > hidden.dat
 printf 'hidden.dat -diff\n' > .gitattributes
 printf 'null file\n' > 'a name with spaces.txt'
+printf 'odd\0name\n' > $'tab\tand "quote".bin'
+printf '%%PDF-1.4\nascii only\n' > paper.pdf
+printf '\377\376w\0i\0d\0e\0\n\0' > wide.txt
+printf 'wide.txt diff\n' >> .gitattributes
 rm gone.txt
 commit "first commit"
-rm passing-name.txt picture.bin
+rm passing-name.txt picture.bin paper.pdf wide.txt
 git mv kept.txt renamed.txt
 commit "second commit"
 
@@ -43,6 +47,7 @@ main=$(git rev-parse HEAD)
 git switch -q topic
 git merge -q --no-edit -m "merge commit" main
 
+git config color.ui always
 "$script" "$main" topic "$dir/out"
 "$script" "$base" topic "$dir/out-all"
 cd "$dir/out"
@@ -68,14 +73,30 @@ done
 lacks added.txt "old line"
 lacks commits.txt "base commit"
 
-# Files git shows as binary come whole, those .gitattributes hides included.
-[ "$(find . -name 'binary-*.bin' | wc -l)" -eq 2 ] || fail "expected two binary files"
-cat binary-*.bin > "$dir/binaries"
-grep -qaF passing "$dir/binaries" || fail "the binary file is missing"
-grep -qaF "hidden line" "$dir/binaries" || fail "the file hidden from diffs is missing"
+# An attribute hides nothing. What is not plain text comes whole, whatever its name
+# is, and so does a PDF, though this one is.
+has added.txt "hidden line"
+[ "$(find . -name 'blob-*.bin' | wc -l)" -eq 4 ] || fail "expected four whole files"
+for blob in "$(printf 'bin\0passing\n' | git hash-object --stdin)" \
+  "$(printf 'odd\0name\n' | git hash-object --stdin)" \
+  "$(printf '%%PDF-1.4\nascii only\n' | git hash-object --stdin)" \
+  "$(printf '\377\376w\0i\0d\0e\0\n\0' | git hash-object --stdin)"; do
+  [ "$(git hash-object "blob-$blob.bin")" = "$blob" ] || fail "blob-$blob.bin is missing"
+done
 
 # From the older base, the base branch's own commit counts once.
 has "$dir/out-all/added.txt" "main line"
 [ "$(grep -cF "main line" "$dir/out-all/added.txt")" -eq 1 ] || fail "the merge repeats main's lines"
+
+# A merge of three cannot be read, so it is refused.
+cd "$dir/repo"
+for side in a b; do
+  git switch -q -c "side-$side" main
+  printf '%s\n' "$side" > "side-$side.txt"
+  commit "side $side"
+done
+git switch -q topic
+git merge -q --no-edit -m "three at once" side-a side-b
+! "$script" "$main" topic "$dir/out-three" 2> /dev/null || fail "a merge of three passed"
 
 echo "privacy-history: all cases pass"

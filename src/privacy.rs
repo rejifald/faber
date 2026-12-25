@@ -579,7 +579,8 @@ fn split_run(text: &[u8], run: Range<usize>, out: &mut Vec<Range<usize>>) {
 /// `line` with every escape in it replaced by a space, or `None` where it has
 /// none. A word right after an escape otherwise reads as joined to it: the text
 /// `\nwidgetco` holds the word `nwidgetco`, and the prefix of a credential there
-/// has no boundary before it. So each check reads a line both ways.
+/// has no boundary before it. So the checks for names and credentials read a line
+/// both ways.
 ///
 /// An escape is one or more backslashes (JSON inside JSON doubles them) before a
 /// control letter, `xHH`, `uHHHH`, `u{H…}` or up to three octal digits; or `%HH`;
@@ -595,9 +596,11 @@ pub fn unescaped(line: &str) -> Option<String> {
         rest = &rest[at..];
         let len = escape_len(rest.as_bytes());
         found |= len.is_some();
-        // A lone backslash or percent sign stays, one ASCII byte.
-        out.push_str(if len.is_some() { " " } else { &rest[..1] });
-        rest = &rest[len.unwrap_or(1)..];
+        // What starts no escape stays: a percent sign, or a whole run of
+        // backslashes, since what follows the run is the same from each of them.
+        let run = rest.bytes().take_while(|b| *b == b'\\').count().max(1);
+        out.push_str(if len.is_some() { " " } else { &rest[..run] });
+        rest = &rest[len.unwrap_or(run)..];
     }
     out.push_str(rest);
     found.then_some(out)
@@ -866,27 +869,39 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// `iTXt` and an `eXIf` need nothing of their own: their text is printable runs.
 pub fn compressed_text_chunks(bytes: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
+    let mut read = HashSet::new();
     for (at, start) in bytes.windows(PNG_SIGNATURE.len()).enumerate() {
         if start == PNG_SIGNATURE {
-            png_compressed_text(bytes, at + PNG_SIGNATURE.len(), &mut out);
+            png_compressed_text(bytes, at + PNG_SIGNATURE.len(), &mut read, &mut out);
         }
     }
     out
 }
 
-/// [`compressed_text_chunks`] of the PNG whose first chunk is at `at`.
-fn png_compressed_text(bytes: &[u8], mut at: usize, out: &mut Vec<usize>) {
+/// [`compressed_text_chunks`] of the PNG whose first chunk is at `at`. `read` holds
+/// where a chunk was read before: from there on, everything was.
+fn png_compressed_text(
+    bytes: &[u8],
+    mut at: usize,
+    read: &mut HashSet<usize>,
+    out: &mut Vec<usize>,
+) {
     // Each chunk: a 4-byte big-endian length, a 4-byte type, the data, a 4-byte CRC.
     while let Some(head) = bytes.get(at..at + 8) {
+        if !read.insert(at) {
+            break;
+        }
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let kind = &head[4..8];
         let start = at + 8;
         let data = &bytes[start..start.saturating_add(len).min(bytes.len())];
         let compressed = match kind {
             b"zTXt" => true,
-            // A keyword, a NUL, then the compression flag: 0 is plain text.
+            // A keyword of 1 to 79 bytes, a NUL, then the compression flag: 0 is
+            // plain text.
             b"iTXt" => data
                 .iter()
+                .take(80)
                 .position(|b| *b == 0)
                 .and_then(|nul| data.get(nul + 1))
                 .is_some_and(|flag| *flag != 0),
@@ -1435,6 +1450,10 @@ mod tests {
         // At most three octal digits; a bracket that starts no sequence stays.
         assert_eq!(unescaped(r"\0337").as_deref(), Some(" 7"));
         assert_eq!(unescaped(r"\n[1, 2]").as_deref(), Some(" [1, 2]"));
+        // A run of backslashes that starts no escape is read once, however long.
+        let run = "\\".repeat(2_000_000);
+        assert_eq!(unescaped(&run), None);
+        assert_eq!(unescaped(&format!(r"{run} \n")), Some(format!("{run}  ")));
     }
 
     #[test]
