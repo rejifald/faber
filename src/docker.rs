@@ -2378,6 +2378,13 @@ async fn watch_to_completion(
 
     done.send_replace(true);
     let mut usage = sampler.await.unwrap_or_default();
+    if std::mem::take(&mut usage.outside_checks.open) {
+        warn!(
+            "{}: the run ended while a host OOM its memory.events showed was being read again \
+             from outside: not counted",
+            names.runner
+        );
+    }
     // The runner runs *without* `--rm` (teardown force-removes it) so it survives
     // its own exit for this inspect — the definitive OOM signal, distinct from an
     // ordinary non-zero exit (a failed job) or a lifetime-cap kill.
@@ -2407,7 +2414,11 @@ async fn watch_to_completion(
             latch(&mut usage.dind_oom, tally);
         }
         if let Some(e) = events {
-            latch_events(&mut usage.dind_events, e);
+            let checks = &mut usage.outside_checks;
+            latch_checked(&names.dind, e, &mut usage.dind_events, checks, || {
+                outside_mem_events(&names.dind, image.as_deref())
+            })
+            .await;
         }
         // An unreadable counter and a dead dind are the same event (see
         // [`died_of_own_oom`]), so ask the daemon what killed it — while it still can
@@ -2577,8 +2588,7 @@ struct Usage {
     /// in the last poll interval is not seen.
     runner_events: Option<MemEvents>,
     dind_events: Option<MemEvents>,
-    /// How often [`outside_mem_events`] was asked, at most [`MAX_OUTSIDE_CHECKS`].
-    outside_checks: u8,
+    outside_checks: OutsideChecks,
     /// CPU accumulators fed one [`CpuStat`] reading per poll (ADR-0019). Unlike
     /// the `_peak_mib` fields above, a rate cannot be latched from a single
     /// reading — it needs the reading before it too — so each container gets its
@@ -2702,39 +2712,50 @@ struct DockerProbe {
     image: Option<String>,
 }
 
-impl DockerProbe {
-    /// Latch what `name` said about its own memory events, once a claim of a host
-    /// OOM has been read again from outside the job.
-    async fn latch_checked(
-        &self,
-        name: &str,
-        reading: MemEvents,
-        slot: &mut Option<MemEvents>,
-        checks: &mut u8,
-    ) {
-        if !needs_outside_check(*slot, reading) {
-            return latch_events(slot, reading);
-        }
-        if *checks == MAX_OUTSIDE_CHECKS {
-            return;
-        }
-        *checks += 1;
-        match outside_mem_events(name, self.image.as_deref()).await {
-            Some(e) => {
-                if !e.is_host_oom() {
-                    warn!(
-                        "{name}: its own memory.events shows a host OOM (oom_kill={} oom={}), \
-                         but read from outside it is oom_kill={} oom={}: the outside reading counts",
-                        reading.oom_kill, reading.oom, e.oom_kill, e.oom
-                    );
-                }
-                latch_events(slot, e);
+/// How often one run asked [`outside_mem_events`], at most [`MAX_OUTSIDE_CHECKS`].
+#[derive(Debug, Clone, Copy, Default)]
+struct OutsideChecks {
+    asked: u8,
+    /// An answer is being waited for: still true once the sampler has stopped, the
+    /// run ended first.
+    open: bool,
+}
+
+/// Latch what `name` said about its own memory events, once a claim of a host OOM
+/// has been read again from outside the job, by `outside`. Every reading of a job's
+/// container goes through here, the last one of its dind included.
+async fn latch_checked<F: std::future::Future<Output = Option<MemEvents>>>(
+    name: &str,
+    reading: MemEvents,
+    slot: &mut Option<MemEvents>,
+    checks: &mut OutsideChecks,
+    outside: impl FnOnce() -> F,
+) {
+    if !needs_outside_check(*slot, reading) {
+        return latch_events(slot, reading);
+    }
+    if checks.asked == MAX_OUTSIDE_CHECKS {
+        return;
+    }
+    checks.asked += 1;
+    checks.open = true;
+    let second = outside().await;
+    checks.open = false;
+    match second {
+        Some(e) => {
+            if !e.is_host_oom() {
+                warn!(
+                    "{name}: its own memory.events shows a host OOM (oom_kill={} oom={}), but \
+                     read from outside it is oom_kill={} oom={}: the outside reading counts",
+                    reading.oom_kill, reading.oom, e.oom_kill, e.oom
+                );
             }
-            None => warn!(
-                "{name}: its memory.events shows a host OOM, which could not be read from \
-                 outside the container: not counted"
-            ),
+            latch_events(slot, e);
         }
+        None => warn!(
+            "{name}: its memory.events shows a host OOM, which could not be read from outside \
+             the container: not counted"
+        ),
     }
 }
 
@@ -2751,8 +2772,10 @@ impl UsageProbe for DockerProbe {
         }
         if let Some(e) = mem_events(runner).await {
             let checks = &mut usage.outside_checks;
-            self.latch_checked(runner, e, &mut usage.runner_events, checks)
-                .await;
+            latch_checked(runner, e, &mut usage.runner_events, checks, || {
+                outside_mem_events(runner, self.image.as_deref())
+            })
+            .await;
         }
         if let Some(m) = cgroup_peak(runner).await {
             latch(&mut usage.runner_cgroup_peak_mib, m);
@@ -2778,8 +2801,10 @@ impl UsageProbe for DockerProbe {
             }
             if let Some(e) = events {
                 let checks = &mut usage.outside_checks;
-                self.latch_checked(dind, e, &mut usage.dind_events, checks)
-                    .await;
+                latch_checked(dind, e, &mut usage.dind_events, checks, || {
+                    outside_mem_events(dind, self.image.as_deref())
+                })
+                .await;
             }
             if let Some(m) = cgroup_peak(dind).await {
                 latch(&mut usage.dind_cgroup_peak_mib, m);
@@ -9717,6 +9742,37 @@ mod tests {
         for plain in [QUIET, CAP_BREACH, NESTED_OWN_LIMIT] {
             assert!(!needs_outside_check(None, read(plain)), "{plain}");
         }
+    }
+
+    /// The readings of one run, the last one of a dind included: a claim the outside
+    /// reading does not bear out never counts, however often it is made.
+    #[tokio::test]
+    async fn a_claimed_host_oom_counts_only_as_read_from_outside() {
+        use std::future::ready;
+        let read = |t| parse_mem_events(t).unwrap();
+        let (killed, quiet, breach) = (read(HOST_KILL), read(QUIET), read(CAP_BREACH));
+        let mut slot = None;
+        let mut checks = OutsideChecks::default();
+        for _ in 0..=MAX_OUTSIDE_CHECKS {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(quiet))).await;
+            assert_eq!(slot, Some(quiet));
+        }
+        assert_eq!(checks.asked, MAX_OUTSIDE_CHECKS);
+        assert!(!checks.open);
+
+        // One that cannot be read again leaves no reading at all.
+        let (mut slot, mut checks) = (None, OutsideChecks::default());
+        latch_checked("d", killed, &mut slot, &mut checks, || ready(None)).await;
+        assert_eq!((slot, checks.asked), (None, 1));
+        // One that is borne out counts, and is not checked a second time.
+        for _ in 0..2 {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(killed))).await;
+            assert_eq!((slot, checks.asked), (Some(killed), 2));
+        }
+        // Any other reading is latched as it is.
+        let mut slot = None;
+        latch_checked("d", breach, &mut slot, &mut checks, || ready(Some(quiet))).await;
+        assert_eq!((slot, checks.asked), (Some(breach), 2));
     }
 
     #[test]

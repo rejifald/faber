@@ -292,7 +292,9 @@ bug stays fixed.
 containers. A reading that says "host OOM" for the first time in a run is therefore
 read again from outside, by a short-lived container of the runner's own image that
 sees the VM's cgroup tree, and only that second reading counts. When it cannot be
-taken, the run is classified as if no reading existed.
+taken, or the runner exits before it is, the run is classified as if no reading
+existed, and faber logs that: a real host OOM in a run's last moments can go
+uncounted.
 
 ### Rollout
 
