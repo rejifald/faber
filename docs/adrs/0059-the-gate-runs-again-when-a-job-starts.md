@@ -20,6 +20,25 @@ described a design this ADR rejects (*Alternatives considered*): a policy shippe
 into each runner and a hook that reads the event payload. This ADR is its
 specification instead.
 
+**Measured on Docker, 2026-11-29 and 2026-11-30**
+([rejifald/faber#111](https://github.com/rejifald/faber/issues/111)), on a build of
+`21fcc2a`. *Validation* gives each row its result:
+
+- **What the check is for held in every row that could be run.** The job the gate refused
+  and the job whose hook got no answer ran no step, and jobs the gate still allowed ran on
+  through a restart.
+- **A restart while GitHub is unreachable does not do what §2 says.** The daemon waits in
+  standby and watches no job until GitHub answers, so two rows fail as written and a third
+  is not reachable ([rejifald/faber#161](https://github.com/rejifald/faber/issues/161)). The
+  owner decided on 2026-12-25 that `v0.5.0` ships with this as a documented known limit
+  (`guide/operating.md`).
+- **Eight rows could not be measured on that one machine** and moved to
+  [rejifald/faber#231](https://github.com/rejifald/faber/issues/231).
+
+It stays `proposed`: the macOS VM half
+([rejifald/faber#67](https://github.com/rejifald/faber/issues/67)) is not built, and those
+rows are open.
+
 The owner settled the choices this ADR adds on 2026-11-01:
 
 - the hook learns its verdict from faber, which reads GitHub's record of the job,
@@ -269,6 +288,11 @@ Docker-API exception, which #107 and #108 close.
   `record`: under `enforce` such a job is stopped at the search deadline. The line
   says which of these an allow was. A job written as `not_watched` that faber has
   not judged is looked at again in the same way.
+  *Known limit:* this describes GitHub dropping after the new process has booted. A
+  daemon that restarts while GitHub is already unreachable waits in standby
+  (ADR-0025), before it adopts any runner. Running jobs carry on, but until GitHub
+  answers faber judges none of them, stops none and writes none of these lines
+  ([rejifald/faber#161](https://github.com/rejifald/faber/issues/161)).
 - **A running job that faber stops, other than as a hook fault, is a record of its
   own** (`stopped_after_start`). It covers a job with a line that a judgement
   refuses, at once and not at the search deadline, since the line already explains
@@ -547,30 +571,30 @@ safety without that.
 It stays `proposed` until these are measured on the builder, on Docker and on a
 macOS VM:
 
-| Check | Pass |
-|---|---|
-| A refused hook, then steps marked `if: always()`, and an action with a `pre:` and no `pre-if` | no step of the job runs |
-| A refusal with the daemon stopped | the hook stops the runner at its deadline, and no step runs |
-| The hook file missing; the hook failing with an error of its own | faber does not start the runner; the hook kills its parent, and no step runs |
-| What GitHub shows after a refusal | the job's conclusion and log recorded |
-| A refusal at start, and a runner that ignores the hook | faber records refused at start for the first, and a hook fault for the second |
-| A daemon restart under `enforce` while a job is past its hook and still running | the job runs to its end, and no hook fault is recorded |
-| The same restart with GitHub unreachable for the whole search deadline | the job runs to its end, and faber records that it could not judge it again |
-| A daemon restart under `record` while a job whose hook never ran is still running | one hook fault in the audit log and in the 7-day count, not two |
-| A restart inside a hook's wait, with no verdict before the hook's deadline, on a private repository under `record` | the job is written as run unverified, and no hook fault is recorded |
-| A stop longer than a hook's wait while a job starts, on a private repository under `record` | after the restart the job is written as not watched, and no hook fault is recorded |
-| `docker top` failing for longer than a hook's wait while a job starts, on a private repository under `record` | the job is written as not watched with an `unreadable` line naming the runner and the stretch's length, and no hook fault is recorded |
-| A restart with GitHub unreachable past the search deadline, then reachable again | the job runs on, faber judges it within about a minute of GitHub answering, and writes the closing line |
-| The same, after the gate was changed to refuse that job | the runner is stopped once GitHub answers, the repository is not held and its cache is kept |
-| A job taken by a runner minted for another job | judged at start as the job it is, found by `runner_name` |
-| A job past the 100th in its run | found |
-| A stranger's fork PR, and a merge group carrying it, on a test repository | both refused before their first step |
-| A merge group of collaborators' PRs | allowed at start, bound by its head SHA |
-| Merge-group and `gh-readonly-queue/` push jobs that start after their group merged | allowed |
-| A merge group behind a stranger's PR that left the queue | refused |
-| An unfiltered `push` workflow while a stranger's PR is queued | its `gh-readonly-queue/` run is refused |
-| A public repository's pull request, read with a token that lacks Pull requests: read | read |
-| The permission that reading a merge queue needs | named, and added to ADR-0027's table |
-| Time from *Set up runner* to the hook's exit | recorded: p50 and p95 over a day of jobs |
-| Time until `runner_name` appears in GitHub's job record | recorded |
-| API calls per job start | recorded |
+| Check | Pass | On Docker, 2026-11-29/30 |
+|---|---|---|
+| A refused hook, then steps marked `if: always()`, and an action with a `pre:` and no `pre-if` | no step of the job runs | passes: neither the `pre:` nor the `if: always()` steps started |
+| A refusal with the daemon stopped | the hook stops the runner at its deadline, and no step runs | passes: the job failed 180 s after *Set up runner* began, and its step never started |
+| The hook file missing; the hook failing with an error of its own | faber does not start the runner; the hook kills its parent, and no step runs | passes; that the hook killed its parent is inferred, from a job that failed after 2 s with no step and no log |
+| What GitHub shows after a refusal | the job's conclusion and log recorded | recorded: a refused job reads `failure` about 10 minutes later, as a lost runner with no log and no reason ([#166](https://github.com/rejifald/faber/issues/166)). A job whose hook stopped it by itself fails at the deadline |
+| A refusal at start, and a runner that ignores the hook | faber records refused at start for the first, and a hook fault for the second | passes both ways; the ignored hook was found after about 120 s, so the job's first two minutes had run |
+| A daemon restart under `enforce` while a job is past its hook and still running | the job runs to its end, and no hook fault is recorded | passes |
+| The same restart with GitHub unreachable for the whole search deadline | the job runs to its end, and faber records that it could not judge it again | **fails as written**: both jobs ran to their end, but the daemon waited in standby and recorded nothing ([#161](https://github.com/rejifald/faber/issues/161)) |
+| A daemon restart under `record` while a job whose hook never ran is still running | one hook fault in the audit log and in the 7-day count, not two | passes: one line, and the 7-day count did not move |
+| A restart inside a hook's wait, with no verdict before the hook's deadline, on a private repository under `record` | the job is written as run unverified, and no hook fault is recorded | **not reachable** by a restart without GitHub, because of [#161](https://github.com/rejifald/faber/issues/161): standby spans the hook's deadline. In the one try, GitHub came back early and the late verdict, 64 s into the wait, let the job run |
+| A stop longer than a hook's wait while a job starts, on a private repository under `record` | after the restart the job is written as not watched, and no hook fault is recorded | passes, twice. A job that ended before the search deadline (120 s after the restart) got no line |
+| `docker top` failing for longer than a hook's wait while a job starts, on a private repository under `record` | the job is written as not watched with an `unreadable` line naming the runner and the stretch's length, and no hook fault is recorded | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| A restart with GitHub unreachable past the search deadline, then reachable again | the job runs on, faber judges it within about a minute of GitHub answering, and writes the closing line | **fails as written**: both jobs were judged about 30 s after GitHub answered, but with no fault opened there is no closing line ([#161](https://github.com/rejifald/faber/issues/161)) |
+| The same, after the gate was changed to refuse that job | the runner is stopped once GitHub answers, the repository is not held and its cache is kept | passes without the outage: after a plain restart a job made with a job's token was stopped within seconds, and the repository was not held. No cache removal was logged |
+| A job taken by a runner minted for another job | judged at start as the job it is, found by `runner_name` | passes |
+| A job past the 100th in its run | found | passes: the 102nd job of 102, on the second page |
+| A stranger's fork PR, and a merge group carrying it, on a test repository | both refused before their first step | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| A merge group of collaborators' PRs | allowed at start, bound by its head SHA | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| Merge-group and `gh-readonly-queue/` push jobs that start after their group merged | allowed | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| A merge group behind a stranger's PR that left the queue | refused | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| An unfiltered `push` workflow while a stranger's PR is queued | its `gh-readonly-queue/` run is refused | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| A public repository's pull request, read with a token that lacks Pull requests: read | read | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| The permission that reading a merge queue needs | named, and added to ADR-0027's table | not measured: [#231](https://github.com/rejifald/faber/issues/231) |
+| Time from *Set up runner* to the hook's exit | recorded: p50 and p95 over a day of jobs | p50 3 s, p95 11 s, at most 19 s, over 133 jobs in 24 hours (GitHub's whole-second step times) |
+| Time until `runner_name` appears in GitHub's job record | recorded | 1 to 3 s after the job started, in two polls at 2 s intervals |
+| API calls per job start | recorded | counted from the code, not measured: 2 calls a search and 1 or 2 searches, so about 2 to 4. A pull request adds the authorship reads, and a runner that took another run's job adds two run listings and a jobs read for each run searched |
