@@ -27,9 +27,9 @@ The rule covers **every word you publish**, not only files:
 - **Specifics of an operator's environment:** hostnames, machine names, IP addresses,
   usernames, account names, LAN or VPN layout, hardware inventory, disk sizes, and
   memory or CPU figures read off a real machine.
-- **Local file paths:** anything under a home directory (`/Users/<name>/…`,
-  `/home/<name>/…`, `~/…` from a real machine), worktree paths, and scratch or temp
-  paths. Derive a path at run time (`$HOME`), or write the role it plays instead.
+- **Local file paths:** anything under a macOS or Linux home directory, a path
+  written with a home-directory prefix from a real machine, worktree paths, and scratch
+  or temp paths. Derive a path at run time (`$HOME`), or write the role it plays instead.
   `/Library/Application Support/faber` is faber's own home and is fine.
 - **Names of the projects faber runs for:** the repos, organizations, images,
   services and products whose CI runs on faber. Not in a fixture, not in a test, not
