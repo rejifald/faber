@@ -517,6 +517,9 @@ impl Record {
     /// line is what explains it.
     ///
     /// `reason` is what the freeze is for: `disk` or `memory` (ADR-0033 §3).
+    ///
+    /// A macOS VM job cannot be frozen, so on a host volume below the floor faber
+    /// stops it instead: `action` is `stopped` (ADR-0024, amendment 2026-12-25).
     pub fn freeze(
         repo: &str,
         job_id: u64,

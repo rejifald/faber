@@ -306,6 +306,7 @@ const fn f(key: &'static str, label: &'static str, kind: &'static str) -> FieldS
 const DAEMON_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         hint: Some("The GitHub repo topic that opts a repo into faber."),
+        sudo: Some("sudo faber config set topic <topic>"),
         ..f("topic", "Topic", "text")
     },
     FieldSpec {
@@ -645,9 +646,10 @@ const HOST_FIELDS: &[FieldSpec] = &[
              own charge (10 GiB with dind, 3 GiB without) and those of the jobs started in the \
              last 10 minutes — and don't restart a wedged Docker below it either (ADR-0024, \
              ADR-0032). A stated floor also freezes the newest Docker job below 3 GiB free, \
-             thawing above 6 GiB. 0 = off. At most the disk floor above, so reclamation \
-             starts first. Blank = unstated: no gate, warned at every boot; saving the form \
-             writes 0.",
+             thawing above 6 GiB. When the Mac's volume is the one short, the newest job may be \
+             a macOS VM's, and that one is stopped, which fails it. 0 = off. At most the disk \
+             floor above, so reclamation starts first. Blank = unstated: no gate, warned at \
+             every boot; saving the form writes 0.",
         ),
         ..f(
             "host.disk_admission_floor_gib",
@@ -1081,7 +1083,8 @@ const PROFILE_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Grants this profile's jobs must not have, comma-separated, each ADDRESS/PREFIX \
              PORT/PROTO (10.0.0.5/32 5432/tcp). It only narrows what root granted with `sudo \
-             faber grant add`; nothing here can open anything. Applied at the next `sudo faber \
+             faber grant add`; nothing here can open anything. A grant another profile of the \
+             same backend keeps stays open to this one too. Applied at the next `sudo faber \
              grant` change, or at once with `sudo faber grant apply` (ADR-0026).",
         ),
         ..f("drop_grants", "Dropped grants", "csv")
