@@ -1944,6 +1944,7 @@ impl updater::Host for TauriHost {
         };
         Some(updater::DaemonFacts {
             current: u.current,
+            available: u.available,
             rolled_back_from: u.rolled_back_from,
             self_check: text("version").zip(text("status")),
         })
