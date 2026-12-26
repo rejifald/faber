@@ -553,6 +553,7 @@ mod tests {
             workflow_id: 1,
             name: None,
             status: None,
+            conclusion: None,
             actor: actor("owner"),
             triggering_actor: actor("owner"),
             repository: MinimalRepo {
