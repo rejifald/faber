@@ -2356,6 +2356,7 @@ async fn watch_to_completion(
     let sampler = tokio::spawn(sample_usage(
         names.runner.clone(),
         dind.then(|| names.dind.clone()),
+        image.clone(),
         done_rx,
     ));
 
@@ -2377,6 +2378,13 @@ async fn watch_to_completion(
 
     done.send_replace(true);
     let mut usage = sampler.await.unwrap_or_default();
+    if std::mem::take(&mut usage.outside_checks.open) {
+        warn!(
+            "{}: the run ended while a host OOM its memory.events showed was being read again \
+             from outside: not counted",
+            names.runner
+        );
+    }
     // The runner runs *without* `--rm` (teardown force-removes it) so it survives
     // its own exit for this inspect — the definitive OOM signal, distinct from an
     // ordinary non-zero exit (a failed job) or a lifetime-cap kill.
@@ -2406,7 +2414,11 @@ async fn watch_to_completion(
             latch(&mut usage.dind_oom, tally);
         }
         if let Some(e) = events {
-            latch_events(&mut usage.dind_events, e);
+            let checks = &mut usage.outside_checks;
+            latch_checked(&names.dind, e, &mut usage.dind_events, checks, || {
+                outside_mem_events(&names.dind, image.as_deref())
+            })
+            .await;
         }
         // An unreadable counter and a dead dind are the same event (see
         // [`died_of_own_oom`]), so ask the daemon what killed it — while it still can
@@ -2576,6 +2588,7 @@ struct Usage {
     /// in the last poll interval is not seen.
     runner_events: Option<MemEvents>,
     dind_events: Option<MemEvents>,
+    outside_checks: OutsideChecks,
     /// CPU accumulators fed one [`CpuStat`] reading per poll (ADR-0019). Unlike
     /// the `_peak_mib` fields above, a rate cannot be latched from a single
     /// reading — it needs the reading before it too — so each container gets its
@@ -2669,8 +2682,20 @@ async fn read_cpu_stat(name: &str) -> Option<(u64, CpuStat)> {
 /// one whose dind it failed to measure.
 ///
 /// Returns as soon as `done` turns true — see [`sample_until`].
-async fn sample_usage(runner: String, dind: Option<String>, done: watch::Receiver<bool>) -> Usage {
-    sample_until(&DockerProbe { runner, dind }, done, STATS_POLL).await
+///
+/// `image` is the runner's own image, which [`outside_mem_events`] runs.
+async fn sample_usage(
+    runner: String,
+    dind: Option<String>,
+    image: Option<String>,
+    done: watch::Receiver<bool>,
+) -> Usage {
+    let probe = DockerProbe {
+        runner,
+        dind,
+        image,
+    };
+    sample_until(&probe, done, STATS_POLL).await
 }
 
 /// One round of the readings [`sample_usage`] takes, folded into `usage` as each
@@ -2684,6 +2709,54 @@ trait UsageProbe {
 struct DockerProbe {
     runner: String,
     dind: Option<String>,
+    image: Option<String>,
+}
+
+/// How often one run asked [`outside_mem_events`], at most [`MAX_OUTSIDE_CHECKS`].
+#[derive(Debug, Clone, Copy, Default)]
+struct OutsideChecks {
+    asked: u8,
+    /// An answer is being waited for: still true once the sampler has stopped, the
+    /// run ended first.
+    open: bool,
+}
+
+/// Latch what `name` said about its own memory events, once a claim of a host OOM
+/// has been read again from outside the job, by `outside`. Every reading of a job's
+/// container goes through here, the last one of its dind included.
+async fn latch_checked<F: std::future::Future<Output = Option<MemEvents>>>(
+    name: &str,
+    reading: MemEvents,
+    slot: &mut Option<MemEvents>,
+    checks: &mut OutsideChecks,
+    outside: impl FnOnce() -> F,
+) {
+    if !needs_outside_check(*slot, reading) {
+        return latch_events(slot, reading);
+    }
+    if checks.asked == MAX_OUTSIDE_CHECKS {
+        return;
+    }
+    checks.asked += 1;
+    checks.open = true;
+    let second = outside().await;
+    checks.open = false;
+    match second {
+        Some(e) => {
+            if !e.is_host_oom() {
+                warn!(
+                    "{name}: its own memory.events shows a host OOM (oom_kill={} oom={}), but \
+                     read from outside it is oom_kill={} oom={}: the outside reading counts",
+                    reading.oom_kill, reading.oom, e.oom_kill, e.oom
+                );
+            }
+            latch_events(slot, e);
+        }
+        None => warn!(
+            "{name}: its memory.events shows a host OOM, which could not be read from outside \
+             the container: not counted"
+        ),
+    }
 }
 
 impl UsageProbe for DockerProbe {
@@ -2698,7 +2771,11 @@ impl UsageProbe for DockerProbe {
             }
         }
         if let Some(e) = mem_events(runner).await {
-            latch_events(&mut usage.runner_events, e);
+            let checks = &mut usage.outside_checks;
+            latch_checked(runner, e, &mut usage.runner_events, checks, || {
+                outside_mem_events(runner, self.image.as_deref())
+            })
+            .await;
         }
         if let Some(m) = cgroup_peak(runner).await {
             latch(&mut usage.runner_cgroup_peak_mib, m);
@@ -2723,7 +2800,11 @@ impl UsageProbe for DockerProbe {
                 latch(&mut usage.dind_oom, tally);
             }
             if let Some(e) = events {
-                latch_events(&mut usage.dind_events, e);
+                let checks = &mut usage.outside_checks;
+                latch_checked(dind, e, &mut usage.dind_events, checks, || {
+                    outside_mem_events(dind, self.image.as_deref())
+                })
+                .await;
             }
             if let Some(m) = cgroup_peak(dind).await {
                 latch(&mut usage.dind_cgroup_peak_mib, m);
@@ -2943,6 +3024,62 @@ async fn mem_events(name: &str) -> Option<MemEvents> {
         .ok()
         .filter(|o| o.status.success())?;
     parse_mem_events(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The most helper containers one run may start to check a claimed host OOM.
+const MAX_OUTSIDE_CHECKS: u8 = 5;
+
+/// Whether `reading` claims a host OOM the run has not shown yet. One job's host
+/// OOM can change how the whole host reserves memory (ADR-0033 §4), and `reading`
+/// comes from a program inside that job's container. So it needs a second reading.
+fn needs_outside_check(seen: Option<MemEvents>, reading: MemEvents) -> bool {
+    reading.is_host_oom() && seen.is_none_or(|s| s.latched(reading) != s)
+}
+
+/// Prints container `$1`'s `memory.events` from the VM's own cgroup tree, for
+/// Docker's systemd and cgroupfs drivers.
+const OUTSIDE_EVENTS_SCRIPT: &str = r#"for d in /sys/fs/cgroup/*/docker-"$1".scope /sys/fs/cgroup/docker/"$1"; do [ -r "$d/memory.events" ] && exec cat "$d/memory.events"; done; exit 1"#;
+
+/// `docker run` for the helper: the image the runner started from, already in the
+/// engine and not the job's to change, with no network and the VM's cgroup view.
+fn outside_events_args<'a>(image: &'a str, id: &'a str) -> [&'a str; 16] {
+    [
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--cgroupns",
+        "host",
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        OUTSIDE_EVENTS_SCRIPT,
+        "sh",
+        id,
+    ]
+}
+
+/// [`mem_events`] of container `name`, read by a container of faber's own. `None`
+/// when it cannot be read, or the container is gone.
+async fn outside_mem_events(name: &str, image: Option<&str>) -> Option<MemEvents> {
+    let image = image?;
+    let read = |out: std::process::Output| {
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(text)
+    };
+    let inspect = ["container", "inspect", "--format", "{{.Id}}", name];
+    let id = docker_output(&inspect, CLI_TIMEOUT).await.ok();
+    let id = id.and_then(read)?;
+    let id = id.trim();
+    if !untrusted::object_id(id) {
+        return None;
+    }
+    let out = docker_output(&outside_events_args(image, id), CLI_TIMEOUT).await;
+    parse_mem_events(&out.ok().and_then(read)?)
 }
 
 /// The container's own cgroup v2 high-water mark of `memory.current`.
@@ -3530,9 +3667,10 @@ pub(crate) enum CachePurge {
 /// Delete a repo's persistent cache volume (ADR-0005) after an enforced trust
 /// bypass (ADR-0030).
 ///
-/// The one path in faber that removes a [`KIND_CACHE`] volume. The janitor
-/// shields it from every sweep and that shield is unchanged: this is reached only
-/// from bypass enforcement, for one named repo. faber created the volume and any
+/// One of the two paths in faber that remove a whole [`KIND_CACHE`] volume; the
+/// other is [`remove_cache_volume`]. The janitor's orphan reap shields it and that
+/// shield is unchanged: this is reached only from bypass enforcement, for one named
+/// repo. faber created the volume and any
 /// job rebuilds it, which is what puts it within what faber may delete; it cannot
 /// tell a clean cache from one a hostile job wrote into, so it deletes it.
 ///
@@ -3605,6 +3743,108 @@ fn cache_volume_ls_args(owner_repo: &str) -> Vec<String> {
         "--format".into(),
         "{{ .Name }}".into(),
     ]
+}
+
+/// What [`remove_cache_volume`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRemoval {
+    /// The volume is gone.
+    Removed,
+    /// The daemon refused: a container, running or not, still refers to it.
+    InUse,
+    /// No volume of that name carries the cache label, so nothing was removed.
+    Unlabelled,
+}
+
+/// Delete one cache volume whole: one whose entries [`crate::cache`] repeatedly
+/// could not list or measure (ADR-0024's addendum), which any job rebuilds.
+///
+/// The label is read again here, right before the removal: a volume without
+/// `org.faber.kind=cache` is never removed, whatever its name. No `-f`, as in
+/// [`remove_repo_cache_volumes`].
+///
+/// The volume is made again at once, empty and with its labels. A job creates its
+/// cache volume early and mounts it only once its network, dind and services are up,
+/// so one can be between the two here; `docker run` would then make the volume
+/// itself, without labels, and faber could never find it by label again.
+pub(crate) async fn remove_cache_volume(name: &str) -> anyhow::Result<CacheRemoval> {
+    let labelled = volume_names(
+        docker_lines(&labelled_cache_ls_args(), CLI_TIMEOUT).await?,
+        "cache: labelled volume listing",
+    );
+    if !labelled.iter().any(|n| n == name) {
+        return Ok(CacheRemoval::Unlabelled);
+    }
+    let labels = docker_lines(
+        &["volume", "inspect", "-f", "{{json .Labels}}", name],
+        CLI_TIMEOUT,
+    )
+    .await?;
+    let marks = own_marks(&labels.concat());
+    match docker_rm(&["volume", "rm", name]).await {
+        Ok(_) => {
+            if let Err(e) = docker_ok(&volume_create_args(name, &marks), LAUNCH_TIMEOUT).await {
+                warn!("cache: {name}: removed, and not made again: {e} — the next job makes it");
+            }
+            Ok(CacheRemoval::Removed)
+        }
+        Err(e) if volume_in_use(&e.to_string()) => Ok(CacheRemoval::InUse),
+        Err(e) => Err(e),
+    }
+}
+
+/// faber's own labels among `labels`, a volume's as Docker prints them in JSON, as
+/// [`volume_create_args`] takes them. Pure.
+fn own_marks(labels: &str) -> Vec<String> {
+    let labels: BTreeMap<String, String> = serde_json::from_str(labels.trim()).unwrap_or_default();
+    labels
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("org.faber."))
+        .flat_map(|(key, value)| ["--label".to_string(), format!("{key}={value}")])
+        .collect()
+}
+
+/// Every cache volume faber labelled, of any repo.
+fn labelled_cache_ls_args() -> Vec<String> {
+    vec![
+        "volume".into(),
+        "ls".into(),
+        "--filter".into(),
+        format!("label={LABEL_KIND}={KIND_CACHE}"),
+        "--format".into(),
+        "{{ .Name }}".into(),
+    ]
+}
+
+/// Docker's own size of each volume labelled as a cache, in KiB.
+pub(crate) async fn cache_volume_sizes_kib(
+    limit: Duration,
+) -> anyhow::Result<HashMap<String, u64>> {
+    let text = docker_stdout(
+        &["system", "df", "-v", "--format", "{{json .Volumes}}"],
+        limit,
+        4 << 20,
+    )
+    .await?;
+    Ok(cache_sizes_from(&text))
+}
+
+/// [`cache_volume_sizes_kib`] past its read. A volume Docker could not size
+/// (`N/A`) is left out rather than read as empty.
+fn cache_sizes_from(volumes: &str) -> HashMap<String, u64> {
+    let kind = format!("{LABEL_KIND}={KIND_CACHE}");
+    let listed: Vec<serde_json::Value> = serde_json::from_str(volumes.trim()).unwrap_or_default();
+    let text = |v: &serde_json::Value, key: &str| -> Option<String> {
+        v.get(key).and_then(|s| s.as_str()).map(String::from)
+    };
+    listed
+        .iter()
+        .filter(|v| text(v, "Labels").is_some_and(|l| l.split(',').any(|kv| kv == kind)))
+        .filter_map(|v| {
+            let bytes = parse_docker_size(&text(v, "Size")?)?;
+            Some((text(v, "Name")?, (bytes / 1024.0) as u64))
+        })
+        .collect()
 }
 
 /// Whether a failed `volume rm` was refused because a container mounts it.
@@ -4625,6 +4865,11 @@ pub(crate) async fn deliver_verdict(runner_name: &str, archive: Vec<u8>) -> anyh
     }
     Ok(())
 }
+
+/// For a container of faber's own that sits on several job networks: it must not
+/// carry packets from one to another. A container inherits the VM's
+/// `ip_forward`, which Docker turns on, so it is turned off by name.
+pub(crate) const NO_FORWARDING: [&str; 2] = ["--sysctl", "net.ipv4.ip_forward=0"];
 
 /// Label key stamped on every resource faber creates. Its presence is the
 /// authoritative answer to "is this mine?".
@@ -7341,6 +7586,40 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_cache_volume_is_found_and_sized_by_label_alone() {
+        let args = labelled_cache_ls_args();
+        assert!(args.contains(&format!("label={LABEL_KIND}={KIND_CACHE}")));
+        assert!(!args.iter().any(|a| a.contains("faber-cache-")), "{args:?}");
+
+        // Sized by the same label. A cache's name without it is not a cache, and a
+        // size Docker could not read is not a size.
+        let sizes = cache_sizes_from(
+            r#"[{"Name":"a","Labels":"org.faber.repo=owner/demo,org.faber.kind=cache","Size":"2.147483648GB"},{"Name":"faber-cache-owner-demo","Labels":"","Size":"9GB"},{"Name":"m","Labels":"org.faber.kind=git-mirror","Size":"9GB"},{"Name":"u","Labels":"org.faber.kind=cache","Size":"N/A"}]"#,
+        );
+        assert_eq!(sizes, HashMap::from([("a".to_string(), 2 * 1024 * 1024)]));
+        assert!(cache_sizes_from("not json").is_empty());
+    }
+
+    /// A cache volume made again after its removal carries the labels it had, and
+    /// only faber's.
+    #[test]
+    fn a_volume_made_again_keeps_fabers_labels() {
+        let made = marks(KIND_CACHE, "owner/demo", "42-1000");
+        let mut labels: BTreeMap<&str, &str> =
+            made.iter().filter_map(|m| m.split_once('=')).collect();
+        labels.insert("com.example.other", "x");
+        let again = own_marks(&serde_json::to_string(&labels).unwrap());
+        let sorted = |marks: &[String]| {
+            let mut kv: Vec<String> = marks.iter().filter(|m| *m != "--label").cloned().collect();
+            kv.sort();
+            kv
+        };
+        assert_eq!(sorted(&again), sorted(&made));
+        assert_eq!(again.len(), made.len());
+        assert!(own_marks("null").is_empty());
+    }
+
+    #[test]
     fn an_unlabelled_cache_volume_is_reported_never_passed_off_as_clean() {
         let legacy = cache_volume_name("owner/demo");
         let other = format!("{legacy}-x");
@@ -9587,6 +9866,68 @@ mod tests {
                 oom_kill: 1
             })
         );
+    }
+
+    /// What a job's container says of itself is checked once, when it first claims
+    /// a host OOM. Everything else is latched as read.
+    #[test]
+    fn only_a_new_claim_of_a_host_oom_is_read_again_from_outside() {
+        let read = |t| parse_mem_events(t).unwrap();
+        assert!(needs_outside_check(None, read(HOST_KILL)));
+        assert!(needs_outside_check(Some(read(QUIET)), read(HOST_KILL)));
+        assert!(!needs_outside_check(Some(read(HOST_KILL)), read(HOST_KILL)));
+        // A breach already seen decides the run, whatever is claimed later.
+        assert!(!needs_outside_check(
+            Some(read(CAP_BREACH)),
+            read(HOST_KILL)
+        ));
+        for plain in [QUIET, CAP_BREACH, NESTED_OWN_LIMIT] {
+            assert!(!needs_outside_check(None, read(plain)), "{plain}");
+        }
+    }
+
+    /// The readings of one run, the last one of a dind included: a claim the outside
+    /// reading does not bear out never counts, however often it is made.
+    #[tokio::test]
+    async fn a_claimed_host_oom_counts_only_as_read_from_outside() {
+        use std::future::ready;
+        let read = |t| parse_mem_events(t).unwrap();
+        let (killed, quiet, breach) = (read(HOST_KILL), read(QUIET), read(CAP_BREACH));
+        let mut slot = None;
+        let mut checks = OutsideChecks::default();
+        for _ in 0..=MAX_OUTSIDE_CHECKS {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(quiet))).await;
+            assert_eq!(slot, Some(quiet));
+        }
+        assert_eq!(checks.asked, MAX_OUTSIDE_CHECKS);
+        assert!(!checks.open);
+
+        // One that cannot be read again leaves no reading at all.
+        let (mut slot, mut checks) = (None, OutsideChecks::default());
+        latch_checked("d", killed, &mut slot, &mut checks, || ready(None)).await;
+        assert_eq!((slot, checks.asked), (None, 1));
+        // One that is borne out counts, and is not checked a second time.
+        for _ in 0..2 {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(killed))).await;
+            assert_eq!((slot, checks.asked), (Some(killed), 2));
+        }
+        // Any other reading is latched as it is.
+        let mut slot = None;
+        latch_checked("d", breach, &mut slot, &mut checks, || ready(Some(quiet))).await;
+        assert_eq!((slot, checks.asked), (Some(breach), 2));
+    }
+
+    #[test]
+    fn the_outside_reading_runs_in_a_container_of_its_own() {
+        let id = "a".repeat(64);
+        let a = outside_events_args("ghcr.io/owner/my-runner:1", &id);
+        let has = |pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+        assert_eq!(&a[..3], ["run", "--rm", "--pull=never"]);
+        assert!(has(["--network", "none"]) && has(["--cgroupns", "host"]));
+        assert!(has(["--entrypoint", "sh"]));
+        assert!(has(["-c", OUTSIDE_EVENTS_SCRIPT]));
+        // The id is the script's argument, never part of the script.
+        assert_eq!(&a[14..], ["sh", id.as_str()]);
     }
 
     #[test]

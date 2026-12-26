@@ -277,6 +277,13 @@ async fn with_update(w: &Web) -> StateView {
             text,
         });
     }
+    // Live too: gone once no copy of faber's token is left beside dind.
+    if let Some(text) = w.orch.token_hold().notice() {
+        view.notices.push(Notice {
+            kind: crate::mirror_beside_dind::HELD_NOTICE_KIND.to_string(),
+            text,
+        });
+    }
     view.trust_changes = w.trust_changes.list();
     view.attention = w.attention.view();
     // The figures come from the whole audit log, so a state read never waits on
@@ -1500,10 +1507,15 @@ fn judge(
 /// Everything a save over `old` refuses `next` for: [`FileConfig::validate`],
 /// a list entry it adds that the form would refuse
 /// ([`crate::settings::new_item_errors`]; one already in `old` never blocks a
-/// save), and a machine share the machine cannot hold (refused here, where a
-/// human is looking; boot only warns about one, ADR-0021).
+/// save), a topic it sets that is not GitHub's
+/// ([`crate::config::topic_problem`]; likewise), and a machine share the machine
+/// cannot hold (refused here, where a human is looking; boot only warns about
+/// one, ADR-0021).
 fn validation_errors(w: &Web, old: &FileConfig, next: &FileConfig) -> Vec<String> {
     let mut errors = next.validate();
+    if next.topic != old.topic {
+        errors.extend(crate::config::topic_problem(&next.topic));
+    }
     for e in crate::settings::new_item_errors(old, next) {
         if !errors.contains(&e) {
             errors.push(e);
@@ -1907,6 +1919,17 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, "linux_vm_waiting");
         web.orch.limiter().set_linux_vm_waiting(None);
+        assert!(with_update(&web).await.notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_still_beside_dind_is_a_live_notice() {
+        let (web, _tmp) = test_web();
+        web.orch.token_hold().find("faber-mirror-auth");
+        let notices = with_update(&web).await.notices;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, "token_beside_dind");
+        web.orch.token_hold().open();
         assert!(with_update(&web).await.notices.is_empty());
     }
 
@@ -3468,6 +3491,29 @@ mod tests {
             "{r}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text_of(&next));
+    }
+
+    /// A host that runs on a topic GitHub would not accept can still save anything
+    /// else; a save that sets such a topic is refused.
+    #[tokio::test]
+    async fn only_a_topic_a_save_sets_is_judged() {
+        let mut old = valid();
+        old.topic = "Faber".into();
+        let (w, _tmp, path) = raw_web(&text_of(&old));
+        let mut next = old.clone();
+        next.denied_actors.push("someone-else".into());
+        let (status, r) = raw_post(&w, operator(), None, false, &text_of(&next)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text_of(&next));
+
+        let mut other = next.clone();
+        other.topic = "a b".into();
+        let errors = validation_errors(&w, &next, &other);
+        assert!(
+            errors.iter().any(|e| e.contains("is not a GitHub topic")),
+            "{errors:?}"
+        );
+        assert!(validation_errors(&w, &next, &next).is_empty());
     }
 
     /// Nothing faber reads is mistaken for an unknown key: user-named entries

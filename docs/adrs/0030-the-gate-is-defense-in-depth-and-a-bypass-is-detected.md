@@ -109,6 +109,13 @@ half-enforced state to reason about.
    the rejected global pause, so it stalls only the repo whose workflow is
    misrouted.
 
+   *Clarified 2026-12-25:* "covers" is GitHub's rule, every label of the job is on
+   the runner, whatever its case, and not faber's routing rule, every label of the
+   profile is on the job. A refused job that faber routes to no profile, because it
+   asks for fewer labels or spells one differently, therefore pauses minting too.
+   Such a job is not in `refused_queued`, which lists the jobs faber routes. The cap
+   on that list does not limit the pause either.
+
 ### `record` is loud, and temporary
 
 While `record` is in force and trust bypasses have been seen in the last 7 days:
@@ -130,7 +137,9 @@ scheduled migration, not an indefinite third state.
   meant to: time for a malicious release to be noticed and yanked. faber's
   compiled default still denies `dependabot[bot]`.
 - Detection sees only runners this host minted. A peer's runner is the peer's to
-  judge.
+  judge. A runner is known by its repository and its name together (2026-12-25),
+  since a name is unique only within a repository. If a repository is renamed while a
+  job runs, that job is not judged.
 
 ## Alternatives considered
 

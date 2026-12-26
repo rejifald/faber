@@ -474,7 +474,7 @@ takes `scripts/*.test.mjs`):
 - **Control per kind:** `text` → `Input`; `int`/`float` → `Input type="number"` with the unit
   after it; `bool` → `Switch`, or `Select` of the three labels when `optional`; `enum` →
   `Select` (with the blank unstated choice when `optional`); `ceiling` → `Select` Auto / Off /
-  Number plus an `Input` when Number; `csv`/`lines` → `ListField`; `map` → `MapField`; a `sudo`
+  Number plus an `Input` when Number; `csv`/`lines` → `ListField` ("Not set." when `optional` and absent); `map` → `MapField`; a `sudo`
   or `held` field without `narrows` → `TrustRow`.
 - **Tests:** stories per kind and per state (default, changed, invalid, live, restart).
 

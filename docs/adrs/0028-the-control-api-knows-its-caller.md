@@ -11,8 +11,7 @@ owner: rejifald
 ## Status
 
 **Amended 2026-12-14 by
-[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
-(proposed). Phase 2 below is withdrawn: trust-widening changes keep needing `sudo`, and the
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**. Phase 2 below is withdrawn: trust-widening changes keep needing `sudo`, and the
 command the dashboard hands out for them becomes a tracked one. `Present` stays a root
 caller.
 
@@ -101,6 +100,9 @@ through the tray, or `sudo` on the CLI.
   (ADR-0006, ADR-0015)
 - ~~turning `require_topic` off (ADR-0027)~~. The key was dropped on
   2026-10-18 (#188): the topic is always required.
+- changing the discovery topic (added 2026-12-25): the topic is always
+  required, but which topic decides which repositories are served, so every
+  change of it is on the list.
 
 Everything else stays one call: state, pause, resume, drain, hold, pin,
 reconcile.
@@ -124,7 +126,11 @@ audit log. The paths:
 
 The list also covers what runs beside a Docker daemon (#220): a profile's
 `image` or `dind_image` while it has Docker access, and `[runner_image]
-dockerfile` while variants are built. While any profile has `drop_grants`,
+dockerfile` while variants are built. A `dind_image` other than faber's own
+also widens on a Docker profile without Docker access, a new one included,
+because it takes effect when dind is granted; unsetting it there stays one
+call. A grant of dind, on an existing or a new profile, names such an image
+in its sentence. While any profile has `drop_grants`,
 every routing change widens (#221): a rename, a removal, a reorder, a relabel
 or a new profile can move that profile's jobs where fewer grants are dropped.
 `sudo faber config apply` sends the digest of the config its dry run judged

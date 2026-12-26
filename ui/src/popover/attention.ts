@@ -64,10 +64,11 @@ function reserveRow(b: Budget, now: number): AttentionRow | null {
 
 /**
  * A retirement's identity (ADR-0064 § 2), shared with the dashboard's row for the same profile so a
- * dismissal holds on both: its profile and cutoff, and whether it is urgent, so turning urgent shows it again.
+ * dismissal holds on both: its profile and cutoff, and whether it is urgent or unconfirmed, so turning
+ * urgent or being confirmed shows it again.
  */
 export const retireIdent = (r: NonNullable<DaemonState['runner_retirements']>[number]) =>
-  `${r.profile}@${r.cutoff ?? ''}${r.urgent ? ':urgent' : ''}`;
+  `${r.profile}@${r.cutoff ?? ''}${r.urgent ? ':urgent' : r.unconfirmed ? ':unconfirmed' : ''}`;
 
 // Keyed by its first profile, like the dashboard's row for it.
 function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev: Severity): AttentionRow {
@@ -75,7 +76,7 @@ function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev
   const more = list.length > 1 ? ` (+${list.length - 1} more)` : '';
   const d = r.days_remaining;
   const head =
-    d > 1 ? `Runner retiring in ${d} days` : d === 1 ? 'Runner retiring tomorrow' : d === 0 ? 'Runner retiring today' : 'Runner retired';
+    r.unconfirmed ? 'Runner may be retiring' : d > 1 ? `Runner retiring in ${d} days` : d === 1 ? 'Runner retiring tomorrow' : d === 0 ? 'Runner retiring today' : 'Runner retired';
   return {
     key: `retire:${r.profile}`,
     sev,
@@ -84,10 +85,12 @@ function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev
     // every profile in it, so any joining or leaving shows the row again.
     ident: list.length === 1 ? retireIdent(r) : list.map(retireIdent).join(','),
     // A runner already past its cutoff runs no job; one still retiring does.
-    blocking: d < 0,
+    blocking: d < 0 && !r.unconfirmed,
     parts: [
       { strong: `${head}: ${r.profile}` },
-      `${more} — actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Rebuild with a newer RUNNER_VERSION.`,
+      r.unconfirmed
+        ? `${more} — only one repo's jobs say actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Check the image's version.`
+        : `${more} — actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}. Rebuild with a newer RUNNER_VERSION.`,
     ],
   };
 }
@@ -472,6 +475,18 @@ export function updateRows(u: UpdateView | undefined): AttentionRow[] {
     });
   }
   return rows;
+}
+
+/**
+ * ADR-0034: the CLI copy is older than the daemon until the operator promotes it. The words are the
+ * line every CLI command prints, its backticked command set in mono.
+ */
+export function cliCopyRows(c: DaemonState['cli_copy']): AttentionRow[] {
+  if (!c?.line) return [];
+  const [head, ...rest] = c.line.split(': ');
+  const tail = `: ${rest.join(': ')}`.split('`').map((t, i): Part => (i % 2 ? { mono: t } : t));
+  // The whole line is the identity: with digits masked, a dismissal would hide every later gap.
+  return [{ key: 'cli-copy', sev: 'warn', icon: 'alert', ident: c.line, parts: [{ strong: head }, ...tail.filter(Boolean)] }];
 }
 
 /** The app's own update (ADR-0034): it installs itself, so these only report. */
