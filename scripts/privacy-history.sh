@@ -8,8 +8,10 @@
 # Writes into <directory>:
 #   commits.txt        every commit message
 #   people.txt         every author's and committer's name and address
-#   paths.txt          every path a commit adds or changes
-#   added.txt          every line a commit adds
+#   paths.txt          every path a commit adds or changes, each `/` written as a
+#                      space, so that a directory name is not read as an absolute
+#                      path (the scanner joins words across any separator)
+#   added.txt          every line a commit adds, without the file headers
 #   blob-<id>.bin      every file a commit adds or changes that is not plain UTF-8
 #                      text, or is a PDF, whole: the scanner decides what it is
 #                      (`git log --find-object=<id>` names its commit)
@@ -49,8 +51,9 @@ text() {
 
 git log --format=%B "$range" | text > "$out/commits.txt"
 git log --format='%an%n%ae%n%cn%n%ce' "$range" | text | LC_ALL=C sort -u > "$out/people.txt"
-history --format= --name-only | text | LC_ALL=C sort -u > "$out/paths.txt"
-history --format= --patch | text | LC_ALL=C sed -n 's/^+//p' > "$out/added.txt"
+history --format= --name-only | text | LC_ALL=C tr / ' ' | LC_ALL=C sort -u > "$out/paths.txt"
+# Only lines inside a hunk: a `+++ b/...` file header is not something the commit added.
+history --format= --patch | text | LC_ALL=C awk '/^diff /{h=0} /^@@ /{h=1} h && /^\+/{print substr($0, 2)}' > "$out/added.txt"
 
 # What the patch above does not show whole: git leaves a binary out, and may take a
 # compressed file for text. A PDF or a bzip2 file can be all ASCII.

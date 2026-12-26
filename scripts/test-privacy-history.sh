@@ -31,6 +31,7 @@ printf 'hidden line\n' > hidden.dat
 printf 'hidden.dat -diff\n' > .gitattributes
 printf 'null file\n' > 'a name with spaces.txt'
 printf 'odd\0name\n' > $'tab\tand "quote".bin'
+mkdir -p src/home && printf 'panel line\n' > src/home/panel.txt
 printf '%%PDF-1.4\nascii only\n' > paper.pdf
 printf '\377\376w\0i\0d\0e\0\n\0' > wide.txt
 printf 'wide.txt diff\n' >> .gitattributes
@@ -61,6 +62,12 @@ has added.txt "passing line"
 has paths.txt "passing-name.txt"
 has paths.txt "a name with spaces.txt"
 has paths.txt "renamed.txt"
+
+# A directory named like a home is a relative path, not one in someone's home.
+has added.txt "panel line"
+has paths.txt "src home panel.txt"
+lacks added.txt "/home/"
+lacks paths.txt "/home/"
 for message in "first commit" "second commit" "merge commit"; do has commits.txt "$message"; done
 for who in "Ada Author" ada@example.com "Cy Committer" cy@example.com; do has people.txt "$who"; done
 
