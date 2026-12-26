@@ -1566,8 +1566,11 @@ pub struct RunnerRetirementView {
     pub cutoff: String,
     /// Whole UTC days until then; `0` on the day, negative once it has passed.
     pub days_remaining: i64,
-    /// At most three days remain, or none do.
+    /// At most three days remain, or none do, and on a profile several repos use,
+    /// jobs of two of them have said so.
     pub urgent: bool,
+    /// Several repos use the profile, and only one's jobs have said so.
+    pub unconfirmed: bool,
     /// The job whose annotation said so, and when faber read it, epoch ms.
     pub job_id: u64,
     pub seen_ms: u64,
@@ -4599,19 +4602,34 @@ impl Orchestrator {
         let Some(profile) = profile_idx.and_then(|i| self.cfg.profiles.get(i)) else {
             return;
         };
-        self.observe_retirement(&profile.name, job_id, ran, messages);
+        self.observe_retirement(&profile.name, "owner/demo", job_id, ran, messages);
     }
 
     /// Record what one job's annotations said about `profile`'s runner, and log
     /// the edge: the warning appearing, changing or clearing.
-    fn observe_retirement(&self, profile: &str, job_id: u64, ran: bool, messages: &[&str]) {
-        let found = runner_retirement::find_deprecation(messages);
+    fn observe_retirement(
+        &self,
+        profile: &str,
+        repo: &str,
+        job_id: u64,
+        ran: bool,
+        messages: &[&str],
+    ) {
         let now = now_ms();
-        let change = self
-            .retirements
-            .lock()
-            .unwrap()
-            .observed(profile, job_id, found, ran, now);
+        let found = runner_retirement::find_deprecation(messages, now);
+        // A notice whose date is past raises nothing, and is no sign of a new
+        // runner either.
+        let silent = messages
+            .iter()
+            .all(|m| runner_retirement::parse_deprecation(m).is_none());
+        let change = self.retirements.lock().unwrap().observed(
+            profile,
+            repo,
+            job_id,
+            found,
+            ran && silent,
+            now,
+        );
         match change {
             // The warning itself follows from `log_retirements`, for which a new
             // one is always due.
@@ -4628,14 +4646,14 @@ impl Orchestrator {
     }
 
     /// Log each standing runner-retirement warning not yet logged today: a
-    /// warning while the cutoff is more than [`runner_retirement::URGENT_DAYS`]
-    /// away, an error from then on.
+    /// warning until it is urgent ([`runner_retirement::Warning::urgent`]), an
+    /// error from then on.
     fn log_retirements(&self, now: u64) {
         let due = self.retirements.lock().unwrap().log_due(now);
-        for (profile, d) in due {
+        for (profile, w) in due {
             let text =
-                runner_retirement::warning_text(&profile, self.profile_image(&profile), &d, now);
-            if runner_retirement::days_remaining(d.cutoff, now) <= runner_retirement::URGENT_DAYS {
+                runner_retirement::warning_text(&profile, self.profile_image(&profile), &w, now);
+            if w.urgent(now) {
                 error!("{text}");
             } else {
                 warn!("{text}");
@@ -4653,12 +4671,13 @@ impl Orchestrator {
                 let image = self.profile_image(&profile);
                 let days = runner_retirement::days_remaining(d.cutoff, now);
                 RunnerRetirementView {
-                    message: runner_retirement::warning_text(&profile, image, d, now),
+                    message: runner_retirement::warning_text(&profile, image, &w, now),
                     image: image.map(str::to_string),
                     runner_version: d.version.clone(),
                     cutoff: d.cutoff.iso(),
                     days_remaining: days,
-                    urgent: days <= runner_retirement::URGENT_DAYS,
+                    urgent: w.urgent(now),
+                    unconfirmed: w.unconfirmed,
                     job_id: w.job_id,
                     seen_ms: w.seen_ms,
                     profile,
@@ -9306,7 +9325,13 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
     for (profile, c) in due {
         // Without Checks: read the annotation cannot be read here, so the
         // warning is off for this repo; the client warned once (ADR-0027).
-        if orch.gh.blocked(&c.repo, Permission::ChecksRead) {
+        let refused = || orch.gh.blocked(&c.repo, Permission::ChecksRead);
+        let unreadable = || {
+            let mut retirements = orch.retirements.lock().unwrap();
+            retirements.unreadable(&profile, &c.repo);
+        };
+        if refused() {
+            unreadable();
             continue;
         }
         let job = match orch.gh.job(&c.repo, c.job_id).await {
@@ -9331,12 +9356,15 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
                     "runner retirement: annotations for job {} in {}: {e}",
                     c.job_id, c.repo
                 );
+                if refused() {
+                    unreadable();
+                }
                 continue;
             }
         };
         let messages: Vec<&str> = annotations.iter().map(String::as_str).collect();
         let ran = job.steps.as_ref().is_some_and(|s| !s.is_empty());
-        orch.observe_retirement(&profile, job.id, ran, &messages);
+        orch.observe_retirement(&profile, &c.repo, job.id, ran, &messages);
     }
     orch.log_retirements(now_ms());
 }
@@ -24105,7 +24133,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_runner_deprecation_annotation_warns_without_touching_health() {
         const ANN: &str = "Runner Version 2.335.1 will no longer be able to run jobs on \
-                           September 24, 2026, please update your runner version.";
+                           September 24, 2099, please update your runner version.";
         let (orch, _tmp) = test_orch_with(profiles());
         orch.note_minted("owner/demo", "faber-5-100", 5, 0);
 
@@ -24122,7 +24150,7 @@ pub(crate) mod tests {
         let r = &view.runner_retirements[0];
         assert_eq!(r.profile, "linux-docker");
         assert_eq!(r.runner_version, "2.335.1");
-        assert_eq!(r.cutoff, "2026-09-24");
+        assert_eq!(r.cutoff, "2099-09-24");
         assert_eq!(r.job_id, 5);
         assert!(r.message.contains("2.335.1"), "{}", r.message);
         assert_eq!(
@@ -24190,7 +24218,7 @@ pub(crate) mod tests {
             } else if request.starts_with("GET /repos/owner/demo/check-runs/102/annotations") {
                 (
                     "200 OK",
-                    r#"[{"message":"Runner Version 2.335.1 will no longer be able to run jobs on September 24, 2026, please update your runner version."}]"#,
+                    r#"[{"message":"Runner Version 2.335.1 will no longer be able to run jobs on September 24, 2099, please update your runner version."}]"#,
                 )
             } else {
                 ("404 Not Found", r#"{"message":"stand-in"}"#)
@@ -24229,7 +24257,7 @@ pub(crate) mod tests {
         let view = orch.view().await;
         assert!(view.healthy);
         assert_eq!(view.runner_retirements.len(), 1);
-        assert_eq!(view.runner_retirements[0].cutoff, "2026-09-24");
+        assert_eq!(view.runner_retirements[0].cutoff, "2099-09-24");
     }
 
     // --- CI verdicts on finished runs (ADR-0044) ---------------------------

@@ -643,6 +643,8 @@ export interface DaemonState {
     profile: string;
     days_remaining: number;
     urgent?: boolean;
+    /** Several repos use the profile and only one's jobs reported it: a "may", not a fact. */
+    unconfirmed?: boolean;
     runner_version?: string;
     cutoff?: string;
     image?: string | null;

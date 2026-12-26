@@ -183,13 +183,13 @@ function retirementAlarms(s: DaemonState): Alarm[] {
     .map((r) => {
       const a: Alarm = {
         ...alarm(`retire:${r.profile}`, r.urgent ? 'bad' : 'warn', [
-          { strong: `Runner retiring: ${r.profile}` },
+          { strong: `${r.unconfirmed ? 'Runner may be retiring' : 'Runner retiring'}: ${r.profile}` },
           ` — ${r.message || `actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}`}`,
         ]),
         ident: retireIdent(r),
       };
       // Past its cutoff the runner takes no job; before it, it does.
-      return r.days_remaining < 0 ? blocking(a) : a;
+      return r.days_remaining < 0 && !r.unconfirmed ? blocking(a) : a;
     });
 }
 
