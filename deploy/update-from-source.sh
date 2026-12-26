@@ -453,7 +453,7 @@ check_plan() {
   fi
   # setup shows a new password of the macOS session's account once, on its output,
   # and this script keeps that in a log. The plan may break the line.
-  if tr -s '[:space:]' ' ' <<<"$plan" | grep -Eq 'and shown once|you type it into .dscl'; then
+  if tr -s '[:space:]' ' ' <<<"$plan" | grep -Eq 'and shown once|you type it into'; then
     die "setup would set a password, and shows a new one once: run setup by hand, where no log keeps it (guide/manual-update.md)"
   fi
   for section in accounts directories; do
