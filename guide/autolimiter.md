@@ -719,7 +719,12 @@ design. Here is the short version.
   freeze and thaw is audited as `kind: "freeze"`. It freezes only where the floor
   is stated and non-zero; with the floor off it still thaws any job it finds
   frozen, which on every Docker host includes a faber runner paused by hand
-  (ADR-0032 §2, #111).
+  (ADR-0032 §2, #111). When the Mac's volume is the one below 3 GiB, a macOS VM job
+  counts too: if it is the newest job, faber stops its VM, which fails the job and
+  deletes its clone. It stops no second one until that volume has been read at least
+  60 s after the last teardown. The stop is audited as `kind: "freeze"`,
+  `action: "stopped"`, its outcome says why, and auto-retry never re-runs it
+  (ADR-0024, amendment 2026-12-25).
 - **The reading.** A loop of its own runs `df` on the Docker volume every 10 s,
   independent of any Docker call. A reading that failed or is over 2 minutes old
   is no evidence, and the gate stays open. `/api/state` shows it as `budget.disk`,
