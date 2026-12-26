@@ -928,6 +928,7 @@ mod tests {
             prevent_sleep: None,
             prevent_sleep_while_busy: None,
             dind_requires_label: None,
+            dind_repos: None,
             speed_hints: true,
         }
     }
