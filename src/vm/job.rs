@@ -64,6 +64,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -457,6 +458,39 @@ pub fn macos_job_endpoint(record: &crate::platform::record::SetupRecord) -> Endp
         path: crate::platform::vm_supervisor_socket(),
         peer_uid: record.faber_vm_uid(),
     })
+}
+
+/// The state directory of the supervisor that runs macOS VMs for `record`,
+/// where it keeps their guest consoles: the home [`macos_job_endpoint`]'s
+/// socket is under. With no record no supervisor is reached, so no VM ran;
+/// the session account's is named then. Pure.
+pub fn macos_state_dir(record: Option<&crate::platform::record::SetupRecord>) -> PathBuf {
+    let home = match record {
+        Some(r) if session_endpoint(r).is_none() => crate::platform::vm_home(),
+        _ => PathBuf::from(crate::platform::layout::FABER_MAC_HOME),
+    };
+    home.join("state")
+}
+
+/// A setup record with or without the session account, for tests of what
+/// depends on it.
+#[cfg(test)]
+pub(super) fn record_for_tests(session_account: bool) -> crate::platform::record::SetupRecord {
+    let mut record = crate::platform::record::SetupRecord::from_json(
+        br#"{"schema": 1, "operator": {"uid": 501, "name": "owner"},
+            "accounts": {"faber": {"uid": 451, "gid": 451},
+                         "faber_vm": {"uid": 452, "gid": 452}},
+            "installed": {"version": "0.4.0"}, "migrated_from": null,
+            "artifacts": []}"#,
+    )
+    .unwrap();
+    record.accounts.faber_mac =
+        session_account.then_some(crate::platform::record::SessionAccount {
+            uid: 600,
+            gid: 20,
+            reboot_mode: None,
+        });
+    record
 }
 
 impl VmSupervisor for ProductionSupervisor {
@@ -1492,7 +1526,10 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                     };
                     msg.push_str(&format!(
                         "; the guest's console, with {lines}, is kept: `{}`",
-                        job_failed_log_command(image.unwrap_or("<image>"))
+                        job_failed_log_command(
+                            crate::platform::setup_record(),
+                            image.unwrap_or("<image>")
+                        )
                     ));
                 }
                 End::Failed(anyhow!(msg))
@@ -1559,19 +1596,26 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
 /// VM that stopped without finishing and without faber asking: the agent's
 /// `FABER-AGENT handoff` line per step of starting the runner
 /// (docs/vm-agent-protocol.md, *The hand-off's console lines*). Like the
-/// verification's ([`super::verify::verify_log_path`]), it is in the session
-/// account's state directory, readable by root and that account only, and faber
-/// never reads it. Pure.
-pub fn job_failed_log_path(image: &str) -> std::path::PathBuf {
-    std::path::Path::new(crate::platform::layout::FABER_MAC_HOME)
-        .join("state")
-        .join(format!("job-{image}-failed-latest.log"))
+/// verification's ([`super::verify::verify_log_path`]), it is in
+/// [`macos_state_dir`] for `record`, readable by root and that supervisor's
+/// account only, and faber never reads it. Pure.
+pub fn job_failed_log_path(
+    record: Option<&crate::platform::record::SetupRecord>,
+    image: &str,
+) -> PathBuf {
+    macos_state_dir(record).join(format!("job-{image}-failed-latest.log"))
 }
 
 /// The operator's command to read [`job_failed_log_path`]: `cat -v`, so no guest
 /// byte reaches the terminal as a control sequence. Display only. Pure.
-pub fn job_failed_log_command(image: &str) -> String {
-    format!("sudo cat -v {}", job_failed_log_path(image).display())
+pub fn job_failed_log_command(
+    record: Option<&crate::platform::record::SetupRecord>,
+    image: &str,
+) -> String {
+    format!(
+        "sudo cat -v {}",
+        job_failed_log_path(record, image).display()
+    )
 }
 
 /// Provision a macOS VM for one job and run it to completion (ADR-0026).
@@ -3134,11 +3178,40 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_job_log_is_in_the_session_accounts_state_directory() {
+    fn without_the_session_account_the_failed_job_log_is_in_faber_vms_state_directory() {
+        let log = crate::platform::vm_home().join("state/job-xcode-27.1-failed-latest.log");
         assert_eq!(
-            job_failed_log_command("xcode-27.1"),
-            "sudo cat -v /var/db/faber-mac/state/job-xcode-27.1-failed-latest.log"
+            job_failed_log_command(Some(&record_for_tests(false)), "xcode-27.1"),
+            format!("sudo cat -v {}", log.display())
         );
+    }
+
+    #[test]
+    fn the_state_directory_is_under_the_home_of_the_socket_jobs_go_to() {
+        for session_account in [false, true] {
+            let record = record_for_tests(session_account);
+            let socket = macos_job_endpoint(&record).path;
+            // `<home>/run/supervisor.sock` and `<home>/state`.
+            assert_eq!(
+                Some(macos_state_dir(Some(&record)).as_path()),
+                socket
+                    .parent()
+                    .and_then(|run| run.parent())
+                    .map(|home| home.join("state"))
+                    .as_deref(),
+                "session account: {session_account}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_failed_job_log_is_in_the_session_accounts_state_directory() {
+        for record in [Some(record_for_tests(true)), None] {
+            assert_eq!(
+                job_failed_log_command(record.as_ref(), "xcode-27.1"),
+                "sudo cat -v /var/db/faber-mac/state/job-xcode-27.1-failed-latest.log"
+            );
+        }
         for (r, word) in [
             (StopReason::Requested, "requested"),
             (StopReason::GuestShutdown, "guest_shutdown"),
