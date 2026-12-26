@@ -33,8 +33,8 @@
 //!
 //! # The root invariant
 //!
-//! Root never executes or trusts anything `_faber` or `_faber_vm` can write.
-//! Setup refuses to run from a binary either account could have replaced
+//! Root never executes or trusts anything faber's accounts can write.
+//! Setup refuses to run from a binary one of them could have replaced
 //! ([`exe`]), runs every tool by absolute path ([`tools`]), writes into
 //! `_faber`'s directories only through descriptors that refuse symlinks
 //! ([`fsx`]), copies only regular files their account owns, and never parses a

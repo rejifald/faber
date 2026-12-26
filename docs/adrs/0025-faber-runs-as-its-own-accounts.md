@@ -139,6 +139,14 @@ faber becomes a LaunchDaemon in the system domain, started at boot with nobody
 logged in. There is no visible account and no auto-login anywhere in the design.
 On Linux the same split uses ordinary system users.
 
+**Note, 2026-12-25: the root checks cover every account.** ADR-0051 added a
+third account, `_faber_mac`. Root uses no binary or archive that any of the
+three owns or can write. `_faber_mac`'s primary group is `staff`, so on a host
+that has the account, setup, uninstall and the other root commands refuse one
+that `staff` can write, such as a build made under umask 002. A host without the
+account is judged by the other two. Setup also refuses to change the owner or
+mode of a file that has a second link.
+
 **Why not one account.** An account shared with job-facing code exposes more
 than files. Whatever runs as faber's account can edit faber's config, reload its
 service definition, and run the faber binary with arguments of its choosing.

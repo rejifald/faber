@@ -327,40 +327,28 @@ async fn cancellable<T>(work: impl std::future::Future<Output = T>, state: &str)
     }
 }
 
-/// Refuse to act as root from a binary `_faber` or `_faber_vm` could have
-/// replaced, as setup and uninstall do (ADR-0025's root invariant).
+/// Refuse to act as root from a binary faber's accounts could have replaced, as
+/// setup and uninstall do (ADR-0025's root invariant): the accounts as they are
+/// now, and the ids the setup record holds for them.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_binary(record: &crate::platform::SetupRecord) -> Result<()> {
-    use crate::platform::layout::{Os, FABER_ACCOUNT, FABER_VM_ACCOUNT};
-    use crate::setup::exe::{self, Untrusted};
+    use crate::platform::layout::Os;
+    use crate::setup::accounts::probe_faber_accounts;
+    use crate::setup::exe;
     use crate::setup::tools::SystemRunner;
 
     let exe_path = std::env::current_exe().context("finding this binary")?;
     let chain = exe::chain_of(&exe_path)
         .with_context(|| format!("reading the owners of {}", exe_path.display()))?;
-    // The operator group too: `_faber` is in it, and on Linux runs as it.
-    let mut untrusted = Untrusted {
-        uids: vec![record.faber_uid(), record.faber_vm_uid()],
-        gids: [record.faber_gid(), record.faber_vm_gid()]
-            .into_iter()
-            .chain(record.operator_gid())
-            .collect(),
-    };
-    let mut runner = SystemRunner;
-    for name in [FABER_ACCOUNT, FABER_VM_ACCOUNT] {
-        untrusted
-            .gids
-            .extend(crate::setup::accounts::probe_groups_of(&mut runner, name));
-    }
-    if Os::HOST == Os::Linux {
-        if let Ok(Some(docker)) =
-            crate::setup::accounts::probe_group(Os::HOST, &mut runner, "docker")
-        {
-            if docker.has_member(FABER_ACCOUNT) {
-                untrusted.gids.push(docker.gid);
-            }
-        }
-    }
+    let mut untrusted = probe_faber_accounts(Os::HOST, &mut SystemRunner)?.untrusted;
+    untrusted
+        .uids
+        .extend([record.faber_uid(), record.faber_vm_uid()]);
+    untrusted.uids.extend(record.faber_mac_uid());
+    untrusted
+        .gids
+        .extend([record.faber_gid(), record.faber_vm_gid()]);
+    untrusted.gids.extend(record.operator_gid());
     exe::verdict(&chain, &untrusted).map_err(|reason| anyhow!(exe::refusal(&reason)))
 }
 

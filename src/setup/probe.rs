@@ -59,6 +59,7 @@ pub async fn gather(opts: PlanOpts, runner: &mut dyn Runner) -> Result<HostState
     } else {
         Vec::new()
     };
+    let mac_ids = accounts::probe_session_ids(os, runner);
     let admins = match os {
         Os::MacOs => accounts::probe_group(os, runner, "admin")?
             .map(|g| g.members)
@@ -175,6 +176,7 @@ pub async fn gather(opts: PlanOpts, runner: &mut dyn Runner) -> Result<HostState
         operator_group,
         faber_groups,
         vm_groups,
+        mac_ids,
         admins,
         docker_group,
         dirs,
@@ -430,6 +432,10 @@ pub(super) fn probe_bin(path: &Path) -> BinProbe {
 pub(super) fn probe_file(path: &Path) -> FileProbe {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => FileProbe::NotRegular("a symlink".into()),
+        Ok(m) if m.is_file() && m.nlink() != 1 => FileProbe::NotRegular(format!(
+            "a file with {} links (another name for it could be a file root owns)",
+            m.nlink()
+        )),
         Ok(m) if m.is_file() => FileProbe::File {
             uid: m.uid(),
             gid: m.gid(),
