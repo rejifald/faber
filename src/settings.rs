@@ -365,9 +365,11 @@ const TRUST_FIELDS: &[FieldSpec] = &[
         sudo: Some("sudo faber config set gate.allow_public_repos true"),
         narrow: narrow("Turn off", "false"),
         hint: Some(
-            "Off = private repos only, refused before any other check. On, anyone can queue \
-             jobs against a watched public repo — fork PRs are still refused, but this widens \
-             what the machine will run.",
+            "Off = private repos only. On, this host runs public repos at your own risk. That is \
+             supported only on a repo whose pull requests are off, or limited to collaborators. \
+             faber refuses code by anyone who isn't the repo's owner, an organization member or \
+             a collaborator, in a pull request (fork or not) or a merge-queue run that carries \
+             one: before it starts a runner, and again at job start for Docker jobs.",
         ),
         ..f("gate.allow_public_repos", "Service public repos", "bool")
     },
@@ -1443,6 +1445,25 @@ mod tests {
                 env: Default::default(),
             }],
             ..FileConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_public_repos_hint_names_the_risk_the_condition_and_the_refusal() {
+        // ADR-0059 §7.
+        let field = TRUST_FIELDS
+            .iter()
+            .find(|f| f.key == "gate.allow_public_repos")
+            .expect("the field exists");
+        let hint = field.hint.expect("it has a hint");
+        for said in [
+            "at your own risk",
+            "pull requests are off, or limited to collaborators",
+            "refuses code by anyone who isn't the repo's owner, an organization member or a \
+             collaborator",
+            "before it starts a runner, and again at job start for Docker jobs",
+        ] {
+            assert!(hint.contains(said), "missing {said:?}: {hint}");
         }
     }
 

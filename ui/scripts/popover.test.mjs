@@ -796,6 +796,16 @@ test('an expiring token is one dismissable warn row; no other credential state a
   assert.equal(attention.daemonRows(fx.tokenExpiring.state, fx.NOW).filter((r) => r.key === 'credential-expiring').length, 1);
 });
 
+test('public repos allowed is one dismissable warn row, exactly while the gate says so (ADR-0059 § 7)', () => {
+  const rows = (gate) => attention.daemonRows({ gate }, fx.NOW).filter((r) => r.key === 'gate-public');
+  const [row, ...rest] = rows({ allow_public_repos: true });
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.match(attention.plainText(row.parts), /^Public repos allowed — at your own risk\..*pull requests off, or limited to collaborators/);
+  for (const gate of [{ allow_public_repos: false }, { allow_public_repos: 'true' }, {}, null, undefined]) assert.deepEqual(rows(gate), [], JSON.stringify(gate));
+});
+
 test('a dismissal follows the row identity: moving figures keep it hidden, new words show it', () => {
   const row = (cores) => ({ key: 'warning:cpu:x', sev: 'warn', icon: 'alert', parts: [`x wants ${cores} cores, held at 4`] });
   assert.equal(attention.rowIdent(row('6')), 'x wants # cores, held at #');

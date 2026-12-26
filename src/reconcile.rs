@@ -5394,7 +5394,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         // One repo's transient API error must not abort the whole cycle — but
         // "must not abort" is not "must not be recorded". A repo whose scan fails
         // every cycle (a token that lost `repo` scope, a repo made public,
-        // sustained 403s) is silently never serviced, and the only prior evidence
+        // sustained 403s) silently gets no runners, and the only prior evidence
         // was a `tracing` line among thousands. Recorded per repo, on transitions
         // only, so the persistent case stands out from the transient one.
         let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live, &mut started)

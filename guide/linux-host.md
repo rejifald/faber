@@ -50,7 +50,8 @@ one.
 
 The VM runtime and the wall are the next slice of #198, and need their own ADR.
 Until then, give a Linux host only private repositories whose authors you would
-trust with root on that machine. faber refuses public repositories everywhere.
+trust with root on that machine. faber refuses public repositories unless
+`[gate] allow_public_repos` is on; leave it off here.
 
 ## Requirements
 
