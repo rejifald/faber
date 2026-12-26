@@ -57,6 +57,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::Deserialize;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::config::{DriftMode, DriftPolicy, RepoConfig, ResolvedPolicy};
@@ -475,6 +477,15 @@ fn pinned_truth(pinned: String) -> Result<String, String> {
     }
 }
 
+/// The largest lockfile read into memory.
+const LOCKFILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// The largest `.faber/config.toml` read into memory.
+const REPO_CONFIG_MAX_BYTES: usize = 64 * 1024;
+/// How many repo files may be in memory at once, held across the read and the
+/// parse: every queued job reads them, before admission limits anything.
+static REPO_FILE_READS: Semaphore = Semaphore::const_new(REPO_FILE_READ_SLOTS);
+const REPO_FILE_READ_SLOTS: usize = 4;
+
 /// Read the baked label, the resolved policy and the pinned lockfile version, and
 /// compare them. Takes no action of any kind — see [`act`].
 ///
@@ -520,24 +531,34 @@ async fn read_truths(
     // 4. Pinned truth: the resolved root @playwright/test from package-lock.json,
     //    read at the tree the job actually checks out — falling back to the head
     //    SHA if that specific ref can't be read (see `read_repo_file`).
-    let pinned =
-        match read_repo_file(gh, owner_repo, "package-lock.json", content_ref, head_sha).await {
-            Ok(Some(bytes)) => match pinned_from_npm_lock(&bytes).map(pinned_truth) {
-                Some(Ok(v)) => v,
-                Some(Err(why)) => return Truths::Indeterminate(why),
-                None => {
-                    return Truths::Indeterminate(
-                        "package-lock.json has no resolved @playwright/test".to_string(),
-                    )
-                }
-            },
-            Ok(None) => {
+    let permit = REPO_FILE_READS.acquire().await;
+    let pinned = match read_repo_file(
+        gh,
+        owner_repo,
+        "package-lock.json",
+        content_ref,
+        head_sha,
+        LOCKFILE_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(Some(bytes)) => match pinned_from_npm_lock(&bytes).map(pinned_truth) {
+            Some(Ok(v)) => v,
+            Some(Err(why)) => return Truths::Indeterminate(why),
+            None => {
                 return Truths::Indeterminate(
-                    "no package-lock.json at content ref or head SHA".to_string(),
+                    "package-lock.json has no resolved @playwright/test".to_string(),
                 )
             }
-            Err(e) => return Truths::Indeterminate(format!("reading package-lock.json: {e}")),
-        };
+        },
+        Ok(None) => {
+            return Truths::Indeterminate(
+                "no package-lock.json at content ref or head SHA".to_string(),
+            )
+        }
+        Err(e) => return Truths::Indeterminate(format!("reading package-lock.json: {e}")),
+    };
+    drop(permit);
 
     // 5. Compare. High confidence: both versions known and genuinely different.
     if versions_match(&baked, &pinned) {
@@ -605,7 +626,17 @@ async fn fetch_repo_config(
     head_sha: &str,
     content_ref: &str,
 ) -> Option<RepoConfig> {
-    match read_repo_file(gh, owner_repo, ".faber/config.toml", content_ref, head_sha).await {
+    let _permit = REPO_FILE_READS.acquire().await;
+    match read_repo_file(
+        gh,
+        owner_repo,
+        ".faber/config.toml",
+        content_ref,
+        head_sha,
+        REPO_CONFIG_MAX_BYTES,
+    )
+    .await
+    {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
             Ok(text) => match toml::from_str::<RepoConfig>(text) {
                 Ok(cfg) => Some(cfg),
@@ -650,12 +681,21 @@ async fn read_repo_file(
     path: &str,
     content_ref: &str,
     head_sha: &str,
+    max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, GithubError> {
     if content_ref == head_sha {
-        return gh.get_file_at_ref(owner_repo, path, head_sha).await;
+        return gh
+            .get_file_at_ref(owner_repo, path, head_sha, max_bytes)
+            .await;
     }
-    match gh.get_file_at_ref(owner_repo, path, content_ref).await {
-        Ok(None) => gh.get_file_at_ref(owner_repo, path, head_sha).await,
+    match gh
+        .get_file_at_ref(owner_repo, path, content_ref, max_bytes)
+        .await
+    {
+        Ok(None) => {
+            gh.get_file_at_ref(owner_repo, path, head_sha, max_bytes)
+                .await
+        }
         other => other,
     }
 }
@@ -766,13 +806,24 @@ async fn clear(gh: &Github, owner_repo: &str, head_sha: &str, pinned: &str) -> D
 /// runtime resolves the baked browsers against. `None` on any shape faber can't
 /// read confidently (a v1 lockfile with no `packages`, a missing entry, non-JSON).
 fn pinned_from_npm_lock(bytes: &[u8]) -> Option<String> {
-    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let version = root
-        .get("packages")?
-        .get("node_modules/@playwright/test")?
-        .get("version")?
-        .as_str()?
-        .trim();
+    // Typed, so that only the one string is kept: a tree of every value costs
+    // many times the file's size.
+    #[derive(Deserialize)]
+    struct Lock {
+        packages: Option<Packages>,
+    }
+    #[derive(Deserialize)]
+    struct Packages {
+        #[serde(rename = "node_modules/@playwright/test")]
+        playwright: Option<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        version: Option<String>,
+    }
+    let lock: Lock = serde_json::from_slice(bytes).ok()?;
+    let version = lock.packages?.playwright?.version?;
+    let version = version.trim();
     (!version.is_empty()).then(|| version.to_string())
 }
 
@@ -927,6 +978,39 @@ mod tests {
     #[test]
     fn non_json_lockfile_is_none() {
         assert_eq!(pinned_from_npm_lock(b"not json at all"), None);
+    }
+
+    /// A repo file is read and parsed only while a slot is held.
+    #[tokio::test]
+    async fn a_repo_file_read_waits_for_a_slot() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh = Github::at(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let all = REPO_FILE_READS
+            .acquire_many(REPO_FILE_READ_SLOTS as u32)
+            .await
+            .expect("never closed");
+        let read = fetch_repo_config(&gh, "owner/demo", "deadbeef", "deadbeef");
+        tokio::pin!(read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut read)
+                .await
+                .is_err(),
+            "no slot, no read"
+        );
+        drop(all);
+        assert!(read.await.is_some(), "an empty file is a valid override");
     }
 
     #[test]
