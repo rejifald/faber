@@ -8,7 +8,8 @@
 # group, and change it from the dashboard's Settings page.
 
 # Private repos carrying this GitHub topic are the ones faber watches. Tag a
-# repo to opt it in, untag to opt out. Public repos are never serviced.
+# repo to opt it in, untag to opt out. Public repos are refused unless
+# `[gate] allow_public_repos` is on, at your own risk (guide/operating.md).
 topic = "faber"
 
 poll_interval_secs = 20

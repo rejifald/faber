@@ -239,10 +239,13 @@
 //! # `repository_dispatch` and `release` are under the ceiling but opt-in: they
 //! # are off unless you append them to this list.
 //! allowed_events = ["push", "pull_request", "workflow_dispatch", "schedule", "merge_group"]
-//! # Service public repos. Default false = a public repo is refused outright,
-//! # ahead of every other check. Turning it on weakens nothing else — fork PRs
-//! # stay refused and the event ceiling is unchanged — but it does mean strangers
-//! # can queue jobs against a repo faber watches.
+//! # Service public repos. Default false = a public repo is refused outright.
+//! # Turning it on is at your own risk, and supported only on a public repo whose
+//! # pull requests are off, or limited to collaborators. faber refuses code by
+//! # anyone who isn't the repo's owner, an organization member or a collaborator,
+//! # in a pull request (fork or not) or a merge-queue run that carries one: before
+//! # it starts a runner, and again at job start for Docker jobs (ADR-0059). It
+//! # warns at every boot.
 //! allow_public_repos = false
 //! # There is deliberately no `allow_fork_prs`, and writing one is a startup
 //! # error rather than an ignored line. Job code reaches a privileged Docker
@@ -1481,12 +1484,15 @@ pub struct GatePolicy {
     #[serde(default = "default_allowed_events")]
     pub allowed_events: Vec<String>,
     /// Service public repositories. `false` (the default, and faber's historical
-    /// behaviour) refuses one outright, ahead of every other check.
+    /// behaviour) refuses one outright.
     ///
-    /// Turning it on does not weaken anything else — a fork PR is still refused,
-    /// and the event ceiling is still the ceiling — but it does mean strangers
-    /// can queue jobs against a repo faber watches, so it is opted into
-    /// deliberately. There is deliberately **no** `allow_fork_prs`: while job code
+    /// Turning it on is at the operator's own risk, and supported only on a
+    /// public repository whose pull requests are off, or limited to
+    /// collaborators (ADR-0059 §7): a runner takes any queued job its labels
+    /// cover, refused ones included (ADR-0030). The backstop is faber's refusal
+    /// of third-party code, before it starts a runner and again at job start for
+    /// Docker jobs. [`public_repos_warning`] says so at every boot. There is
+    /// deliberately **no** `allow_fork_prs`: while job code
     /// reaches a privileged Docker daemon (issue #43), accepting a stranger's PR
     /// is handing out host root, and that is not a toggle.
     #[serde(default)]
@@ -1618,6 +1624,20 @@ pub const FABER_OWNED_ENV: [&str; 2] = ["RUNNER_JITCONFIG", "ACTIONS_RUNNER_HOOK
 /// Docker would read the name.
 pub fn faber_owned_env(name: &str) -> Option<&'static str> {
     FABER_OWNED_ENV.into_iter().find(|n| *n == name.trim())
+}
+
+/// The boot warning while `[gate] allow_public_repos` is on (ADR-0059 §7);
+/// `None` while it is off.
+pub fn public_repos_warning(gate: &GatePolicy) -> Option<String> {
+    gate.allow_public_repos.then(|| {
+        "gate.allow_public_repos is on — this host runs the jobs of PUBLIC repos, at your own \
+         risk. That is supported only on a public repo whose pull requests are off, or limited \
+         to collaborators. faber refuses code by anyone who isn't the repo's owner, an \
+         organization member or a collaborator, in a pull request (fork or not) or a \
+         merge-queue run that carries one: before it starts a runner, and again at job start \
+         for Docker jobs (ADR-0059). Remove the key to refuse public repos."
+            .to_string()
+    })
 }
 
 /// The boot warning and dashboard notice while `[gate]
@@ -4597,15 +4617,11 @@ impl FileConfig {
                  remove the key to restore faber's default boundary."
             );
         }
-        if self.gate.allow_public_repos {
-            // A relaxation of the trust boundary, on the record at every boot: the
-            // point of moving the boundary into config was that it stops being
-            // something you can only learn by reading the source.
-            tracing::warn!(
-                "gate.allow_public_repos is on — this host services PUBLIC repos. Fork PRs are \
-                 still refused and the event ceiling is unchanged, but anyone can queue jobs \
-                 against a watched public repo."
-            );
+        // A relaxation of the trust boundary, on the record at every boot: the
+        // point of moving the boundary into config was that it stops being
+        // something you can only learn by reading the source.
+        if let Some(warning) = public_repos_warning(&self.gate) {
+            tracing::warn!("{warning}");
         }
         if let Some(warning) = job_token_dispatches_warning(&self.gate) {
             tracing::warn!("{warning}");
@@ -7262,6 +7278,24 @@ image = "macos-27"
         // A misspelt value is an error, not a silent `record`.
         let typo = format!("[gate]\non_bypass = \"enforcing\"\n{base}");
         assert!(toml::from_str::<FileConfig>(&typo).is_err());
+    }
+
+    #[test]
+    fn the_public_repos_warning_names_the_risk_the_condition_and_the_refusal() {
+        // ADR-0059 §7.
+        let mut gate = GatePolicy::default();
+        assert_eq!(public_repos_warning(&gate), None);
+        gate.allow_public_repos = true;
+        let warning = public_repos_warning(&gate).expect("warned while on");
+        for said in [
+            "at your own risk",
+            "pull requests are off, or limited to collaborators",
+            "refuses code by anyone who isn't the repo's owner, an organization member or a \
+             collaborator",
+            "before it starts a runner, and again at job start for Docker jobs",
+        ] {
+            assert!(warning.contains(said), "missing {said:?}: {warning}");
+        }
     }
 
     #[test]
