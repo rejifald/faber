@@ -834,6 +834,19 @@ async fn cli() -> anyhow::Result<()> {
                     text,
                 });
             }
+            // ADR-0013's 2026-12-25 amendment: any repository can have a daemon
+            // while the list is absent. The orchestrator logs it at every boot;
+            // this keeps it on the dashboard.
+            if let Some(text) = cfg.host.dind_repos_unstated_warning(&cfg.profiles) {
+                notices.push(faber::reconcile::Notice {
+                    kind: "dind_repos_unstated".to_string(),
+                    text,
+                });
+            }
+            // Warned, never refused: only a save that sets such a topic is.
+            if let Some(problem) = faber::config::topic_problem(&boot.topic) {
+                tracing::warn!("{problem}");
+            }
             // `[registry_auth]` is held: validation refuses it on, and a daemon
             // that boots with it on mounts nothing, so this warning and the
             // banner are all it does. Warned, never refused (AGENTS.md).
@@ -1311,8 +1324,10 @@ async fn cli() -> anyhow::Result<()> {
                 // Docker volume it freezes the newest Docker job. Its own loop,
                 // apart from the janitor's two-minute tick, and not tied to the
                 // sweep interval. Where the admission floor is unstated or 0 it
-                // never freezes, but still thaws a job it finds frozen.
-                if sweeps_docker {
+                // never freezes, but still thaws a job it finds frozen. macOS VM jobs
+                // write to the host volume too, so a host that runs only those has
+                // the floor as well (ADR-0024).
+                if sweeps_docker || runs_vms {
                     tokio::spawn(faber::freeze::run_loop(orch.clone()));
                 }
                 // The git mirrors' refresh timer (ADR-0035 §1). Only when a
@@ -1672,6 +1687,7 @@ fn check_config(
             }
             if errors.is_empty() {
                 let mut warnings = Vec::new();
+                warnings.extend(faber::config::topic_problem(&cfg.topic));
                 warnings.extend(faber::config::recreatable_ignored_warning(&cfg.host));
                 // ADR-0051: a layout key this host has nothing for.
                 warnings.extend(faber::config::vm_layout_warnings(

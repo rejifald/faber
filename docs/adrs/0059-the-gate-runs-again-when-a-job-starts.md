@@ -192,9 +192,10 @@ Docker-API exception, which #107 and #108 close.
   worker appearing in `docker top` on Docker, or in the agent's status on macOS. So
   does the runner's busy flag in GitHub's runner list, read conditionally so that an
   unchanged answer costs nothing.
-- **It finds the job by the runner's name.** faber's runner names are unique
-  (`faber-<job>-<time>-<instance>`). faber finds the job whose `runner_name` is that
-  name: first among the jobs of the runs it minted for, then among the repository's
+- **It finds the job by the runner's name.** faber's runner names are unique among
+  the runners faber mints (`faber-<job>-<time>-<instance>`), and faber looks only in
+  the repository it minted the runner for. faber finds the job whose `runner_name` is
+  that name: first among the jobs of the runs it minted for, then among the repository's
   queued and in-progress runs. Every listing it reads is paginated. A runner often takes a different job than the one it was minted
   for, and this is how faber finds it. A search that has missed for 20 seconds also
   reads, every 20 seconds, the runs created in the last day that GitHub has not
@@ -436,6 +437,12 @@ get `enforce` from the starter config, as the review settled.
   means that a runner ran a trust-refused job's steps without faber's verdict: the
   hook is broken, missing or ignored. That is a fault of its own, loud on every
   surface. A policy refusal faber allowed at start is recorded as it is today.
+- **A refusal let through at start is recorded by detection** (clarified
+  2026-12-25): a trust refusal under `record`, and a policy refusal in both modes,
+  are bypasses as §5 says, with a `gate_bypass` line and a place in the 7-day count
+  where the class has one. The allow line faber wrote at the job's start says whether
+  only `record` let it through. On a host that has since moved to `enforce`, §2
+  holds: a job refused on trust is stopped, and is no bypass.
 - **The minting pause stays for now.** Under `enforce`, faber mints no runner that a
   queued trust-refused job could take (ADR-0030). That lets a stranger's PR stall an
   opted-in public repo's faber CI until it leaves the queue. Once

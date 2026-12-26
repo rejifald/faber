@@ -118,10 +118,10 @@ fn parse_value(key: &str, field: &FieldSpec, value: Option<&str>) -> Result<Valu
         v => v,
     };
     let Some(v) = value else {
-        return if list {
-            Ok(Value::Array(Vec::new()))
-        } else if field.optional {
+        return if field.optional {
             Ok(Value::Null)
+        } else if list {
+            Ok(Value::Array(Vec::new()))
         } else {
             Err(format!("{key} cannot be unset: set a value instead"))
         };
@@ -172,7 +172,8 @@ fn parse_value(key: &str, field: &FieldSpec, value: Option<&str>) -> Result<Valu
 /// `profile.<name>.<field>` for a profile that exists. The value is read by the
 /// field's kind: `true`/`false`, a number, one of an enum's options, text, a
 /// comma-separated list (empty: an empty list), `auto`/`off`/a number for the
-/// hard ceiling. An empty value unsets an optional field. The result is parsed
+/// hard ceiling. An empty value unsets an optional field that is no list. The
+/// result is parsed
 /// back as strictly as a config file; it is not validated, which is the save's
 /// job.
 pub fn edit(cfg: &FileConfig, key: &str, value: Option<&str>) -> Result<FileConfig, String> {
@@ -196,10 +197,15 @@ pub fn edit(cfg: &FileConfig, key: &str, value: Option<&str>) -> Result<FileConf
     put(&mut json, &target, cfg, parsed)?;
     match serde_json::from_value(json.clone()) {
         Ok(next) => Ok(next),
-        // Text that is plain text in the config, not optional text, reads
-        // unset as empty.
-        Err(_) if unset && field.kind == "text" => {
-            put(&mut json, &target, cfg, Value::String(String::new()))?;
+        // Text or a list that is never absent in the config, only empty, reads
+        // unset as empty. One that can be absent (`host.dind_repos`) took the null.
+        Err(_) if unset && matches!(field.kind, "text" | "csv" | "lines") => {
+            let empty = if field.kind == "text" {
+                Value::String(String::new())
+            } else {
+                Value::Array(Vec::new())
+            };
+            put(&mut json, &target, cfg, empty)?;
             from_json(json, key)
         }
         Err(e) => Err(format!("{key}: {e}")),
@@ -883,6 +889,37 @@ mod tests {
                 .username,
             ""
         );
+    }
+
+    /// Absent and empty are not the same list for `host.dind_repos`: absent lets
+    /// every repository have a daemon, empty none. `unset` removes the key; an
+    /// empty value states the empty list, which the save then refuses.
+    #[test]
+    fn dind_repos_is_set_as_a_list_and_unset_to_absent() {
+        let c = cfg();
+        let set = edit(&c, "host.dind_repos", Some("owner/a, owner/b")).unwrap();
+        assert_eq!(
+            set.host.dind_repos.as_deref(),
+            Some(&["owner/a".to_string(), "owner/b".to_string()][..])
+        );
+        assert!(set.validate().is_empty(), "{:?}", set.validate());
+        let unset = edit(&set, "host.dind_repos", None).unwrap();
+        assert_eq!(unset.host.dind_repos, None);
+        assert!(!unset.to_toml().unwrap().contains("dind_repos"));
+        let empty = edit(&set, "host.dind_repos", Some("")).unwrap();
+        assert_eq!(empty.host.dind_repos, Some(Vec::new()));
+        assert!(empty
+            .validate()
+            .iter()
+            .any(|e| e.starts_with("host.dind_repos is empty")));
+        // The lists that are never absent still empty.
+        let mut full = cfg();
+        full.autolimit.priority_repos = vec!["owner/a".into()];
+        full.profiles[0].drop_grants = vec!["10.0.0.5/32 5432/tcp".into()];
+        let e = edit(&full, "autolimit.priority_repos", None).unwrap();
+        assert!(e.autolimit.priority_repos.is_empty());
+        let e = edit(&full, "profile.linux-docker.drop_grants", None).unwrap();
+        assert!(e.profiles[0].drop_grants.is_empty());
     }
 
     #[test]
