@@ -178,12 +178,25 @@ pub const PEM_TAIL: &str = "PRIVATE KEY";
 /// literal-path regression test sets — neither names anyone. `/Users/root` is
 /// macOS's own superuser, read as a directory record (`dscl . -read /Users/root`)
 /// by the guest agent's verification checks (ADR-0049 §7).
+/// `panel.txt` is a file name, not an account: `scripts/test-privacy-history.sh`
+/// writes it in a directory named `home`, and the commit that added it stays in
+/// the history scan.
 ///
 /// Keep this list short and obviously-not-a-person. Every addition is a small
 /// hole in the check, and the check only has to catch one thing: a real
 /// operator's home directory reaching a public tree.
 pub const GENERIC_USERS: &[&str] = &[
-    "ci", "user", "you", "me", "owner", "runner", "root", "someone", "test", "tester",
+    "ci",
+    "user",
+    "you",
+    "me",
+    "owner",
+    "runner",
+    "root",
+    "someone",
+    "test",
+    "tester",
+    "panel.txt",
 ];
 
 /// Where people's home directories live: `/Users/` on macOS, `/home/` on Linux.
