@@ -107,7 +107,7 @@ const MIRROR_DIR: &str = "/mirror";
 /// ([`GitCredential`]) mounted read-only, holding one file in git-credential
 /// format.
 const CREDENTIAL_DIR: &str = "/faber/git";
-const CREDENTIAL_FILE: &str = "credentials";
+pub(crate) const CREDENTIAL_FILE: &str = "credentials";
 
 /// Cap on one refresh. The first clone of a large repo moves real data, so it
 /// gets far more than a metadata call; a bound regardless, because a hung fetch

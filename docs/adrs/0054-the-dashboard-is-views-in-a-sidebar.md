@@ -11,8 +11,7 @@ owner: rejifald
 ## Status
 
 **Amended 2026-12-14 by
-[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
-(proposed). Maintenance gains *Restart faber*, *Restart Linux VM*, *Cancel drain* and the
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**. Maintenance gains *Restart faber*, *Restart Linux VM*, *Cancel drain* and the
 tracked root commands. A drain the operator started can be cancelled; a drain held by root
 still stands the host down until faber restarts.
 

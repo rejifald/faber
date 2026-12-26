@@ -601,6 +601,15 @@ export interface GitMirror {
   blocked?: string | null;
 }
 
+/** The CLI copy `sudo` runs, as the daemon sees it (`upgrade_cli::CliCopyView`, ADR-0034). */
+export interface CliCopy {
+  version: string;
+  /** Strictly older than the daemon. */
+  behind: boolean;
+  /** The line a CLI that old prints, when it is behind. */
+  line?: string | null;
+}
+
 export interface DaemonState {
   /** The org or user whose repos this daemon serves. */
   owner?: string;
@@ -623,6 +632,8 @@ export interface DaemonState {
   peers?: Peer[];
   budget?: Budget;
   update?: UpdateView;
+  /** `null` when the daemon cannot read a version from the CLI copy; absent from an older daemon. */
+  cli_copy?: CliCopy | null;
   missing_images?: Array<{ profile: string; image: string; since_ms?: number; cause?: string }>;
   /** Images that would be pulled from a Docker Hub user namespace: a profile's own image while `pull_unqualified_images` is unstated (#156), or its dind or the probe image, which Docker pulls itself unless the key is `true` (#9). `profile` is empty for the probe image. */
   unqualified_images?: Array<{ profile: string; field?: 'image' | 'dind_image' | 'probe_image'; image: string; message: string }>;
@@ -632,6 +643,8 @@ export interface DaemonState {
     profile: string;
     days_remaining: number;
     urgent?: boolean;
+    /** Several repos use the profile and only one's jobs reported it: a "may", not a fact. */
+    unconfirmed?: boolean;
     runner_version?: string;
     cutoff?: string;
     image?: string | null;

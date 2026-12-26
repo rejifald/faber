@@ -430,11 +430,13 @@ pub struct Counts {
     /// profile grants one (ADR-0026 §Consequences). Per claim, so a job whose
     /// provisioning is retried counts again.
     pub dind_provided: u64,
-    /// Docker claims started without a daemon because the job did not ask for
-    /// `dind`, whatever its profile grants. Per claim, as above.
+    /// Docker claims started without a daemon: the job did not ask for `dind`, its
+    /// profile denies one, or its repository is not on `[host] dind_repos`. Per
+    /// claim, as above.
     pub dind_withheld: u64,
-    /// Jobs that asked for `dind` on a profile that denies it, and got no
-    /// runner. Per job, not per retry: see `dind_refused` on [`StateView`].
+    /// Jobs that asked for `dind` on a profile that denies it, or from a
+    /// repository not on `[host] dind_repos`, and got no runner. Per job, not per
+    /// retry: see `dind_refused` on [`StateView`].
     pub dind_refused_total: u64,
     /// Jobs that declared a service this host does not provide, and got no
     /// runner (ADR-0046 §2). Per job, not per retry: see `service_refused` on
@@ -728,6 +730,11 @@ const SERVICE_REFUSED_TTL_MS: u64 = 60 * 60 * 1000;
 /// error message carries the path: the path *is* the instruction.
 const NO_DIND_DOCKER_HOST: &str = "unix:///faber-no-dind/add-dind-to-runs-on";
 
+/// The `DOCKER_HOST` of a job whose repository is not on `[host] dind_repos`: the
+/// same missing socket, naming the list, since adding `dind` to its `runs-on`
+/// would not get it a daemon.
+const UNLISTED_DOCKER_HOST: &str = "unix:///faber-no-dind/repo-is-not-in-dind_repos";
+
 #[derive(Default)]
 struct Metrics {
     counts: Counts,
@@ -739,9 +746,17 @@ struct Metrics {
     /// Per repo, how many refused jobs were left out of `refused_queued` by
     /// [`REFUSED_QUEUED_CAP`]. Summed into `StateView::refused_queued_overflow`.
     refused_overflow: HashMap<String, usize>,
+    /// Per repo, the queued trust-refused jobs the minting pause weighs
+    /// ([`Orchestrator::repo_block`], ADR-0030), one for each label set. Wider
+    /// than `refused_queued` in two ways, because a runner is handed any job its
+    /// labels cover: it also holds jobs faber routes to no profile
+    /// ([`refused_if_handed`]), and no cap leaves any out. Rewritten with
+    /// `refused_queued`, and never listed: a job faber does not route is not one
+    /// it lists. The reason a claim waits names the one it waits for.
+    pausing: HashMap<String, Vec<RefusedJobView>>,
     /// Jobs that asked for `dind` on a profile that denies it, by job id
     /// (ADR-0026 §Consequences). Kept apart from `refused_queued` on purpose:
-    /// that set feeds repo holds through `refused_could_take`, and a dind refusal
+    /// that set pauses minting through `refused_could_take`, and a dind refusal
     /// is a routing mismatch, not a trust verdict. Bounded by [`DIND_REFUSED_CAP`]
     /// and aged out by [`DIND_REFUSED_TTL_MS`] in [`Metrics::note_dind_refused`].
     dind_refused: HashMap<u64, DindRefusedView>,
@@ -1005,7 +1020,13 @@ impl Metrics {
     /// from `current` (started, finished, cancelled, or no longer refused) is
     /// dropped. Other repos' entries are untouched. Returns the jobs that are new,
     /// so the caller warns once per job rather than once per cycle.
+    ///
+    /// Also starts `repo`'s [`Metrics::pausing`] set over, from every trust
+    /// refusal in `current`; [`Metrics::pause_for`] adds the jobs faber does not
+    /// route.
     fn sync_refused(&mut self, repo: &str, current: Vec<RefusedJobView>) -> Vec<RefusedJobView> {
+        self.pausing.remove(repo);
+        self.pause_for(repo, current.iter().filter(|v| v.trust).cloned());
         let keep: HashSet<u64> = current.iter().map(|v| v.job_id).collect();
         self.refused_queued
             .retain(|id, v| v.repo != repo || keep.contains(id));
@@ -1042,8 +1063,23 @@ impl Metrics {
         added
     }
 
+    /// Add `refused` to the jobs that pause minting in `repo`, keeping one job
+    /// for each label set: the pause reads nothing else of them.
+    fn pause_for(&mut self, repo: &str, refused: impl IntoIterator<Item = RefusedJobView>) {
+        let label_set = |v: &RefusedJobView| -> BTreeSet<String> {
+            v.labels.iter().map(|l| l.to_ascii_lowercase()).collect()
+        };
+        let mut held = self.pausing.remove(repo).unwrap_or_default();
+        let mut sets: HashSet<BTreeSet<String>> = held.iter().map(label_set).collect();
+        held.extend(refused.into_iter().filter(|v| sets.insert(label_set(v))));
+        if !held.is_empty() {
+            self.pausing.insert(repo.to_string(), held);
+        }
+    }
+
     /// Forget refused entries of repos no longer served (left the topic).
     fn retain_refused_repos(&mut self, repos: &[String]) {
+        self.pausing.retain(|r, _| repos.contains(r));
         self.refused_queued.retain(|_, v| repos.contains(&v.repo));
         self.refused_overflow.retain(|r, _| repos.contains(r));
     }
@@ -1530,8 +1566,11 @@ pub struct RunnerRetirementView {
     pub cutoff: String,
     /// Whole UTC days until then; `0` on the day, negative once it has passed.
     pub days_remaining: i64,
-    /// At most three days remain, or none do.
+    /// At most three days remain, or none do, and on a profile several repos use,
+    /// jobs of two of them have said so.
     pub urgent: bool,
+    /// Several repos use the profile, and only one's jobs have said so.
+    pub unconfirmed: bool,
     /// The job whose annotation said so, and when faber read it, epoch ms.
     pub job_id: u64,
     pub seen_ms: u64,
@@ -1822,10 +1861,33 @@ pub struct RefusedJobView {
     pub trust: bool,
 }
 
+impl RefusedJobView {
+    /// `job` as refused by `verdict`; `None` when the verdict is no refusal.
+    fn of(repo: &str, run: &WorkflowRun, job: &Job, verdict: &Verdict, now: u64) -> Option<Self> {
+        let Verdict::Refuse(reason) = verdict else {
+            return None;
+        };
+        Some(Self {
+            repo: repo.to_string(),
+            job_id: job.id,
+            run_id: run.id,
+            job_name: job.name.clone(),
+            workflow: run.name.clone().unwrap_or_default(),
+            event: run.event.clone(),
+            verdict: verdict_str(verdict),
+            since_ms: now,
+            labels: job.labels.clone(),
+            trust: gate::classify(reason).may_be_hostile(),
+        })
+    }
+}
+
 /// A job that asked for a Docker daemon (`runs-on` includes `dind`) on a profile
 /// that does not grant one, so no runner was minted for it (ADR-0026
-/// §Consequences). Unlike [`RefusedJobView`] this is not a trust verdict: the
-/// fix is the workflow's labels or the profile's `dind` key.
+/// §Consequences), or from a repository not on `[host] dind_repos`. Unlike
+/// [`RefusedJobView`] this is not a trust verdict on the run: the fix is the
+/// workflow's labels, the profile's `dind` key or the list, and `reason` says
+/// which.
 #[derive(Debug, Clone, Serialize)]
 pub struct DindRefusedView {
     pub repo: String,
@@ -1901,6 +1963,10 @@ pub struct JobStartView {
 /// judge: by name it is indistinguishable, so only this record says "ours".
 #[derive(Debug, Clone)]
 struct Minted {
+    /// The repository it is registered in. A runner's name is unique only within
+    /// its repository, so a job is on this runner when both match
+    /// ([`minted_here`]).
+    repo: String,
     /// The job the runner was minted for.
     minted_for: u64,
     /// The profile it was minted under, whose policy re-judges what it ran.
@@ -1937,10 +2003,10 @@ pub struct StateView {
     /// Refused jobs beyond [`REFUSED_QUEUED_CAP`] that `refused_queued` does not
     /// list: a current count, not a history.
     pub refused_queued_overflow: usize,
-    /// Jobs that asked for `dind` on a profile that does not grant it, oldest
-    /// first (ADR-0026 §Consequences). No runner is minted for them, so like
-    /// `refused_queued` they wait silently on GitHub; entries age out an hour
-    /// after the last refusal.
+    /// Jobs that asked for `dind` on a profile that does not grant it, or from a
+    /// repository not on `[host] dind_repos`, oldest first (ADR-0026
+    /// §Consequences). No runner is minted for them, so like `refused_queued` they
+    /// wait silently on GitHub; entries age out an hour after the last refusal.
     pub dind_refused: Vec<DindRefusedView>,
     /// Jobs that declared a service this host does not provide, oldest first
     /// (ADR-0046 §2). No runner is minted for them; entries age out an hour
@@ -2158,7 +2224,8 @@ pub struct Orchestrator {
     /// The runner-image variant cache (ADR-0008): per-version images built on
     /// demand and kept while hot. Inert unless the operator turned it on.
     images: Arc<VariantCache>,
-    /// Runner name → what this host minted it for (ADR-0030). Written at
+    /// Runner name → what this host minted it for, and in which repository
+    /// (ADR-0030). Read through [`minted_here`]. Written at
     /// admission and adoption, bounded by [`EXECUTED_TTL`].
     minted: std::sync::Mutex<HashMap<String, Minted>>,
     /// Per-repo holds on minting, by repo (ADR-0030). Restored from and saved to
@@ -2167,6 +2234,9 @@ pub struct Orchestrator {
     /// Repos whose cache volume an enforced trust bypass condemned, still to be
     /// deleted once nothing mounts it (ADR-0030).
     cache_purges: std::sync::Mutex<BTreeSet<String>>,
+    /// Whether claims with dind wait for a copy of faber's GitHub token to leave
+    /// the Docker engine. Open unless boot armed it.
+    token_hold: Arc<crate::mirror_beside_dind::Hold>,
     /// Enforced trust bypasses whose runner faber failed to kill, by runner name,
     /// tried again every cycle until the runner is gone (ADR-0059 §4). A runner
     /// whose kill failed is still executing a job the gate refuses.
@@ -2331,6 +2401,9 @@ impl Orchestrator {
             if let Some(msg) = dind_label_rule_warning(&cfg.profiles, &cfg.host) {
                 warn!("{msg}");
             }
+            if let Some(msg) = cfg.host.dind_repos_unstated_warning(&cfg.profiles) {
+                warn!("{msg}");
+            }
             for u in unqualified_images(&cfg.profiles, &cfg.host, &cfg.autolimit.probe_image) {
                 warn!("{}", u.message);
             }
@@ -2488,6 +2561,7 @@ impl Orchestrator {
             minted: std::sync::Mutex::new(HashMap::new()),
             repo_holds: std::sync::Mutex::new(repo_holds),
             cache_purges: std::sync::Mutex::new(cache_purges),
+            token_hold: Arc::default(),
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
@@ -2674,6 +2748,12 @@ impl Orchestrator {
     /// The autolimiter, for the web layer (tuning, pinning, snapshot).
     pub fn limiter(&self) -> &Arc<Limiter> {
         &self.limiter
+    }
+
+    /// What holds claims with dind while a copy of faber's GitHub token is on
+    /// the Docker engine, for boot to arm and the cleanup to open.
+    pub fn token_hold(&self) -> &Arc<crate::mirror_beside_dind::Hold> {
+        &self.token_hold
     }
 
     /// faber's GitHub client: the pull-through mirror's LFS adapter fetches
@@ -2989,7 +3069,7 @@ impl Orchestrator {
             // safe on a name the daemon reported: every answer to a bypass is on
             // this host — a kill of its containers, a hold on minting, a cache
             // deletion — and none of them writes to GitHub.
-            self.note_minted(&a.registration(), a.job_id, profile_idx);
+            self.note_minted(&a.repo, &a.registration(), a.job_id, profile_idx);
             // ADR-0059 §2: a runner adopted after a restart gets its verdict. One
             // started before the hook existed has none, and is left to detection.
             // One whose job got past its hook before the restart has no hook
@@ -3237,7 +3317,8 @@ impl Orchestrator {
         };
         if rebuilt {
             let idx = profile_idx.expect("rebuilt only with a profile");
-            self.note_minted(&runner, r.job_id, idx);
+            let repo = &mint.expect("rebuilt only with a mint line").repo;
+            self.note_minted(repo, &runner, r.job_id, idx);
             info!(
                 "adopt: {runner} — VM in slot {} running job {} (started {}s ago)",
                 r.slot.get(),
@@ -3581,11 +3662,22 @@ impl Orchestrator {
     /// is published through. A claim without a runner name yet has no runner to
     /// freeze, and is left out.
     pub(crate) async fn admitted_docker_claims(&self) -> Vec<crate::freeze::Admitted> {
+        self.admitted_claims(true).await
+    }
+
+    /// Every admitted macOS VM claim, for the critical floor to weigh when the host
+    /// volume is the one short (ADR-0024, amendment 2026-12-25).
+    pub(crate) async fn admitted_vm_claims(&self) -> Vec<crate::freeze::Admitted> {
+        self.admitted_claims(false).await
+    }
+
+    /// The admitted claims whose backend is Docker (`containerized`), or is not.
+    async fn admitted_claims(&self, containerized: bool) -> Vec<crate::freeze::Admitted> {
         self.inflight
             .lock()
             .await
             .iter()
-            .filter(|(_, c)| c.containerized && c.admitted.load(Ordering::SeqCst))
+            .filter(|(_, c)| c.containerized == containerized && c.admitted.load(Ordering::SeqCst))
             .filter_map(|(job_id, c)| {
                 Some(crate::freeze::Admitted {
                     job_id: *job_id,
@@ -3610,8 +3702,10 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Record a freeze or a thaw (ADR-0032 §2): one `freeze` line in the audit
-    /// log, `action` saying which.
+    /// Record a freeze or a thaw (ADR-0032 §2), or a macOS VM job stopped in place
+    /// of a freeze (`stopped`; ADR-0024, amendment 2026-12-25): one `freeze` line in
+    /// the audit log, `action` saying which. A stop is no evidence for the retry
+    /// sweep, which would only have the job write the same disk full again.
     pub(crate) async fn record_freeze(
         &self,
         repo: &str,
@@ -4508,19 +4602,34 @@ impl Orchestrator {
         let Some(profile) = profile_idx.and_then(|i| self.cfg.profiles.get(i)) else {
             return;
         };
-        self.observe_retirement(&profile.name, job_id, ran, messages);
+        self.observe_retirement(&profile.name, "owner/demo", job_id, ran, messages);
     }
 
     /// Record what one job's annotations said about `profile`'s runner, and log
     /// the edge: the warning appearing, changing or clearing.
-    fn observe_retirement(&self, profile: &str, job_id: u64, ran: bool, messages: &[&str]) {
-        let found = runner_retirement::find_deprecation(messages);
+    fn observe_retirement(
+        &self,
+        profile: &str,
+        repo: &str,
+        job_id: u64,
+        ran: bool,
+        messages: &[&str],
+    ) {
         let now = now_ms();
-        let change = self
-            .retirements
-            .lock()
-            .unwrap()
-            .observed(profile, job_id, found, ran, now);
+        let found = runner_retirement::find_deprecation(messages, now);
+        // A notice whose date is past raises nothing, and is no sign of a new
+        // runner either.
+        let silent = messages
+            .iter()
+            .all(|m| runner_retirement::parse_deprecation(m).is_none());
+        let change = self.retirements.lock().unwrap().observed(
+            profile,
+            repo,
+            job_id,
+            found,
+            ran && silent,
+            now,
+        );
         match change {
             // The warning itself follows from `log_retirements`, for which a new
             // one is always due.
@@ -4537,14 +4646,14 @@ impl Orchestrator {
     }
 
     /// Log each standing runner-retirement warning not yet logged today: a
-    /// warning while the cutoff is more than [`runner_retirement::URGENT_DAYS`]
-    /// away, an error from then on.
+    /// warning until it is urgent ([`runner_retirement::Warning::urgent`]), an
+    /// error from then on.
     fn log_retirements(&self, now: u64) {
         let due = self.retirements.lock().unwrap().log_due(now);
-        for (profile, d) in due {
+        for (profile, w) in due {
             let text =
-                runner_retirement::warning_text(&profile, self.profile_image(&profile), &d, now);
-            if runner_retirement::days_remaining(d.cutoff, now) <= runner_retirement::URGENT_DAYS {
+                runner_retirement::warning_text(&profile, self.profile_image(&profile), &w, now);
+            if w.urgent(now) {
                 error!("{text}");
             } else {
                 warn!("{text}");
@@ -4562,12 +4671,13 @@ impl Orchestrator {
                 let image = self.profile_image(&profile);
                 let days = runner_retirement::days_remaining(d.cutoff, now);
                 RunnerRetirementView {
-                    message: runner_retirement::warning_text(&profile, image, d, now),
+                    message: runner_retirement::warning_text(&profile, image, &w, now),
                     image: image.map(str::to_string),
                     runner_version: d.version.clone(),
                     cutoff: d.cutoff.iso(),
                     days_remaining: days,
-                    urgent: days <= runner_retirement::URGENT_DAYS,
+                    urgent: w.urgent(now),
+                    unconfirmed: w.unconfirmed,
                     job_id: w.job_id,
                     seen_ms: w.seen_ms,
                     profile,
@@ -5228,6 +5338,9 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         if !orch.gh.is_rejected() {
             reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         }
+        // An owed kill asks GitHub nothing, so a rejected credential does not
+        // hold it either (ADR-0059 §4).
+        orch.retry_bypass_kills().await;
         return Ok(Vec::new());
     }
     // Read finished jobs' CI conclusions for the popover's pips (ADR-0044), off
@@ -5247,12 +5360,19 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     // nothing was scanned, so every parked claim gets an authoritative job fetch.
     if orch.is_paused() || orch.is_draining() {
         reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
+        // A kill that failed is not new work: the refused job is still running
+        // (ADR-0059 §4).
+        orch.retry_bypass_kills().await;
         return Ok(spawned);
     }
-    let repos = orch
-        .gh
-        .repos_with_topic(&orch.owner, &orch.cfg.topic)
-        .await?;
+    let repos = match orch.gh.repos_with_topic(&orch.owner, &orch.cfg.topic).await {
+        Ok(repos) => repos,
+        Err(e) => {
+            // The kill needs no search: a failing one must not hold it.
+            orch.retry_bypass_kills().await;
+            return Err(e);
+        }
+    };
     // Every job id observed this cycle, across all repos. Used to prune the dedup
     // map so it tracks the live working set instead of growing forever.
     let mut seen = HashSet::new();
@@ -5874,6 +5994,10 @@ impl Supply {
     /// skip a mint for that job on the strength of a runner GitHub may well hand
     /// to the service job it was minted for. Under-minting is the direction
     /// ADR-0004 says faber must not fail in; an extra mint is the safe one.
+    ///
+    /// And for a runner carrying a run label (ADR-0070 §1): it was minted for a
+    /// job of that run, which GitHub may hand it at any moment, so a job that
+    /// does not carry the same label takes none of it.
     fn take_for(&mut self, job_labels: &[String]) -> bool {
         let is_dind = |l: &String| l.eq_ignore_ascii_case(crate::dind::LABEL);
         let asks_dind = job_labels.iter().any(is_dind);
@@ -5881,7 +6005,7 @@ impl Supply {
         let Some(i) = self.runners.iter().position(|r| {
             (asks_dind || !r.iter().any(is_dind))
                 && r.iter()
-                    .filter(|l| is_service_label(l, &self.services))
+                    .filter(|l| needs::is_run_label(l) || is_service_label(l, &self.services))
                     .all(&asks_for)
                 && job_labels
                     .iter()
@@ -6100,11 +6224,15 @@ async fn process_run_jobs(
     let mut suppressed = 0usize;
     // Jobs the gate refuses this cycle (issue #95); synced into the live set below.
     let mut refused_now: Vec<RefusedJobView> = Vec::new();
+    // Refused jobs faber routes to no profile, that a runner it mints could still
+    // be handed: they pause minting (ADR-0030), and are not recorded or listed.
+    let mut unrouted: Vec<RefusedJobView> = Vec::new();
     for (run, jobs) in runs {
         for job in jobs {
             // Route the job to the first profile whose labels it carries. No
             // match = not ours at all: routine noise, don't record it.
             let Some((profile_idx, profile)) = match_profile(rc.profiles, &job.labels) else {
+                unrouted.extend(refused_if_handed(rc.profiles, repo, run, job, codes, now));
                 continue;
             };
             // Observed a job faber routes: mark it seen so end-of-cycle pruning
@@ -6136,20 +6264,7 @@ async fn process_run_jobs(
             }
             if verdict != Verdict::Provision {
                 // Refuse / Skip: record (deduped across cycles), never provision.
-                if let Verdict::Refuse(reason) = &verdict {
-                    refused_now.push(RefusedJobView {
-                        repo: repo.to_string(),
-                        job_id: job.id,
-                        run_id: run.id,
-                        job_name: job.name.clone(),
-                        workflow: run.name.clone().unwrap_or_default(),
-                        event: run.event.clone(),
-                        verdict: verdict_str(&verdict),
-                        since_ms: now,
-                        labels: job.labels.clone(),
-                        trust: gate::classify(reason).may_be_hostile(),
-                    });
-                }
+                refused_now.extend(RefusedJobView::of(repo, run, job, &verdict, now));
                 record_decision(rc, repo, run, job, &ctx, &verdict, profile).await;
                 continue;
             }
@@ -6260,7 +6375,12 @@ async fn process_run_jobs(
             });
         }
     }
-    let added = rc.metrics.lock().await.sync_refused(repo, refused_now);
+    let added = {
+        let mut m = rc.metrics.lock().await;
+        let added = m.sync_refused(repo, refused_now);
+        m.pause_for(repo, unrouted);
+        added
+    };
     for v in added {
         warn!(
             "{repo} job {} ({}) is queued on GitHub but refused here ({}); it will \
@@ -6276,6 +6396,60 @@ async fn process_run_jobs(
         );
     }
     intents
+}
+
+/// Whether a runner minted under `profile` could be handed a job asking for
+/// `job_labels`, by the labels faber may register it with: the profile's, the
+/// host label every runner carries ([`instance::host_label`]), and the `dind` and
+/// `faber.*` labels a job can add to its own runner (ADR-0010, ADR-0026,
+/// ADR-0046). Wide on purpose: it only picks the jobs worth judging, and
+/// [`refused_could_take`] then compares each with the labels of the one runner
+/// about to be minted. A job with no label at all is left out: it names only a runner
+/// group, and those are taken not to reach a repository's own runner.
+fn could_be_handed(profile: &Profile, job_labels: &[String]) -> bool {
+    let host = instance::host_label("");
+    let added = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l == crate::dind::LABEL || l.starts_with(needs::PREFIX) || l.starts_with(&host)
+    };
+    !profile.labels.is_empty()
+        && !job_labels.is_empty()
+        && job_labels
+            .iter()
+            .all(|l| added(l) || carries(&profile.labels, l))
+}
+
+/// Whether `job`, which faber routes to no profile, matters to the minting pause:
+/// it is queued, and a runner minted under a profile that enforces could be
+/// handed it. Under `record` nothing pauses, so nothing is read or judged for it.
+fn weighs_on_pause(profile: &Profile, job: &Job) -> bool {
+    job.status == "queued"
+        && profile.policy.on_bypass() == OnBypass::Enforce
+        && could_be_handed(profile, &job.labels)
+}
+
+/// The trust refusal of a queued job faber routes to no profile, if a runner it
+/// mints could be handed that job all the same (ADR-0030). GitHub hands a runner
+/// any job its labels cover, while faber routes a job only when the job names
+/// every label of a profile, in the profile's own spelling.
+///
+/// A job whose read was deferred is judged on provenance alone, as a routed one is.
+fn refused_if_handed(
+    profiles: &[Profile],
+    repo: &str,
+    run: &WorkflowRun,
+    job: &Job,
+    codes: &Codes,
+    now: u64,
+) -> Option<RefusedJobView> {
+    profiles
+        .iter()
+        .filter(|p| weighs_on_pause(p, job))
+        .find_map(|p| {
+            let code = read_code(codes, run).unwrap_or(Code::Own);
+            let verdict = gate::trust_verdict(&job_context(run, job, code), &p.policy);
+            RefusedJobView::of(repo, run, job, &verdict, now).filter(|v| v.trust)
+        })
 }
 
 /// Record one gate decision: bump the tally, push the recent-activity feed, and
@@ -6737,6 +6911,24 @@ fn spawn_provision(
         // Which host minted it, readable from the runner and from the job's own
         // page (#94). Routing never asks for it: a profile's labels stay a subset.
         labels.push(instance::host_label(&orch.instance));
+        // ADR-0070 §1: a job may tie its runner to its own run. Decided first and
+        // for every backend, because the label asks nothing of the image; a
+        // refused job resolves nothing and gets no runner.
+        match needs::run(&job_labels, run_id) {
+            needs::Outcome::Unlabelled => {}
+            needs::Outcome::Satisfied { labels: pin } => {
+                for l in pin {
+                    if !labels.iter().any(|have| have.eq_ignore_ascii_case(&l)) {
+                        labels.push(l);
+                    }
+                }
+            }
+            needs::Outcome::Refused { reason } => {
+                warn_needs_refused(&repo, job_id, &reason);
+                orch.release_claim(job_id).await;
+                return;
+            }
+        }
         // What the image this claim ends up on serves (ADR-0009), captured so it
         // can be stamped on the container. Empty stays empty when ADR-0008 is off
         // or the image is unknown — both of which mean the same thing to
@@ -6778,9 +6970,19 @@ fn spawn_provision(
             // changes nothing a runner gets: no `dind` label, no sentinel
             // `DOCKER_HOST`, never a refusal — main before the rule, byte for
             // byte. Only the counters count in both modes.
+            //
+            // `[host] dind_repos` narrows in both modes: a repository not on a
+            // stated list gets no daemon here, whatever its profile grants.
             let label_rule = orch.cfg.host.dind_label_rule().requires_label();
+            let repo_allowed = orch.cfg.host.allows_dind(&repo);
             if let Backend::Docker(dcfg) = &mut backend {
-                match crate::dind::decide(&job_labels, dcfg.dind, label_rule, &profile_name) {
+                match crate::dind::decide(
+                    &job_labels,
+                    dcfg.dind,
+                    label_rule,
+                    repo_allowed,
+                    &profile_name,
+                ) {
                     crate::dind::Decision::Provide => {
                         // The runner carries `dind` too, so GitHub can hand a dind
                         // job only to a runner that has a daemon, and a daemonless
@@ -6795,24 +6997,8 @@ fn spawn_provision(
                         }
                         orch.metrics.lock().await.counts.dind_provided += 1;
                     }
-                    crate::dind::Decision::Withhold if !label_rule => {
-                        // The rule is off, so this is a profile that denies dind:
-                        // it is already `Denied`, and ADR-0013 sends a denied
-                        // runner no `DOCKER_HOST` at all.
-                        orch.metrics.lock().await.counts.dind_withheld += 1;
-                    }
                     crate::dind::Decision::Withhold => {
-                        dcfg.dind = crate::docker::DindGrant::Denied;
-                        // Tell the job why `docker` fails. A unix socket that does
-                        // not exist fails at once, with the path in the message —
-                        // "Cannot connect to the Docker daemon at unix:///faber-no-
-                        // dind/add-dind-to-runs-on" — where a TCP address could
-                        // hang out a connect timeout, which is why ADR-0013 sent
-                        // a denied runner no `DOCKER_HOST` at all. A profile's own
-                        // `DOCKER_HOST` is the operator's and wins.
-                        dcfg.env
-                            .entry("DOCKER_HOST".to_string())
-                            .or_insert_with(|| NO_DIND_DOCKER_HOST.to_string());
+                        withhold_dind(dcfg, label_rule, repo_allowed);
                         orch.metrics.lock().await.counts.dind_withheld += 1;
                     }
                     crate::dind::Decision::Refuse { reason } => {
@@ -6946,19 +7132,7 @@ fn spawn_provision(
                                     labels.extend(declared)
                                 }
                                 needs::Outcome::Refused { reason } => {
-                                    // The job stays queued and is claimed again
-                                    // next pass: once per reason, and hourly.
-                                    if crate::logline::repeats().fresh(
-                                        &format!("needs-refused:{job_id}"),
-                                        &reason,
-                                        std::time::Instant::now(),
-                                    ) {
-                                        warn!(
-                                            "{repo} job {job_id}: declared needs refused — \
-                                             {reason}; not minting a runner it could never \
-                                             land on"
-                                        );
-                                    }
+                                    warn_needs_refused(&repo, job_id, &reason);
                                     orch.release_claim(job_id).await;
                                     return;
                                 }
@@ -7045,6 +7219,13 @@ fn spawn_provision(
             // begins.
             footprint.lock().unwrap().prepared_ms = Some(now_ms());
             waiting.lock().unwrap().set_claim(&repo, reservation.mib);
+            // A job with dind is root on the engine, so it does not start while a
+            // copy of faber's GitHub token is there. Once, and ahead of the loop:
+            // the hold never closes again, and the wait spends no reservation.
+            if dind && !orch.await_token_gone(&mut cancel, &waiting).await {
+                orch.release_claim(job_id).await;
+                return;
+            }
             let guard = loop {
                 if !orch
                     .await_repo_clear(&repo, &labels, &mut cancel, &waiting)
@@ -7368,6 +7549,22 @@ fn spawn_provision(
     })
 }
 
+/// Log that a job's declared needs, or its run label, were refused. The job stays
+/// queued and is claimed again next pass, so this is said once per reason, and
+/// hourly.
+fn warn_needs_refused(repo: &str, job_id: u64, reason: &str) {
+    if crate::logline::repeats().fresh(
+        &format!("needs-refused:{job_id}"),
+        reason,
+        std::time::Instant::now(),
+    ) {
+        warn!(
+            "{repo} job {job_id}: declared needs refused — {reason}; not minting a runner it \
+             could never land on"
+        );
+    }
+}
+
 /// Mark a claim admitted, and mint the name of the runner it is about to register.
 ///
 /// The name is `faber-{job_id}-{ts}`, and `ts` is read **here**, past every wait a
@@ -7597,11 +7794,18 @@ async fn run_backend(
 /// Accepting either direction keeps the cohort a superset of what GitHub can
 /// actually dispatch under both conventions, and erring wide can only over-size a
 /// container — never under-size it, which is the failure this exists to prevent.
+///
+/// Labels compare ASCII case-insensitively, as GitHub matches them.
 fn labels_compatible(runner_labels: &[String], job_labels: &[String]) -> bool {
     !runner_labels.is_empty()
         && !job_labels.is_empty()
-        && (job_labels.iter().all(|l| runner_labels.contains(l))
-            || runner_labels.iter().all(|l| job_labels.contains(l)))
+        && (job_labels.iter().all(|l| carries(runner_labels, l))
+            || runner_labels.iter().all(|l| carries(job_labels, l)))
+}
+
+/// Whether `labels` has `label`, ignoring ASCII case, as GitHub matches them.
+fn carries(labels: &[String], label: &str) -> bool {
+    labels.iter().any(|l| l.eq_ignore_ascii_case(label))
 }
 
 /// The **sizing cohort** per profile: the autolimiter classes of every job queued
@@ -7764,6 +7968,35 @@ fn disk_admission_warnings(profiles: &[Profile], host: &HostPolicy) -> Vec<Strin
         ));
     }
     out
+}
+
+/// Take the daemon out of one claim's copy of its profile, and tell the job why
+/// `docker` fails.
+///
+/// The grant always ends [`DindGrant::Denied`](crate::docker::DindGrant::Denied):
+/// what starts a daemon reads only that, and with the label rule off a repository
+/// that is not on `[host] dind_repos` arrives here with its profile still granting.
+///
+/// The job is told through `DOCKER_HOST`. A unix socket that does not exist fails
+/// at once, with the path in the message — "Cannot connect to the Docker daemon at
+/// unix:///faber-no-dind/add-dind-to-runs-on" — where a TCP address could hang out
+/// a connect timeout, which is why ADR-0013 sent a denied runner no `DOCKER_HOST`
+/// at all. That still holds for a profile that denies dind itself while the label
+/// rule is off. A profile's own `DOCKER_HOST` is the operator's and wins.
+fn withhold_dind(dcfg: &mut crate::docker::DockerConfig, label_rule: bool, repo_allowed: bool) {
+    let profile_granted = dcfg.dind.granted();
+    dcfg.dind = crate::docker::DindGrant::Denied;
+    if !label_rule && !profile_granted {
+        return;
+    }
+    let says = if repo_allowed {
+        NO_DIND_DOCKER_HOST
+    } else {
+        UNLISTED_DOCKER_HOST
+    };
+    dcfg.env
+        .entry("DOCKER_HOST".to_string())
+        .or_insert_with(|| says.to_string());
 }
 
 /// The boot warning while `[host] dind_requires_label` is not `true` (ADR-0026
@@ -9092,7 +9325,13 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
     for (profile, c) in due {
         // Without Checks: read the annotation cannot be read here, so the
         // warning is off for this repo; the client warned once (ADR-0027).
-        if orch.gh.blocked(&c.repo, Permission::ChecksRead) {
+        let refused = || orch.gh.blocked(&c.repo, Permission::ChecksRead);
+        let unreadable = || {
+            let mut retirements = orch.retirements.lock().unwrap();
+            retirements.unreadable(&profile, &c.repo);
+        };
+        if refused() {
+            unreadable();
             continue;
         }
         let job = match orch.gh.job(&c.repo, c.job_id).await {
@@ -9117,12 +9356,15 @@ async fn reconcile_runner_retirement(orch: &Arc<Orchestrator>) {
                     "runner retirement: annotations for job {} in {}: {e}",
                     c.job_id, c.repo
                 );
+                if refused() {
+                    unreadable();
+                }
                 continue;
             }
         };
         let messages: Vec<&str> = annotations.iter().map(String::as_str).collect();
         let ran = job.steps.as_ref().is_some_and(|s| !s.is_empty());
-        orch.observe_retirement(&profile, job.id, ran, &messages);
+        orch.observe_retirement(&profile, &c.repo, job.id, ran, &messages);
     }
     orch.log_retirements(now_ms());
 }
@@ -9646,7 +9888,7 @@ impl Orchestrator {
         profile_idx: usize,
         label: &str,
     ) {
-        self.note_minted(name, job_id, profile_idx);
+        self.note_minted(repo, name, job_id, profile_idx);
         let profile = &self.cfg.profiles[profile_idx].name;
         if let Err(e) = self
             .audit
@@ -9657,15 +9899,17 @@ impl Orchestrator {
         }
     }
 
-    /// Remember that this host minted `name` for `job_id` under `profile_idx`, so
-    /// detection can tell its own runners from a peer's (ADR-0030).
-    fn note_minted(&self, name: &str, job_id: u64, profile_idx: usize) {
+    /// Remember that this host minted `name` in `repo` for `job_id` under
+    /// `profile_idx`, so detection can tell its own runners from a peer's
+    /// (ADR-0030).
+    fn note_minted(&self, repo: &str, name: &str, job_id: u64, profile_idx: usize) {
         let now = now_ms();
         let mut minted = self.minted.lock().unwrap();
         prune_minted(&mut minted, now);
         minted.insert(
             name.to_string(),
             Minted {
+                repo: repo.to_string(),
                 minted_for: job_id,
                 profile_idx,
                 at_ms: now,
@@ -9686,32 +9930,15 @@ impl Orchestrator {
     }
 
     /// Read whose code each run in `runs` carries that the gate judges this
-    /// cycle (ADR-0059 §3): one with a queued job faber routes, or with a job a
-    /// runner this host minted took in place of its own. A run that needs no
-    /// read is left to [`read_code`].
+    /// cycle ([`runs_to_read`], ADR-0059 §3).
     ///
     /// A run GitHub said nothing about is left out, so its jobs wait for the
     /// next poll; one whose code faber could not read is refused. The fault
     /// feed records each on its transitions, with the first one's cause.
     async fn read_codes(&self, repo: &str, runs: &[(WorkflowRun, Vec<Job>)]) -> Codes {
-        let judged: Vec<&WorkflowRun> = {
+        let judged = {
             let minted = self.minted.lock().unwrap();
-            runs.iter()
-                .filter(|(run, jobs)| {
-                    authorship::without_reads(run).is_none()
-                        && jobs.iter().any(|job| {
-                            let mints = job.status == "queued"
-                                && match_profile(&self.cfg.profiles, &job.labels).is_some();
-                            let took = job
-                                .runner_name
-                                .as_deref()
-                                .and_then(|r| minted.get(r))
-                                .is_some_and(|m| m.minted_for != job.id);
-                            mints || took
-                        })
-                })
-                .map(|(run, _)| run)
-                .collect()
+            runs_to_read(repo, runs, &minted, &self.cfg.profiles)
         };
         let mut codes = Codes::new();
         let mut deferred = Vec::new();
@@ -9772,12 +9999,25 @@ impl Orchestrator {
             // after the hook's started. One whose start is still being judged
             // waits for that judgement rather than racing it.
             match self.job_start_standing(&b, runs).await {
-                StartStanding::Undecided
-                | StartStanding::RefusedAtStart
-                | StartStanding::StoppedAfterStart => continue,
-                StartStanding::AllowedAtStart => {
-                    self.stop_allowed_job(&b, on_bypass, now).await;
+                StartStanding::Undecided | StartStanding::RefusedAtStart => continue,
+                // Written already; only a stop that has yet to land is owed.
+                StartStanding::StoppedAfterStart => {
+                    self.requeue_owed_kill(&b, on_bypass, false).await;
                     continue;
+                }
+                StartStanding::AllowedAtStart { record_only } => {
+                    if bypass_response(on_bypass, b.class).kill {
+                        self.stop_allowed_job(&b, now).await;
+                        continue;
+                    }
+                    // ADR-0059 §5: a refusal faber let through at start is
+                    // recorded as a bypass: a trust refusal on a host that
+                    // records, and a policy refusal in either mode. A job the
+                    // gate itself had allowed is none, unless the policy has been
+                    // narrowed since it started: then it is recorded, no more.
+                    if !record_only && b.class.may_be_hostile() {
+                        continue;
+                    }
                 }
                 StartStanding::RanPastRefusal => {
                     self.record_hook_fault_line(
@@ -9798,14 +10038,17 @@ impl Orchestrator {
             }
             let trust_7d = {
                 let mut m = self.metrics.lock().await;
-                if !m.note_bypass(b.job_id, b.class, now) {
-                    continue;
-                }
-                m.recent_bypasses.push_back(b.clone());
-                while m.recent_bypasses.len() > BYPASS_RECENT_CAP {
-                    m.recent_bypasses.pop_front();
-                }
-                m.trust_bypasses_since(now)
+                m.note_bypass(b.job_id, b.class, now).then(|| {
+                    m.recent_bypasses.push_back(b.clone());
+                    while m.recent_bypasses.len() > BYPASS_RECENT_CAP {
+                        m.recent_bypasses.pop_front();
+                    }
+                    m.trust_bypasses_since(now)
+                })
+            };
+            let Some(trust_7d) = trust_7d else {
+                self.requeue_owed_kill(&b, on_bypass, true).await;
+                continue;
             };
             warn!(
                 "{repo}: gate bypass ({}) — job {} ran on runner {}, minted for job {}, \
@@ -9840,12 +10083,9 @@ impl Orchestrator {
     /// watch that delivered it long over) that the gate now refuses: stopped
     /// at once, as the watch stops one it sees refused later, and written as a
     /// `stopped_after_start` line. It is no bypass: no `gate_bypass` line, no
-    /// hold and no cache purge (ADR-0059 §2, §6). Only where `on_bypass` would
-    /// kill a bypass; otherwise nothing is done, as the watch does.
-    async fn stop_allowed_job(&self, b: &BypassView, on_bypass: OnBypass, now: u64) {
-        if !bypass_response(on_bypass, b.class).kill {
-            return;
-        }
+    /// hold and no cache purge (ADR-0059 §2, §6). Called only where `on_bypass`
+    /// would kill a bypass.
+    async fn stop_allowed_job(&self, b: &BypassView, now: u64) {
         self.stopped_runners
             .lock()
             .unwrap()
@@ -9922,6 +10162,31 @@ impl Orchestrator {
         }
     }
 
+    /// Queue the kill still owed for `b`, a bypass or a stop of an allowed job
+    /// already on record, for [`Self::retry_bypass_kills`]. `bypass` is as in
+    /// [`Self::kill_runner`]. `kill_retries` does not outlive the process, and
+    /// what is read back from the audit log is not answered again, so a kill that
+    /// failed before a restart would otherwise be forgotten while the runner goes
+    /// on with the refused job (ADR-0059 §4). Nothing is owed once the kill is on
+    /// record, or once no container of the runner has a claim. A
+    /// `stopped_after_start` line is written before its kill and is no record of
+    /// one.
+    async fn requeue_owed_kill(&self, b: &BypassView, on_bypass: OnBypass, bypass: bool) {
+        if !bypass_response(on_bypass, b.class).kill || self.was_force_killed(b.job_id).await {
+            return;
+        }
+        let running = self.inflight.lock().await.values().any(|c| {
+            c.containerized && c.runner_name.lock().unwrap().as_deref() == Some(&*b.runner)
+        });
+        if running {
+            self.kill_retries
+                .lock()
+                .unwrap()
+                .entry(b.runner.clone())
+                .or_insert_with(|| (b.clone(), bypass));
+        }
+    }
+
     /// Kill the runner a trust bypass is running on, without asking it first
     /// (ADR-0030; ADR-0017's clearance protects legitimate work, and this is not).
     /// Nothing to do once its claim is gone: the runner already exited.
@@ -9933,13 +10198,8 @@ impl Orchestrator {
     /// bypass: only then is the kill written as a `gate_bypass` line. A job faber
     /// allowed and stopped later is no bypass, and its stop is already written.
     async fn kill_runner(&self, b: &BypassView, bypass: bool) {
-        let containerized = self
-            .inflight
-            .lock()
-            .await
-            .values()
-            .find(|c| c.runner_name.lock().unwrap().as_deref() == Some(b.runner.as_str()))
-            .map(|c| c.containerized);
+        let containerized =
+            claim_on(&*self.inflight.lock().await, &b.repo, &b.runner).map(|c| c.containerized);
         match containerized {
             None => info!(
                 "gate bypass: runner {} has no live claim — it has already exited",
@@ -10010,18 +10270,24 @@ impl Orchestrator {
             .iter()
             .find(|(r, _)| r.id == b.run_id)
             .map(|(r, _)| r.run_attempt);
-        let allowed_line = self
+        let allowed = self
             .metrics
             .lock()
             .await
             .allowed_lines
             .get(&(b.repo.clone(), b.runner.clone()))
-            .is_some_and(|(_, p)| {
-                matches!(p, crate::job_start::Passed::Allowed { run_id, run_attempt, .. }
-                    if *run_id == b.run_id && attempt.is_none_or(|a| a == *run_attempt))
+            .and_then(|(_, p)| match p {
+                crate::job_start::Passed::Allowed {
+                    run_id,
+                    run_attempt,
+                    record_only,
+                } if *run_id == b.run_id && attempt.is_none_or(|a| a == *run_attempt) => {
+                    Some(*record_only)
+                }
+                _ => None,
             });
-        if allowed_line {
-            return StartStanding::AllowedAtStart;
+        if let Some(record_only) = allowed {
+            return StartStanding::AllowedAtStart { record_only };
         }
         if !self.was_refused_at_start(b.job_id).await {
             return StartStanding::None;
@@ -10916,12 +11182,16 @@ impl Orchestrator {
             return None;
         }
         let m = self.metrics.lock().await;
-        refused_could_take(m.refused_queued.values(), repo, runner_labels).map(|r| {
+        let pausing = m.pausing.get(repo).into_iter().flatten();
+        refused_could_take(pausing, repo, runner_labels).map(|r| {
             WaitView::new(
                 "refused-job",
                 format!(
-                    "a refused {} job in this repo could take this runner",
-                    r.verdict.strip_prefix("refuse:").unwrap_or(&r.verdict)
+                    "a refused {} job in this repo could take this runner: {:?} in {:?}, run {}",
+                    r.verdict.strip_prefix("refuse:").unwrap_or(&r.verdict),
+                    r.job_name,
+                    r.workflow,
+                    r.run_id
                 ),
             )
         })
@@ -10983,6 +11253,33 @@ impl Orchestrator {
                 biased;
                 _ = wait_cancelled(cancel) => return false,
                 _ = tokio::time::sleep(REPO_BLOCK_POLL) => {}
+            }
+        }
+    }
+
+    /// Park until no copy of faber's GitHub token is left on the Docker engine
+    /// ([`crate::mirror_beside_dind::Hold`]), saying why through `waiting`.
+    /// `false` means the claim was reclaimed while it waited, or that nothing will
+    /// look again (`run --once`), so waiting would never end.
+    async fn await_token_gone(
+        &self,
+        cancel: &mut watch::Receiver<bool>,
+        waiting: &std::sync::Mutex<Parking>,
+    ) -> bool {
+        let mut hold = self.token_hold.watch();
+        loop {
+            let held = hold.borrow_and_update().clone();
+            let Some(held) = held else {
+                return true;
+            };
+            publish_wait(waiting, WaitView::new("credential", held.why()));
+            if matches!(held, crate::mirror_beside_dind::Held::GaveUp(_)) {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => return false,
+                _ = hold.changed() => {}
             }
         }
     }
@@ -11145,6 +11442,60 @@ fn cache_mounted(claims: &HashMap<u64, Claim>, repo: &str) -> bool {
         .any(|c| c.repo == repo && c.containerized && c.admitted.load(Ordering::SeqCst))
 }
 
+/// This host's record of the runner `name` registered in `repo`, if it minted it.
+///
+/// Both have to match: another repository may have a runner of the same name,
+/// which is not this one. Both spellings come from the same discovery search, so
+/// they differ only when a repository is renamed while a job runs: that one
+/// runner's job is then not judged as a bypass.
+fn minted_here<'a>(
+    minted: &'a HashMap<String, Minted>,
+    repo: &str,
+    name: &str,
+) -> Option<&'a Minted> {
+    minted
+        .get(name)
+        .filter(|m| m.repo.eq_ignore_ascii_case(repo))
+}
+
+/// The runs in one repo's scan whose code the gate has to know: one with a
+/// queued job faber routes, or one that weighs on the minting pause
+/// ([`weighs_on_pause`]), or with a job a runner this host minted took in place
+/// of its own. A run that needs no read is left to [`read_code`].
+fn runs_to_read<'a>(
+    repo: &str,
+    runs: &'a [(WorkflowRun, Vec<Job>)],
+    minted: &HashMap<String, Minted>,
+    profiles: &[Profile],
+) -> Vec<&'a WorkflowRun> {
+    runs.iter()
+        .filter(|(run, jobs)| {
+            authorship::without_reads(run).is_none()
+                && jobs.iter().any(|job| {
+                    let mints =
+                        job.status == "queued" && match_profile(profiles, &job.labels).is_some();
+                    let pauses = profiles.iter().any(|p| weighs_on_pause(p, job));
+                    let took = job
+                        .runner_name
+                        .as_deref()
+                        .and_then(|r| minted_here(minted, repo, r))
+                        .is_some_and(|m| m.minted_for != job.id);
+                    mints || pauses || took
+                })
+        })
+        .map(|(run, _)| run)
+        .collect()
+}
+
+/// The live claim whose runner is `runner` in `repo`. As in [`minted_here`],
+/// both have to match.
+fn claim_on<'a>(claims: &'a HashMap<u64, Claim>, repo: &str, runner: &str) -> Option<&'a Claim> {
+    claims.values().find(|c| {
+        c.repo.eq_ignore_ascii_case(repo)
+            && c.runner_name.lock().unwrap().as_deref() == Some(runner)
+    })
+}
+
 /// Drop runner records older than [`EXECUTED_TTL`]: a runner takes one job.
 fn prune_minted(minted: &mut HashMap<String, Minted>, now: u64) {
     let ttl = EXECUTED_TTL.as_millis() as u64;
@@ -11171,7 +11522,7 @@ fn find_bypasses(
             let Some(runner) = job.runner_name.as_deref() else {
                 continue;
             };
-            let Some(m) = minted.get(runner) else {
+            let Some(m) = minted_here(minted, repo, runner) else {
                 continue;
             };
             // The job it was minted for passed the gate to be minted for.
@@ -11223,8 +11574,11 @@ enum StartStanding {
     /// Its code ran under an allow that was right by the rules then in force.
     StoppedAfterStart,
     /// Allowed at its start by an allow line of faber's own record, and not
-    /// yet stopped: the gate now refuses it, so it is stopped, and no bypass.
-    AllowedAtStart,
+    /// yet stopped, though the gate refuses it now. Where `on_bypass` answers
+    /// such a refusal it is stopped, and is no bypass. Otherwise it is a bypass
+    /// if faber let the refusal itself through: `record_only`, a trust refusal
+    /// allowed because the host records, or a policy refusal.
+    AllowedAtStart { record_only: bool },
 }
 
 /// The boot and dashboard warning while hook faults have been seen this week
@@ -11316,7 +11670,7 @@ fn bypass_response(on_bypass: OnBypass, class: BypassClass) -> BypassResponse {
 
 /// The trust-refused job queued in `repo` that a runner with `runner_labels`
 /// could be handed, if any — oldest first. GitHub hands a job with labels `L` to
-/// a runner with labels `S` iff `L ⊆ S`.
+/// a runner with labels `S` iff `L ⊆ S`, ignoring ASCII case.
 fn refused_could_take<'a>(
     refused: impl IntoIterator<Item = &'a RefusedJobView>,
     repo: &str,
@@ -11325,7 +11679,7 @@ fn refused_could_take<'a>(
     refused
         .into_iter()
         .filter(|r| r.trust && r.repo == repo)
-        .filter(|r| r.labels.iter().all(|l| runner_labels.contains(l)))
+        .filter(|r| r.labels.iter().all(|l| carries(runner_labels, l)))
         .min_by_key(|r| (r.since_ms, r.job_id))
 }
 
@@ -12225,6 +12579,8 @@ pub(crate) mod tests {
             &runner,
             &["faber".to_string(), "docker".to_string(), "gpu".to_string()]
         ));
+        // GitHub matches labels ignoring case.
+        assert!(labels_compatible(&runner, &["FABER".to_string()]));
         // Genuinely unrelated label sets never share a runner.
         assert!(!labels_compatible(&runner, &["macOS".to_string()]));
         // A profile with no labels routes nothing (mirrors `match_profile`).
@@ -13298,7 +13654,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_critical_floor_weighs_admitted_docker_claims_only() {
+    async fn the_critical_floor_weighs_admitted_claims_by_their_backend() {
         let (orch, _tmp) = test_orch();
         let claim = |runner: Option<&str>, admitted: bool, containerized: bool| {
             let claim = Claim {
@@ -13315,14 +13671,22 @@ pub(crate) mod tests {
             map.insert(2, claim(None, false, true));
             // A macOS VM's: no container to pause.
             map.insert(3, claim(Some("faber-3-300"), true, false));
+            // One still parked has no VM to stop either.
+            map.insert(4, claim(None, false, false));
         }
-        let weighed = orch.admitted_docker_claims().await;
-        assert_eq!(
+        let ids = |weighed: Vec<crate::freeze::Admitted>| {
             weighed
-                .iter()
-                .map(|c| (c.job_id, c.runner.as_str()))
-                .collect::<Vec<_>>(),
-            [(1, "faber-1-100")]
+                .into_iter()
+                .map(|c| (c.job_id, c.runner))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(orch.admitted_docker_claims().await),
+            [(1, "faber-1-100".to_string())]
+        );
+        assert_eq!(
+            ids(orch.admitted_vm_claims().await),
+            [(3, "faber-3-300".to_string())]
         );
     }
 
@@ -14240,6 +14604,48 @@ pub(crate) mod tests {
         assert!(s3(&NO_SERVICES).take_for(&l(&["faber", "docker"])));
     }
 
+    /// ADR-0070 §1: a runner tied to a run covers only a job that carries the
+    /// same label, whichever way round the two differ.
+    #[test]
+    fn supply_keeps_a_runs_runner_for_that_runs_labelled_jobs() {
+        let l = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let pinned = || Supply {
+            runners: vec![l(&["faber", "docker", "faber.run-22"])],
+            ..Supply::default()
+        };
+        assert!(
+            !pinned().take_for(&l(&["faber", "docker", "faber.run-11"])),
+            "a job of run 11 is not covered by run 22's runner"
+        );
+        assert!(
+            !pinned().take_for(&l(&["faber", "docker"])),
+            "nor is a job without a run label"
+        );
+        assert!(pinned().take_for(&l(&["faber", "docker", "faber.run-22"])));
+        assert!(
+            pinned().take_for(&l(&["faber", "docker", "Faber.Run-22"])),
+            "labels match case-insensitively, as GitHub does"
+        );
+        // The other way round: a runner without the label can't take a job with it.
+        let mut plain = Supply {
+            runners: vec![l(&["faber", "docker"])],
+            ..Supply::default()
+        };
+        assert!(!plain.take_for(&l(&["faber", "docker", "faber.run-22"])));
+        assert!(plain.take_for(&l(&["faber", "docker"])));
+        // A pinned runner is passed over, not spent, for one that fits.
+        let mut both = Supply {
+            runners: vec![
+                l(&["faber", "docker", "faber.run-22"]),
+                l(&["faber", "docker"]),
+            ],
+            ..Supply::default()
+        };
+        assert!(both.take_for(&l(&["faber", "docker"])));
+        assert!(!both.take_for(&l(&["faber", "docker"])));
+        assert!(both.take_for(&l(&["faber", "docker", "faber.run-22"])));
+    }
+
     fn per_job_policy() -> crate::services::PerJobPolicy {
         crate::services::PerJobPolicy {
             image: "ghcr.io/owner/demo:1".into(),
@@ -14808,6 +15214,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone)]
     struct JitRequest {
         name: String,
+        labels: Vec<String>,
         at_ms: u64,
         admitted: bool,
         published: Option<String>,
@@ -14854,13 +15261,19 @@ pub(crate) mod tests {
                     .lines()
                     .next()
                     .is_some_and(|l| l.contains("/actions/runners/generate-jitconfig"));
-                let name = serde_json::from_slice::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v["name"].as_str().map(str::to_string));
+                let asked = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                let name = asked["name"].as_str().map(str::to_string);
+                let labels = asked["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_str().map(str::to_string))
+                    .collect();
                 let status = match (mint, name) {
                     (true, Some(name)) => {
                         log.lock().unwrap().push(JitRequest {
                             name,
+                            labels,
                             at_ms,
                             admitted: admitted.load(Ordering::SeqCst),
                             published: published.lock().unwrap().clone(),
@@ -14880,6 +15293,139 @@ pub(crate) mod tests {
             }
         });
         (base, seen)
+    }
+
+    // --- a runner tied to its run (ADR-0070) -----------------------------------
+
+    /// The run [`run_labelled_claim`]'s job belongs to.
+    const PINNED_RUN: u64 = 900;
+
+    fn labelled_intent(job_id: u64, job_labels: &[&str]) -> ProvisionIntent {
+        ProvisionIntent {
+            job_id,
+            profile_idx: 0,
+            job_name: "build".to_string(),
+            workflow_id: 7,
+            workflow_name: None,
+            run_id: PINNED_RUN,
+            // No SHA: nothing is read about the image, so it serves nothing known.
+            head_sha: String::new(),
+            content_ref: String::new(),
+            pr: None,
+            run_created_at: None,
+            attempt: 1,
+            private: true,
+            job_labels: job_labels.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    /// Drive a Docker claim for a job with `job_labels` through the real provision
+    /// task, with the image pool (`[runner_image]`) on or off, and return the labels
+    /// of every runner it asked GitHub to register.
+    async fn run_labelled_claim(pool: bool, job_labels: &[&str]) -> Vec<Vec<String>> {
+        const JOB: u64 = 70;
+        let claim = drain_claim(watch::channel(false).0, false);
+        let (base, requests) =
+            spawn_jit_api(claim.admitted.clone(), claim.runner_name.clone()).await;
+        let labels = vec!["faber".to_string(), "docker".to_string()];
+        let profile = Profile {
+            name: "linux-docker".to_string(),
+            labels: labels.clone(),
+            backend: Backend::Docker(crate::docker::DockerConfig::new(
+                "ghcr.io/owner/my-runner:latest".to_string(),
+            )),
+            policy: TrustPolicy::new([], [], labels),
+        };
+        let (mut orch, _tmp) = test_orch_on(vec![profile], Github::at(base));
+        if pool {
+            let policy = RunnerImagePolicy {
+                build: crate::config::ImageBuildMode::OnDemand,
+                ..Default::default()
+            };
+            Arc::get_mut(&mut orch).expect("not shared yet").images =
+                Arc::new(VariantCache::rooted(policy, None));
+        }
+        assert_eq!(orch.images.enabled(), pool);
+        orch.limiter.set_vm_total_for_test(20_480); // room to spare
+        orch.inflight.lock().await.insert(JOB, claim);
+        let task = spawn_provision(
+            orch.clone(),
+            "owner/demo".to_string(),
+            labelled_intent(JOB, job_labels),
+        );
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the provision ends at the refused registration, or before it")
+            .expect("provision task");
+        assert!(
+            orch.inflight.lock().await.is_empty(),
+            "the claim is given up"
+        );
+        let requests = requests.lock().unwrap();
+        requests.iter().map(|r| r.labels.clone()).collect()
+    }
+
+    /// The labels that begin like a run label, in any case.
+    fn run_labels(labels: &[String]) -> Vec<&str> {
+        labels
+            .iter()
+            .filter(|l| l.to_ascii_lowercase().starts_with("faber.run"))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The label is registered as the job spells it, once, beside the profile's,
+    /// whether the image pool is off or on with an image that serves nothing known.
+    #[tokio::test]
+    async fn a_jobs_own_run_label_is_registered_on_its_runner() {
+        for pool in [false, true] {
+            for (asked, want) in [
+                (vec!["faber", "docker", "faber.run-900"], "faber.run-900"),
+                (vec!["faber", "docker", "Faber.Run-900"], "Faber.Run-900"),
+                (
+                    vec!["faber", "docker", "faber.run-900", "FABER.RUN-900"],
+                    "faber.run-900",
+                ),
+            ] {
+                let minted = run_labelled_claim(pool, &asked).await;
+                assert_eq!(minted.len(), 1, "pool {pool}, {asked:?}: {minted:?}");
+                assert_eq!(run_labels(&minted[0]), [want], "pool {pool}");
+                for l in ["faber", "docker"] {
+                    assert!(minted[0].iter().any(|have| have == l), "{minted:?}");
+                }
+            }
+            // Without the label, the runner carries none.
+            let minted = run_labelled_claim(pool, &["faber", "docker"]).await;
+            assert_eq!(minted.len(), 1);
+            assert!(run_labels(&minted[0]).is_empty(), "{minted:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_label_that_is_not_the_jobs_own_mints_no_runner() {
+        for pool in [false, true] {
+            for bad in [
+                vec!["faber", "docker", "faber.run-901"],
+                vec!["faber", "docker", "faber.run"],
+                vec!["faber", "docker", "faber.run-"],
+                vec!["faber", "docker", "faber.run-0900"],
+                vec!["faber", "docker", "faber.run-900", "faber.run-901"],
+            ] {
+                let minted = run_labelled_claim(pool, &bad).await;
+                assert!(minted.is_empty(), "pool {pool}, {bad:?}: {minted:?}");
+            }
+        }
+        // A tool beside a good run label is still judged by the tool rule.
+        let tool = [
+            "faber",
+            "docker",
+            "faber.run-900",
+            "faber.playwright-1.61.1",
+        ];
+        assert!(run_labelled_claim(true, &tool).await.is_empty());
+        // And so is a service: this host provides none.
+        let service = ["faber", "docker", "faber.run-900", "faber.redis"];
+        assert!(run_labelled_claim(false, &service).await.is_empty());
     }
 
     /// The regression behind ADR-0018, through the real provision task.
@@ -15929,6 +16475,7 @@ pub(crate) mod tests {
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
+            token_hold: Arc::default(),
             profile_images: std::sync::Mutex::new(profile_images),
             retirements: std::sync::Mutex::new(Retirements::default()),
             verdicts_running: Arc::new(AtomicBool::new(false)),
@@ -17692,6 +18239,16 @@ pub(crate) mod tests {
                 "failed",
                 EndKind::Other,
             ),
+            (
+                // A macOS VM job the critical disk floor stopped: never re-run, since
+                // it would write the same disk full again (ADR-0024).
+                RunReport {
+                    cause: Some("stopped at the critical disk floor".to_string()),
+                    ..Default::default()
+                },
+                "failed",
+                EndKind::Other,
+            ),
         ];
         for (i, (report, word, kind)) in cases.into_iter().enumerate() {
             let (orch, tmp) = test_orch();
@@ -19038,6 +19595,217 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn an_absent_dind_repos_is_warned_about_while_a_profile_grants_dind() {
+        use crate::docker::DindGrant::{Denied, Granted, Unstated};
+        let labels = vec!["faber".to_string(), "docker".to_string()];
+        let docker = |name: &str, grant| {
+            let mut d =
+                crate::docker::DockerConfig::new("ghcr.io/owner/my-runner:latest".to_string());
+            d.dind = grant;
+            Profile {
+                name: name.to_string(),
+                labels: labels.clone(),
+                backend: Backend::Docker(d),
+                policy: TrustPolicy::new([], ["dependabot[bot]".to_string()], labels.clone()),
+            }
+        };
+        let absent = HostPolicy::default();
+        for grant in [Granted, Unstated] {
+            let msg = absent
+                .dind_repos_unstated_warning(&[docker("plain", Denied), docker("builds", grant)])
+                .expect("a granting profile");
+            assert!(msg.starts_with("host.dind_repos is unstated"), "{msg}");
+            assert!(msg.contains("('builds')"), "{msg}");
+            assert!(msg.contains("faber config set host.dind_repos"), "{msg}");
+        }
+        assert_eq!(
+            absent.dind_repos_unstated_warning(&[docker("plain", Denied)]),
+            None
+        );
+        assert_eq!(absent.dind_repos_unstated_warning(&[]), None);
+        for stated in [vec!["owner/demo".to_string()], Vec::new()] {
+            let host = HostPolicy {
+                dind_repos: Some(stated),
+                ..HostPolicy::default()
+            };
+            assert_eq!(
+                host.dind_repos_unstated_warning(&[docker("builds", Granted)]),
+                None
+            );
+        }
+    }
+
+    /// A withheld daemon is always withheld in what starts one, and the job reads
+    /// the reason that applies to it.
+    #[test]
+    fn a_withheld_daemon_is_denied_and_names_its_fix() {
+        use crate::docker::DindGrant::{Denied, Granted, Unstated};
+        // (grant, label rule, repository allowed, DOCKER_HOST)
+        let cases = [
+            // The label rule on, a job that did not ask.
+            (Granted, true, true, Some(NO_DIND_DOCKER_HOST)),
+            (Denied, true, true, Some(NO_DIND_DOCKER_HOST)),
+            (Granted, true, false, Some(UNLISTED_DOCKER_HOST)),
+            (Denied, true, false, Some(UNLISTED_DOCKER_HOST)),
+            // Off: the list, or the profile's own denial, which sends nothing.
+            (Granted, false, false, Some(UNLISTED_DOCKER_HOST)),
+            (Unstated, false, false, Some(UNLISTED_DOCKER_HOST)),
+            (Denied, false, true, None),
+            (Denied, false, false, None),
+        ];
+        for (grant, label_rule, allowed, want) in cases {
+            let what = format!("{grant:?}, rule {label_rule}, allowed {allowed}");
+            let mut d = crate::docker::DockerConfig::new("faber-runner:local".to_string());
+            d.dind = grant;
+            let mut own = d.clone();
+            withhold_dind(&mut d, label_rule, allowed);
+            assert_eq!(d.dind, Denied, "{what}");
+            assert_eq!(d.env.get("DOCKER_HOST").map(String::as_str), want, "{what}");
+            // The operator's own value wins.
+            let theirs = "tcp://10.0.0.5:2376".to_string();
+            own.env.insert("DOCKER_HOST".to_string(), theirs.clone());
+            withhold_dind(&mut own, label_rule, allowed);
+            assert_eq!(
+                (own.dind, &own.env["DOCKER_HOST"]),
+                (Denied, &theirs),
+                "{what}"
+            );
+        }
+    }
+
+    /// `[host] dind_repos` through the real provision task: what each claim is
+    /// counted as, for a listed and an unlisted repository, in both label modes.
+    #[tokio::test]
+    async fn the_claim_task_asks_dind_repos_about_its_own_repository() {
+        #[derive(Debug, PartialEq)]
+        enum Got {
+            Daemon,
+            None,
+            Refused,
+        }
+        // (dind_repos, label rule, the job asks, what "Owner/Demo" gets)
+        let listed = || Some(vec!["owner/demo".to_string()]);
+        let other = || Some(vec!["owner/docs".to_string()]);
+        let cases = [
+            (None, false, false, Got::Daemon),
+            (None, true, true, Got::Daemon),
+            (listed(), false, false, Got::Daemon),
+            (listed(), true, true, Got::Daemon),
+            (listed(), true, false, Got::None),
+            (other(), false, false, Got::None),
+            (other(), false, true, Got::None),
+            (other(), true, false, Got::None),
+            (other(), true, true, Got::Refused),
+            (Some(Vec::new()), false, false, Got::None),
+            (Some(Vec::new()), true, true, Got::Refused),
+        ];
+        for (dind_repos, label_rule, asks, want) in cases {
+            const JOB: u64 = 88;
+            let what = format!("{dind_repos:?}, rule {label_rule}, asks {asks}");
+            let labels = vec!["faber".to_string(), "docker".to_string()];
+            let profile = Profile {
+                name: "linux-docker".to_string(),
+                labels: labels.clone(),
+                // Unstated, which grants.
+                backend: Backend::Docker(crate::docker::DockerConfig::new(
+                    "ghcr.io/owner/my-runner:latest".to_string(),
+                )),
+                policy: TrustPolicy::new([], ["dependabot[bot]".to_string()], labels.clone()),
+            };
+            let (orch, _tmp) = test_orch_full(
+                vec![profile],
+                // Nothing listens there: no case gets as far as GitHub.
+                Github::at("http://127.0.0.1:9".to_string()),
+                HostPolicy {
+                    dind_requires_label: Some(label_rule),
+                    dind_repos,
+                    ..HostPolicy::default()
+                },
+            );
+            // Held, so a claim that would run parks before it registers anything.
+            orch.limiter.set_vm_total_for_test(20_480);
+            orch.limiter.hold("test".to_string(), now_ms());
+            let waiting = Arc::new(std::sync::Mutex::new(Parking::default()));
+            let (cancel, _) = watch::channel(false);
+            orch.inflight.lock().await.insert(
+                JOB,
+                Claim {
+                    repo: "Owner/Demo".to_string(),
+                    profile: "linux-docker".to_string(),
+                    pr: None,
+                    branch: None,
+                    workflow: None,
+                    job_name: "build".to_string(),
+                    event: "push".to_string(),
+                    started_ms: now_ms(),
+                    step: Arc::new(std::sync::Mutex::new(None)),
+                    occupant: Arc::default(),
+                    started: Arc::new(AtomicBool::new(false)),
+                    cancel: cancel.clone(),
+                    admitted: Arc::new(AtomicBool::new(false)),
+                    containerized: true,
+                    runner_name: Arc::new(std::sync::Mutex::new(None)),
+                    own_mint: true,
+                    image: Arc::new(std::sync::Mutex::new(None)),
+                    waiting: waiting.clone(),
+                    frozen: Arc::new(std::sync::Mutex::new(None)),
+                    job_over: Arc::new(AtomicBool::new(false)),
+                    footprint: Arc::default(),
+                },
+            );
+            let mut job_labels = labels;
+            if asks {
+                job_labels.push("dind".to_string());
+            }
+            let task = spawn_provision(
+                orch.clone(),
+                "Owner/Demo".to_string(),
+                ProvisionIntent {
+                    job_id: JOB,
+                    profile_idx: 0,
+                    job_name: "build".to_string(),
+                    workflow_id: 900,
+                    workflow_name: None,
+                    run_id: 900,
+                    head_sha: String::new(),
+                    content_ref: String::new(),
+                    pr: None,
+                    run_created_at: None,
+                    attempt: 1,
+                    private: true,
+                    job_labels,
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while waiting.lock().unwrap().waiting().is_none() && !task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // Reclaimed while parked: it ends with nothing started.
+                cancel.send_replace(true);
+                task.await.expect("provision task");
+            })
+            .await
+            .expect("the claim parks or is refused, then ends");
+
+            let m = orch.metrics.lock().await;
+            let c = &m.counts;
+            let got = match (c.dind_provided, c.dind_withheld, c.dind_refused_total) {
+                (1, 0, 0) => Got::Daemon,
+                (0, 1, 0) => Got::None,
+                (0, 0, 1) => Got::Refused,
+                other => panic!("{what}: {other:?}"),
+            };
+            assert_eq!(got, want, "{what}");
+            if want == Got::Refused {
+                assert!(
+                    m.dind_refused[&JOB].reason.contains("[host] dind_repos"),
+                    "{what}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_disk_gate_holds_docker_admission() {
         // The gate protects the Docker VM's volume.
@@ -19361,6 +20129,157 @@ pub(crate) mod tests {
             None,
             "an admitted claim waits on nothing"
         );
+    }
+
+    // --- no dind beside a copy of faber's token --------------------------------
+
+    /// A provision task for one docker job, on a host whose engine has yet to say
+    /// whether it holds a copy of faber's token. Returns the parking cell, the
+    /// claim's cancel, the task and the registrations GitHub saw.
+    #[allow(clippy::type_complexity)]
+    async fn provision_beside_a_token(
+        dind: crate::docker::DindGrant,
+    ) -> (
+        Arc<Orchestrator>,
+        TempDir,
+        Arc<std::sync::Mutex<Parking>>,
+        watch::Sender<bool>,
+        JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<JitRequest>>>,
+    ) {
+        const JOB: u64 = 67;
+        let admitted = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(std::sync::Mutex::new(None));
+        let (base, requests) = spawn_jit_api(admitted.clone(), published.clone()).await;
+        let mut profile = docker_profile("linux-docker", "ghcr.io/owner/my-runner:latest");
+        if let Backend::Docker(d) = &mut profile.backend {
+            d.dind = dind;
+        }
+        let labels = profile.labels.clone();
+        let (orch, tmp) = test_orch_on(vec![profile], Github::at(base));
+        orch.limiter.set_vm_total_for_test(20_480); // room to spare
+        orch.token_hold().arm();
+        let waiting = Arc::new(std::sync::Mutex::new(Parking::default()));
+        let (cancel, _) = watch::channel(false);
+        orch.inflight.lock().await.insert(
+            JOB,
+            Claim {
+                repo: "owner/demo".to_string(),
+                profile: "linux-docker".to_string(),
+                pr: None,
+                branch: None,
+                workflow: None,
+                job_name: "build".to_string(),
+                event: "push".to_string(),
+                started_ms: now_ms(),
+                step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
+                started: Arc::new(AtomicBool::new(false)),
+                cancel: cancel.clone(),
+                admitted: admitted.clone(),
+                containerized: true,
+                runner_name: published.clone(),
+                own_mint: true,
+                image: Arc::new(std::sync::Mutex::new(None)),
+                waiting: waiting.clone(),
+                frozen: Arc::new(std::sync::Mutex::new(None)),
+                job_over: Arc::new(AtomicBool::new(false)),
+                footprint: Arc::default(),
+            },
+        );
+        let task = spawn_provision(
+            orch.clone(),
+            "owner/demo".to_string(),
+            ProvisionIntent {
+                job_id: JOB,
+                profile_idx: 0,
+                job_name: "build".to_string(),
+                workflow_id: 900,
+                workflow_name: None,
+                run_id: 900,
+                head_sha: String::new(),
+                content_ref: String::new(),
+                pr: None,
+                run_created_at: None,
+                attempt: 1,
+                private: true,
+                job_labels: labels,
+            },
+        );
+        (orch, tmp, waiting, cancel, task, requests)
+    }
+
+    async fn parked_at(waiting: &std::sync::Mutex<Parking>) -> WaitView {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = waiting.lock().unwrap().waiting();
+                if let Some(w) = now {
+                    return w;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claim says why it waits")
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_dind_waits_until_the_token_is_off_the_engine() {
+        // An unstated `dind` grants, and so waits as a stated one does.
+        let (orch, _tmp, waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Unstated).await;
+        let why = parked_at(&waiting).await;
+        assert_eq!(why.gate, "credential");
+        assert!(why.detail.contains("GitHub token"), "{}", why.detail);
+        assert!(requests.lock().unwrap().is_empty(), "nothing registers");
+
+        orch.token_hold().open();
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the claim runs on to its registration by itself")
+            .expect("provision task");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_dind_never_waits_for_the_token() {
+        let (_orch, _tmp, _waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Denied).await;
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("it runs on to its registration")
+            .expect("provision task");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_dind_is_released_once_nothing_will_look_again() {
+        // `run --once` waits for its claims, so one that parked for good would
+        // hang it.
+        let (orch, _tmp, waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Granted).await;
+        parked_at(&waiting).await;
+        orch.token_hold().give_up();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("it does not park for good")
+            .expect("provision task");
+        assert!(orch.inflight.lock().await.is_empty());
+        assert!(requests.lock().unwrap().is_empty(), "nothing registers");
+    }
+
+    #[tokio::test]
+    async fn a_claim_reclaimed_while_the_token_is_there_is_released() {
+        let (orch, _tmp, waiting, cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Granted).await;
+        parked_at(&waiting).await;
+        cancel.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the reclaimed claim stops waiting")
+            .expect("provision task");
+        assert!(orch.inflight.lock().await.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     // --- the waste check, through the real provision task (ADR-0063 §4) ------
@@ -19849,6 +20768,105 @@ pub(crate) mod tests {
         assert_eq!(orch.limiter.snapshot().vm.macos_running, 0);
     }
 
+    /// ADR-0070 §1 on a macOS VM profile. No VM can start here, so the runner's
+    /// labels are read where the claim weighs them before minting: a refused job
+    /// parks it only when the runner would carry every label that job asks for.
+    #[tokio::test]
+    async fn a_macos_vm_runner_carries_its_jobs_run_label() {
+        use crate::backend::{MacosVmConfig, VmTimeouts};
+        use crate::vm::proto::{Cpus, ImageName, MemoryMib};
+        const JOB: u64 = 71;
+        let vm_orch = || {
+            let labels = vec!["faber".to_string(), "macos-vm".to_string()];
+            test_orch_with(vec![Profile {
+                name: "macos-vm".to_string(),
+                labels: labels.clone(),
+                backend: Backend::MacosVm(MacosVmConfig {
+                    image: ImageName::try_from("macos-27").unwrap(),
+                    runner_version: "2.330.0".into(),
+                    cpus: Cpus::try_from(4).unwrap(),
+                    memory_mib: MemoryMib::try_from(8192).unwrap(),
+                    timeouts: VmTimeouts::default(),
+                    revive: crate::vm::revive::RevivePolicy::OFF,
+                }),
+                policy: TrustPolicy::new([], [], labels).with_on_bypass(OnBypass::Enforce),
+            }])
+        };
+
+        // (the job's run label, the gate its claim parks at)
+        for (own, gate) in [
+            (Some("faber.run-900"), "refused-job"),
+            // Control: without the label the refused job can't take the runner,
+            // and the claim goes on to VM admission.
+            (None, "wall"),
+        ] {
+            let (orch, _tmp) = vm_orch();
+            orch.metrics.lock().await.sync_refused(
+                "owner/demo",
+                vec![RefusedJobView {
+                    labels: ["faber", "macos-vm", "faber.run-900"]
+                        .map(String::from)
+                        .to_vec(),
+                    trust: true,
+                    ..refused_view("owner/demo", 1, "refuse:fork", 100)
+                }],
+            );
+            let (cancel, _rx) = watch::channel(false);
+            let waiting = Arc::new(std::sync::Mutex::new(Parking::default()));
+            orch.inflight.lock().await.insert(
+                JOB,
+                Claim {
+                    containerized: false,
+                    waiting: waiting.clone(),
+                    ..drain_claim(cancel.clone(), false)
+                },
+            );
+            let mut asked = vec!["faber", "macos-vm"];
+            asked.extend(own);
+            let task = spawn_provision(
+                orch.clone(),
+                "owner/demo".to_string(),
+                labelled_intent(JOB, &asked),
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while waiting.lock().unwrap().waiting().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the claim parks");
+            assert_eq!(waiting.lock().unwrap().waiting().unwrap().gate, gate);
+            cancel.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("the reclaimed claim stops waiting")
+                .expect("provision task");
+        }
+
+        // Another run's label, or a malformed one: given up at once, no runner named.
+        for bad in ["faber.run-901", "faber.run-"] {
+            let (orch, _tmp) = vm_orch();
+            let claim = Claim {
+                containerized: false,
+                ..drain_claim(watch::channel(false).0, false)
+            };
+            let (admitted, name) = (claim.admitted.clone(), claim.runner_name.clone());
+            orch.inflight.lock().await.insert(JOB, claim);
+            let task = spawn_provision(
+                orch.clone(),
+                "owner/demo".to_string(),
+                labelled_intent(JOB, &["faber", "macos-vm", bad]),
+            );
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("a refused claim does not park")
+                .expect("provision task");
+            assert!(orch.inflight.lock().await.is_empty(), "{bad}");
+            assert!(!admitted.load(Ordering::SeqCst), "{bad}");
+            assert!(name.lock().unwrap().is_none(), "{bad}");
+        }
+    }
+
     /// A drain cancels the parked claims it can see. One that a cycle already
     /// under way took just after it would park behind the pause and keep `faber
     /// drain`, which waits for the in-flight list to empty, waiting on a resume.
@@ -20152,6 +21170,7 @@ pub(crate) mod tests {
                 (
                     name.to_string(),
                     Minted {
+                        repo: "owner/demo".to_string(),
                         minted_for: *job,
                         profile_idx: 0,
                         at_ms: 1_000,
@@ -20221,6 +21240,44 @@ pub(crate) mod tests {
             2_000,
         )
         .is_empty());
+    }
+
+    /// A runner's name is unique only within its repository, so a job on a
+    /// runner of the same name elsewhere is not on this host's runner: it is not
+    /// judged as a bypass, its run costs no read, and it reaches no claim.
+    #[tokio::test]
+    async fn a_runner_is_this_hosts_only_in_the_repository_it_was_minted_in() {
+        const RUNNER: &str = "faber-5-100";
+        let ours = minted(&[(RUNNER, 5)]);
+        let mut runs = ran_on(RUNNER, "dependabot[bot]");
+        // Outside the ceiling, so whose code it is takes a read.
+        runs[0].0.event = "workflow_run".to_string();
+        let profiles = bypass_profiles(OnBypass::Enforce);
+        let mut claims = HashMap::new();
+        let claim = drain_claim(watch::channel(false).0, true);
+        *claim.runner_name.lock().unwrap() = Some(RUNNER.to_string());
+        claims.insert(5, claim);
+        for (repo, is_ours) in [
+            ("owner/demo", true),
+            ("Owner/Demo", true),
+            ("owner/other", false),
+        ] {
+            let found = find_bypasses(repo, &runs, &Codes::new(), &ours, &profiles, 2_000);
+            assert_eq!(found.len(), usize::from(is_ours), "{repo}: {found:?}");
+            let reads = runs_to_read(repo, &runs, &ours, &profiles);
+            assert_eq!(reads.len(), usize::from(is_ours), "{repo}");
+            assert_eq!(claim_on(&claims, repo, RUNNER).is_some(), is_ours, "{repo}");
+        }
+        assert!(claim_on(&claims, "owner/demo", "faber-6-100").is_none());
+
+        // Under `enforce`, nothing is recorded, held or killed over it.
+        let (orch, tmp) = test_orch_with(profiles);
+        orch.note_minted("owner/demo", RUNNER, 5, 0);
+        orch.detect_bypasses("owner/other", &runs, &Codes::new())
+            .await;
+        assert!(!orch.was_bypass(7).await);
+        assert!(orch.repo_holds().is_empty());
+        assert!(audit_lines(&tmp).is_empty(), "{:?}", audit_lines(&tmp));
     }
 
     #[test]
@@ -20293,7 +21350,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_bypass_is_recorded_once_however_many_cycles_see_it() {
         let (orch, tmp) = test_orch_with(profiles());
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         let runs = ran_on("faber-5-100", "dependabot[bot]");
         orch.detect_bypasses("owner/demo", &runs, &Codes::new())
             .await;
@@ -20356,7 +21413,7 @@ pub(crate) mod tests {
     async fn a_job_refused_at_start_is_not_a_bypass_and_teaches_no_class() {
         use crate::job_start::{DeadlineOutcome, Judged, Reason, StartDecision, Watch};
         let (orch, tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         let mut w = Watch::new(
             "owner/demo",
             "faber-5-100",
@@ -20426,7 +21483,7 @@ pub(crate) mod tests {
     async fn a_bypass_waits_while_its_job_start_is_judged() {
         use crate::job_start::{DeadlineOutcome, Watch};
         let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         orch.watch_job_start(Watch::new(
             "owner/demo",
             "faber-5-100",
@@ -21243,7 +22300,7 @@ pub(crate) mod tests {
     async fn a_job_that_ran_past_its_refusal_is_one_hook_fault_however_many_cycles_see_it() {
         use crate::job_start::{DeadlineOutcome, Judged, Reason, StartDecision, Watch};
         let (orch, tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         let mut w = Watch::new(
             "owner/demo",
             "faber-5-100",
@@ -21549,7 +22606,7 @@ pub(crate) mod tests {
             ))
             .await
             .expect("audit append");
-        orch.note_minted(RUNNER, 5, 0);
+        orch.note_minted("owner/demo", RUNNER, 5, 0);
         let d = orch.cfg.job_start;
         let mid_run = Seen::Running(Top {
             worker: true,
@@ -21622,7 +22679,7 @@ pub(crate) mod tests {
         // The next process reads that back: still no bypass, and auto-retry
         // still leaves the job alone.
         let (after, log_after) = restarted_on(&log, OnBypass::Enforce).await;
-        after.note_minted(RUNNER, 5, 0);
+        after.note_minted("owner/demo", RUNNER, 5, 0);
         assert!(after.stopped_its_job("owner/demo", RUNNER).await);
         no_bypass(after, log_after.path.clone()).await;
 
@@ -21630,7 +22687,7 @@ pub(crate) mod tests {
         // allowed, on a host that enforces. It is stopped the same way, and
         // the refused job that ran there is a bypass, as before.
         let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted(RUNNER, 5, 0);
+        orch.note_minted("owner/demo", RUNNER, 5, 0);
         let mut w = Watch::adopted("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Allow, None);
         w.step(0, mid_run, &d, OnBypass::Enforce);
         w.judge(refused_job(7));
@@ -21686,7 +22743,7 @@ pub(crate) mod tests {
             assert!(!lines.contains("gate_bypass"), "{lines}");
         };
         let (orch, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted(RUNNER, 5, 0);
+        orch.note_minted("owner/demo", RUNNER, 5, 0);
         let mut w = Watch::new("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Refuse);
         w.judge(allowed_job(7));
         orch.record_passed_hook(
@@ -21702,12 +22759,12 @@ pub(crate) mod tests {
         assert_eq!(stops(&log), 1, "{:?}", job_start_faults(&log));
 
         let (after, log_after) = restarted_on(&log, OnBypass::Enforce).await;
-        after.note_minted(RUNNER, 5, 0);
+        after.note_minted("owner/demo", RUNNER, 5, 0);
         check(after, log_after.path.clone(), false).await;
 
         // The control: a job that ran with no verdict was never allowed.
         let (orch, _log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted(RUNNER, 5, 0);
+        orch.note_minted("owner/demo", RUNNER, 5, 0);
         orch.record_passed_hook(&w, Passed::Unverified).await;
         orch.detect_bypasses(
             "owner/demo",
@@ -21716,6 +22773,87 @@ pub(crate) mod tests {
         )
         .await;
         assert!(orch.was_bypass(7).await, "unverified is no allow");
+    }
+
+    /// ADR-0059 §5: a refusal faber let through at a job's start is recorded as
+    /// a bypass, once, and nothing more: a trust refusal on a host that records,
+    /// and a policy refusal in either mode. The same after a restart. A job the
+    /// gate itself had allowed is none, and under `enforce` a trust refusal is
+    /// stopped instead.
+    #[tokio::test]
+    async fn a_refusal_let_through_at_start_is_recorded_as_a_bypass() {
+        use crate::job_start::{DeadlineOutcome, Passed, Watch};
+        const RUNNER: &str = "faber-5-1000";
+        let trust = || ran_on(RUNNER, "dependabot[bot]");
+        let policy = || {
+            let mut runs = ran_on(RUNNER, "owner");
+            runs[0].0.event = "repository_dispatch".to_string();
+            runs
+        };
+        // (mode, the scan, let through because the host records, the lines)
+        let cases = [
+            (OnBypass::Record, trust(), true, vec!["gate_bypass/trust"]),
+            (OnBypass::Record, trust(), false, vec![]),
+            (
+                OnBypass::Record,
+                policy(),
+                false,
+                vec!["gate_bypass/policy"],
+            ),
+            (
+                OnBypass::Enforce,
+                policy(),
+                false,
+                vec!["gate_bypass/policy"],
+            ),
+            (
+                OnBypass::Enforce,
+                trust(),
+                true,
+                vec!["job_start/stopped_after_start"],
+            ),
+        ];
+        for (mode, runs, record_only, expected) in cases {
+            for restart in [false, true] {
+                let case = format!("{mode:?} {expected:?} restart={restart}");
+                let (mut orch, mut log) = test_orch_with(bypass_profiles(mode));
+                let w = Watch::new("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Allow);
+                orch.record_passed_hook(
+                    &w,
+                    Passed::Allowed {
+                        run_id: 900,
+                        run_attempt: 1,
+                        record_only,
+                    },
+                )
+                .await;
+                if restart {
+                    (orch, log) = restarted_on(&log, mode).await;
+                }
+                orch.note_minted("owner/demo", RUNNER, 5, 0);
+                for _ in 0..2 {
+                    orch.detect_bypasses("owner/demo", &runs, &Codes::new())
+                        .await;
+                }
+                let lines: Vec<String> = audit_lines(&log)
+                    .iter()
+                    .filter(|l| l["kind"] == "fault")
+                    .map(|l| {
+                        let word = |k: &str| l[k].as_str().unwrap_or_default().to_string();
+                        format!("{}/{}", word("result"), word("action"))
+                    })
+                    .collect();
+                assert_eq!(lines, expected, "{case}");
+                let recorded = expected.iter().any(|l| l.starts_with("gate_bypass"));
+                let view = orch.view().await;
+                assert_eq!(view.bypasses.len(), usize::from(recorded), "{case}");
+                let trust_7d = usize::from(expected == ["gate_bypass/trust"]);
+                assert_eq!(view.trust_bypasses_7d, trust_7d, "{case}");
+                // Recorded only: no hold, no cache deletion.
+                assert!(view.repo_holds.is_empty(), "{case}");
+                assert!(orch.cache_purges.lock().unwrap().is_empty(), "{case}");
+            }
+        }
     }
 
     /// Which stops the next process reads back as stops of a job faber had
@@ -22137,7 +23275,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn enforce_holds_the_repo_of_a_trust_bypass_only() {
         let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         // No live claim for the runner, so the kill has nothing to reach.
         let mut policy = ran_on("faber-5-100", "owner");
         policy[0].0.event = "repository_dispatch".to_string();
@@ -22161,10 +23299,246 @@ pub(crate) mod tests {
         assert!(orch.cache_purges.lock().unwrap().contains("owner/demo"));
     }
 
+    /// ADR-0059 §4 across a restart: a bypassed runner whose kill failed is still
+    /// running the refused job, and the process that owed the kill is gone. The
+    /// next one reads the bypass back as recorded, and must still kill the runner.
+    /// One with a job-started hook is stopped by its watch too; one without has
+    /// nothing else.
+    #[tokio::test]
+    async fn a_bypass_whose_kill_failed_is_killed_after_a_restart() {
+        const RUNNER: &str = "faber-5-1000";
+        let runs = ran_on(RUNNER, "dependabot[bot]");
+        // The process that found the bypass wrote it down and no `killed` line,
+        // which is all a failed kill leaves in the log.
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        before.note_minted("owner/demo", RUNNER, 5, 0);
+        before
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        let boot = |on_bypass: OnBypass| {
+            let log = log.path.join("audit.jsonl");
+            async move {
+                let (orch, tmp) = test_orch_with(bypass_profiles(on_bypass));
+                std::fs::copy(log, tmp.path.join("audit.jsonl")).expect("the first log");
+                let week = orch.audit.read_since(0);
+                {
+                    let mut m = orch.metrics.lock().await;
+                    for (job_id, ts, class) in replayed_bypasses(&week) {
+                        m.bypassed.insert(job_id, (ts, class));
+                    }
+                    for (job_id, ts) in replayed_kills(&week) {
+                        m.killed.insert(job_id, ts);
+                    }
+                }
+                assert!(orch.was_bypass(7).await, "read back as recorded");
+                (orch, tmp)
+            }
+        };
+        let adopt = |orch: Arc<Orchestrator>| async move {
+            let scan = crate::docker::Scan {
+                adoptable: vec![adopted("/faber-runner-5-1000", "owner/demo")],
+                opaque: Vec::new(),
+            };
+            assert_eq!(orch.adopt_scan(scan, |_, _, _, _, _| {}).await, 1);
+        };
+        let owed = |orch: &Orchestrator| -> Vec<String> {
+            orch.kill_retries.lock().unwrap().keys().cloned().collect()
+        };
+
+        let (after, log_after) = boot(OnBypass::Enforce).await;
+        // Not adopted: there is no claim, so nothing is known to be running.
+        after.note_minted("owner/demo", RUNNER, 5, 0);
+        after
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&after).is_empty(), "nothing left to kill");
+        // Adopted: the refused job is still running, so its kill is still owed.
+        adopt(after.clone()).await;
+        for _ in 0..2 {
+            after
+                .detect_bypasses("owner/demo", &runs, &Codes::new())
+                .await;
+        }
+        assert_eq!(owed(&after), vec![RUNNER.to_string()]);
+        let trust = audit_lines(&log_after)
+            .iter()
+            .filter(|l| l["result"] == "gate_bypass" && l["action"] == "trust")
+            .count();
+        assert_eq!(trust, 1, "the bypass itself is still recorded once");
+
+        // Once the kill has landed nothing is owed, while the claim winds down.
+        after.kill_retries.lock().unwrap().clear();
+        after.metrics.lock().await.note_killed(7, now_ms());
+        after
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&after).is_empty(), "killed already");
+
+        // A host that records kills nothing.
+        let (recording, _log) = boot(OnBypass::Record).await;
+        adopt(recording.clone()).await;
+        recording
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(owed(&recording).is_empty());
+    }
+
+    /// ADR-0059 §2 across a restart: the stop of a job faber had allowed is
+    /// written down before the kill, so a kill that failed is still owed to a
+    /// runner that is still there, and only the kill.
+    #[tokio::test]
+    async fn a_stop_whose_kill_failed_is_killed_after_a_restart() {
+        use crate::job_start::{DeadlineOutcome, Passed, Watch};
+        const RUNNER: &str = "faber-5-1000";
+        let runs = ran_on(RUNNER, "dependabot[bot]");
+        let (before, log) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        before.note_minted("owner/demo", RUNNER, 5, 0);
+        let mut w = Watch::new("owner/demo", RUNNER, 5, 50, 0, DeadlineOutcome::Refuse);
+        w.judge(allowed_job(7));
+        before
+            .record_passed_hook(
+                &w,
+                Passed::Allowed {
+                    run_id: 900,
+                    run_attempt: 1,
+                    record_only: false,
+                },
+            )
+            .await;
+        // No claim here, so nothing is killed: the log is what a failed kill
+        // leaves.
+        before
+            .detect_bypasses("owner/demo", &runs, &Codes::new())
+            .await;
+        assert!(replayed_kills(&before.audit.read_since(0)).is_empty());
+
+        for on_bypass in [OnBypass::Enforce, OnBypass::Record] {
+            let (after, log_after) = restarted_on(&log, on_bypass).await;
+            after.note_minted("owner/demo", RUNNER, 5, 0);
+            after
+                .detect_bypasses("owner/demo", &runs, &Codes::new())
+                .await;
+            assert!(after.kill_retries.lock().unwrap().is_empty(), "no claim");
+            let scan = crate::docker::Scan {
+                adoptable: vec![adopted("/faber-runner-5-1000", "owner/demo")],
+                opaque: Vec::new(),
+            };
+            assert_eq!(after.adopt_scan(scan, |_, _, _, _, _| {}).await, 1);
+            let written = audit_lines(&log_after).len();
+            for _ in 0..2 {
+                after
+                    .detect_bypasses("owner/demo", &runs, &Codes::new())
+                    .await;
+            }
+            let owed: Vec<(String, bool)> = after
+                .kill_retries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(runner, (_, bypass))| (runner.clone(), *bypass))
+                .collect();
+            if on_bypass == OnBypass::Record {
+                assert!(owed.is_empty(), "a host that records kills nothing");
+                continue;
+            }
+            assert_eq!(owed, [(RUNNER.to_string(), false)]);
+            assert_eq!(audit_lines(&log_after).len(), written, "no line again");
+            assert!(after.repo_holds.lock().unwrap().is_empty());
+            assert!(after.cache_purges.lock().unwrap().is_empty());
+
+            after.kill_retries.lock().unwrap().clear();
+            after.metrics.lock().await.note_killed(7, now_ms());
+            after
+                .detect_bypasses("owner/demo", &runs, &Codes::new())
+                .await;
+            assert!(after.kill_retries.lock().unwrap().is_empty(), "killed");
+        }
+    }
+
+    /// Queue a kill owed to a runner that no claim holds, so the retry finds it
+    /// gone and drops the entry without asking Docker.
+    fn owe_kill_to_a_gone_runner(orch: &Orchestrator) {
+        let owed = BypassView {
+            ts_ms: now_ms(),
+            repo: "owner/demo".to_string(),
+            run_id: 900,
+            job_id: 7,
+            job_name: "build".to_string(),
+            workflow: "CI".to_string(),
+            runner: "faber-5-1000".to_string(),
+            minted_for: 5,
+            class: BypassClass::Trust,
+            verdict: "refused".to_string(),
+        };
+        orch.kill_retries
+            .lock()
+            .unwrap()
+            .insert(owed.runner.clone(), (owed, true));
+    }
+
+    /// ADR-0059 §4: a pause or a drain takes on no new work, and a kill already
+    /// owed is not new work.
+    #[tokio::test]
+    async fn an_owed_kill_is_retried_while_paused_or_draining() {
+        for draining in [false, true] {
+            let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+            if draining {
+                orch.begin_drain(Drain::Stop).await;
+            } else {
+                assert!(orch.pause(Pause::Operator));
+            }
+            owe_kill_to_a_gone_runner(&orch);
+            for h in reconcile_once(&orch).await.expect("the cycle succeeds") {
+                h.await.unwrap();
+            }
+            assert!(
+                orch.kill_retries.lock().unwrap().is_empty(),
+                "retried, draining: {draining}"
+            );
+        }
+    }
+
+    /// ADR-0059 §4: the kill needs nothing from GitHub, so a credential that
+    /// claims nothing, rejected or not yet confirmed, does not hold it.
+    #[tokio::test]
+    async fn an_owed_kill_is_retried_while_the_credential_is_blocked() {
+        for rejected in [false, true] {
+            let base = if rejected {
+                counting_api(401, r#"{"message":"Bad credentials"}"#)
+                    .await
+                    .0
+            } else {
+                "http://127.0.0.1:9".to_string()
+            };
+            let gh = Github::at(base);
+            gh.mark_unconfirmed();
+            let (orch, _tmp) = test_orch_on(bypass_profiles(OnBypass::Enforce), gh);
+            owe_kill_to_a_gone_runner(&orch);
+            let spawned = reconcile_once(&orch).await.expect("the cycle succeeds");
+            assert!(spawned.is_empty());
+            assert!(orch.gh.claim_block().is_some());
+            assert_eq!(orch.gh.is_rejected(), rejected);
+            assert!(
+                orch.kill_retries.lock().unwrap().is_empty(),
+                "retried, rejected: {rejected}"
+            );
+        }
+    }
+
+    /// ADR-0059 §4: a cycle that fails at the topic search still retries.
+    #[tokio::test]
+    async fn an_owed_kill_is_retried_when_the_topic_search_fails() {
+        let gh = Github::at("http://127.0.0.1:9".to_string());
+        let (orch, _tmp) = test_orch_on(bypass_profiles(OnBypass::Enforce), gh);
+        owe_kill_to_a_gone_runner(&orch);
+        assert!(reconcile_once(&orch).await.is_err());
+        assert!(orch.kill_retries.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_repo_hold_blocks_minting_for_that_repo_only_until_cleared() {
         let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         orch.detect_bypasses(
             "owner/demo",
             &ran_on("faber-5-100", "dependabot[bot]"),
@@ -22261,7 +23635,8 @@ pub(crate) mod tests {
                 assert_eq!(why.gate, "refused-job");
                 assert_eq!(
                     why.detail,
-                    "a refused fork job in this repo could take this runner"
+                    "a refused fork job in this repo could take this runner: \
+                     \"deploy\" in \"CD\", run 9"
                 );
             }
             // A policy refusal never pauses.
@@ -22282,6 +23657,197 @@ pub(crate) mod tests {
             orch.metrics.lock().await.sync_refused("owner/demo", vec![]);
             assert!(orch.repo_block("owner/demo", &docker).await.is_none());
         }
+    }
+
+    /// ADR-0030: the pause weighs every queued trust refusal whose labels a
+    /// runner covers, and faber routes only the jobs that name all of a
+    /// profile's labels in its own spelling. A refused job it does not route
+    /// pauses minting all the same, and is neither listed nor recorded.
+    #[tokio::test]
+    async fn a_refused_job_faber_does_not_route_pauses_the_runners_that_cover_it() {
+        let own = |labels: &[&str]| -> Vec<String> {
+            let profile = ["self-hosted", "docker"];
+            profile
+                .iter()
+                .chain(labels)
+                .map(|l| l.to_string())
+                .collect()
+        };
+        let queued = |labels: &[&str], refused: bool| {
+            let (mut run, mut jobs) = run_with_job(7, "queued");
+            if refused {
+                run.triggering_actor = Some(Actor {
+                    login: "dependabot[bot]".to_string(),
+                });
+            }
+            jobs[0].labels = labels.iter().map(|l| l.to_string()).collect();
+            vec![(run, jobs)]
+        };
+        let enforcing = |mut p: Profile, mode: OnBypass| {
+            p.policy = p.policy.clone().with_on_bypass(mode);
+            p
+        };
+        let docker = || docker_profile("docker", "faber-runner:local");
+        let vm = || profiles().remove(0);
+        // (profile, the job's labels, the labels faber added to the runner, pauses)
+        type Case = (
+            Profile,
+            &'static [&'static str],
+            &'static [&'static str],
+            bool,
+        );
+        let cases: [Case; 12] = [
+            // Fewer labels than the profile, or other spelling.
+            (vm(), &["docker"], &[], true),
+            (vm(), &["SELF-HOSTED", "Docker"], &[], true),
+            // None: a job that names only a runner group.
+            (vm(), &[], &[], false),
+            (docker(), &["docker"], &[], true),
+            // A label faber adds to some runners: only those cover the job.
+            (docker(), &["docker", "DinD"], &["dind"], true),
+            (docker(), &["docker", "dind"], &[], false),
+            (docker(), &["faber.redis"], &["faber.redis"], true),
+            (docker(), &["faber.redis"], &["faber.mailpit"], false),
+            // The label every runner of one host carries.
+            (
+                vm(),
+                &["docker", "faber-host-builder"],
+                &["faber-host-builder"],
+                true,
+            ),
+            (
+                vm(),
+                &["docker", "faber-host-builder"],
+                &["faber-host-other"],
+                false,
+            ),
+            // A label no runner of the profile carries.
+            (vm(), &["ubuntu-latest"], &[], false),
+            (docker(), &["docker", "gpu"], &[], false),
+        ];
+        for (profile, labels, added, pauses) in cases {
+            for (mode, refused) in [
+                (OnBypass::Enforce, true),
+                (OnBypass::Enforce, false),
+                (OnBypass::Record, true),
+            ] {
+                let case = format!(
+                    "{} {labels:?} on +{added:?} {mode:?} {refused}",
+                    profile.name
+                );
+                let (orch, tmp) = test_orch_with(vec![enforcing(profile.clone(), mode)]);
+                let rc = ReconcileCtx {
+                    profiles: &orch.cfg.profiles,
+                    services: &NO_SERVICES,
+                    metrics: &orch.metrics,
+                    inflight: &orch.inflight,
+                    audit: &orch.audit,
+                };
+                let mut seen = HashSet::new();
+                for (scan, expected) in [
+                    (
+                        queued(labels, refused),
+                        pauses && refused && mode == OnBypass::Enforce,
+                    ),
+                    // It lifts once the job leaves the queue.
+                    (Vec::new(), false),
+                ] {
+                    let intents = process_run_jobs(
+                        &rc,
+                        "owner/demo",
+                        &scan,
+                        &Codes::new(),
+                        &[],
+                        ProvisioningMode::PerJob,
+                        &mut seen,
+                        0,
+                    )
+                    .await;
+                    assert!(intents.is_empty(), "{case}: not faber's to mint for");
+                    let runner = own(added);
+                    let gate = orch.repo_block("owner/demo", &runner).await.map(|w| w.gate);
+                    assert_eq!(gate.as_deref(), expected.then_some("refused-job"), "{case}");
+                    assert!(orch.repo_block("owner/other", &runner).await.is_none());
+                }
+                assert!(orch.view().await.refused_queued.is_empty(), "{case}");
+                assert!(audit_lines(&tmp).is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// Whose code a job runs is read for one that only weighs on the pause too,
+    /// or a stranger's would be judged as the repository's own.
+    #[tokio::test]
+    async fn an_unrouted_job_that_weighs_on_the_pause_has_its_code_read() {
+        let (mut run, mut jobs) = run_with_job(7, "queued");
+        run.event = "pull_request".to_string();
+        run.head_repository = Some(MinimalRepo {
+            full_name: "owner/demo".to_string(),
+            fork: false,
+            private: true,
+        });
+        jobs[0].labels = vec!["docker".to_string()];
+        let mut scan = vec![(run, jobs)];
+        let reads = |scan: &[(WorkflowRun, Vec<Job>)], mode| {
+            runs_to_read("owner/demo", scan, &HashMap::new(), &bypass_profiles(mode)).len()
+        };
+        assert_eq!(reads(&scan, OnBypass::Enforce), 1);
+        assert_eq!(reads(&scan, OnBypass::Record), 0, "nothing pauses");
+
+        let (orch, _tmp) = test_orch_with(bypass_profiles(OnBypass::Enforce));
+        let stranger = Code::People(vec![gate::Person {
+            login: "stranger".to_string(),
+            third_party: true,
+        }]);
+        process_run_jobs(
+            &ReconcileCtx {
+                profiles: &orch.cfg.profiles,
+                services: &NO_SERVICES,
+                metrics: &orch.metrics,
+                inflight: &orch.inflight,
+                audit: &orch.audit,
+            },
+            "owner/demo",
+            &scan,
+            &Codes::from([(900, stranger)]),
+            &[],
+            ProvisioningMode::PerJob,
+            &mut HashSet::new(),
+            0,
+        )
+        .await;
+        let labels = vec!["self-hosted".to_string(), "docker".to_string()];
+        let why = orch.repo_block("owner/demo", &labels).await.unwrap();
+        assert!(why.detail.contains("third_party"), "{}", why.detail);
+
+        // A job no runner here could be handed costs no read, nor one that runs.
+        scan[0].1[0].labels = vec!["ubuntu-latest".to_string()];
+        assert_eq!(reads(&scan, OnBypass::Enforce), 0);
+        scan[0].1[0].labels = vec!["docker".to_string()];
+        scan[0].1[0].status = "in_progress".to_string();
+        assert_eq!(reads(&scan, OnBypass::Enforce), 0);
+    }
+
+    /// The list of refused jobs is capped for the dashboard; the pause is not.
+    #[test]
+    fn the_pause_weighs_refused_jobs_the_capped_list_leaves_out() {
+        let mut m = Metrics::default();
+        let job = |id: u64, labels: &[&str]| RefusedJobView {
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            ..refused_view("owner/demo", id, "refuse:fork", 100)
+        };
+        let mut jobs: Vec<RefusedJobView> = (0..REFUSED_QUEUED_CAP as u64)
+            .map(|id| job(id, &["self-hosted", "docker", "gpu"]))
+            .collect();
+        jobs.push(job(9_999, &["self-hosted", "docker"]));
+        m.sync_refused("owner/demo", jobs);
+        assert!(!m.refused_queued.contains_key(&9_999), "over the cap");
+        let runner = vec!["self-hosted".to_string(), "docker".to_string()];
+        let found = refused_could_take(&m.pausing["owner/demo"], "owner/demo", &runner);
+        assert_eq!(found.map(|r| r.job_id), Some(9_999));
+        assert_eq!(m.pausing["owner/demo"].len(), 2, "one for each label set");
+        m.retain_refused_repos(&["owner/other".to_string()]);
+        assert!(m.pausing.is_empty());
     }
 
     #[test]
@@ -22305,7 +23871,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn only_a_force_killed_bypass_is_kept_out_of_auto_retry() {
         let (orch, tmp) = test_orch_with(profiles());
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
         orch.detect_bypasses(
             "owner/demo",
             &ran_on("faber-5-100", "dependabot[bot]"),
@@ -22567,9 +24133,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_runner_deprecation_annotation_warns_without_touching_health() {
         const ANN: &str = "Runner Version 2.335.1 will no longer be able to run jobs on \
-                           September 24, 2026, please update your runner version.";
+                           September 24, 2099, please update your runner version.";
         let (orch, _tmp) = test_orch_with(profiles());
-        orch.note_minted("faber-5-100", 5, 0);
+        orch.note_minted("owner/demo", "faber-5-100", 5, 0);
 
         // A runner this host did not mint is a peer's: its annotation is not ours.
         orch.observe_runner_annotations(Some("faber-6-100-peer"), 6, true, &[ANN]);
@@ -22584,7 +24150,7 @@ pub(crate) mod tests {
         let r = &view.runner_retirements[0];
         assert_eq!(r.profile, "linux-docker");
         assert_eq!(r.runner_version, "2.335.1");
-        assert_eq!(r.cutoff, "2026-09-24");
+        assert_eq!(r.cutoff, "2099-09-24");
         assert_eq!(r.job_id, 5);
         assert!(r.message.contains("2.335.1"), "{}", r.message);
         assert_eq!(
@@ -22652,7 +24218,7 @@ pub(crate) mod tests {
             } else if request.starts_with("GET /repos/owner/demo/check-runs/102/annotations") {
                 (
                     "200 OK",
-                    r#"[{"message":"Runner Version 2.335.1 will no longer be able to run jobs on September 24, 2026, please update your runner version."}]"#,
+                    r#"[{"message":"Runner Version 2.335.1 will no longer be able to run jobs on September 24, 2099, please update your runner version."}]"#,
                 )
             } else {
                 ("404 Not Found", r#"{"message":"stand-in"}"#)
@@ -22691,7 +24257,7 @@ pub(crate) mod tests {
         let view = orch.view().await;
         assert!(view.healthy);
         assert_eq!(view.runner_retirements.len(), 1);
-        assert_eq!(view.runner_retirements[0].cutoff, "2026-09-24");
+        assert_eq!(view.runner_retirements[0].cutoff, "2099-09-24");
     }
 
     // --- CI verdicts on finished runs (ADR-0044) ---------------------------

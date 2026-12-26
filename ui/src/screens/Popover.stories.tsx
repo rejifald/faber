@@ -134,6 +134,9 @@ export const MacosAgentDown: Story = { args: { snap: fx.macosAgentDown } };
 /** The GitHub token is within 14 days of expiring (ADR-0027): one amber, dismissable row; the token still claims. */
 export const TokenExpiring: Story = { args: { snap: fx.tokenExpiring } };
 
+/** The CLI copy is older than the daemon (ADR-0034): the line every CLI command prints. */
+export const CliBehind: Story = { args: { snap: fx.cliBehind } };
+
 /** A class OOM-killed at the most faber grants unasked (ADR-0053): one red row naming it, the other counted. */
 export const OomHeld: Story = { args: { snap: fx.oomHeld } };
 

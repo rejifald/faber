@@ -834,6 +834,19 @@ async fn cli() -> anyhow::Result<()> {
                     text,
                 });
             }
+            // ADR-0013's 2026-12-25 amendment: any repository can have a daemon
+            // while the list is absent. The orchestrator logs it at every boot;
+            // this keeps it on the dashboard.
+            if let Some(text) = cfg.host.dind_repos_unstated_warning(&cfg.profiles) {
+                notices.push(faber::reconcile::Notice {
+                    kind: "dind_repos_unstated".to_string(),
+                    text,
+                });
+            }
+            // Warned, never refused: only a save that sets such a topic is.
+            if let Some(problem) = faber::config::topic_problem(&boot.topic) {
+                tracing::warn!("{problem}");
+            }
             // `[registry_auth]` is held: validation refuses it on, and a daemon
             // that boots with it on mounts nothing, so this warning and the
             // banner are all it does. Warned, never refused (AGENTS.md).
@@ -1036,6 +1049,21 @@ async fn cli() -> anyhow::Result<()> {
                         });
                     }
                 }
+            }
+            // While the mirrors that carry faber's token are off beside dind, the
+            // volumes that held or steered it are deleted, by their labels, once
+            // Docker answers and nothing mounts them. Ahead of either loop below, so
+            // before anything is claimed: no job with dind starts until the token is
+            // known to be off the engine.
+            if beside_dind.refused() && sweeps_docker {
+                faber::mirror_beside_dind::prepare(
+                    faber::mirror_beside_dind::DockerVolumes {
+                        images: wanted_images.clone(),
+                    },
+                    orch.token_hold(),
+                    once,
+                )
+                .await;
             }
             if once {
                 faber::reconcile::run_loop(orch, true).await?;
@@ -1296,8 +1324,10 @@ async fn cli() -> anyhow::Result<()> {
                 // Docker volume it freezes the newest Docker job. Its own loop,
                 // apart from the janitor's two-minute tick, and not tied to the
                 // sweep interval. Where the admission floor is unstated or 0 it
-                // never freezes, but still thaws a job it finds frozen.
-                if sweeps_docker {
+                // never freezes, but still thaws a job it finds frozen. macOS VM jobs
+                // write to the host volume too, so a host that runs only those has
+                // the floor as well (ADR-0024).
+                if sweeps_docker || runs_vms {
                     tokio::spawn(faber::freeze::run_loop(orch.clone()));
                 }
                 // The git mirrors' refresh timer (ADR-0035 §1). Only when a
@@ -1305,22 +1335,15 @@ async fn cli() -> anyhow::Result<()> {
                 if faber::git_mirror::global().enabled() {
                     tokio::spawn(faber::git_mirror::run_loop(orch.clone()));
                 }
-                // While those mirrors are off beside dind, the volumes that held
-                // or steered faber's token are deleted, by their labels, once
-                // Docker answers and nothing mounts them.
-                if beside_dind.refused() && sweeps_docker {
-                    tokio::spawn(faber::mirror_beside_dind::clean(
-                        faber::mirror_beside_dind::DockerVolumes,
-                    ));
-                }
                 // The pull-through mirror's janitor. Only with `[mirror]`;
                 // absent, nothing runs and no Docker call is made for it.
                 if faber::mirror::global().enabled() {
                     tokio::spawn(faber::mirror::run_loop(orch.clone()));
                 } else if sweeps_docker {
                     // Absent is off: retire a faber-labelled mirror container a
-                    // previous config left, once no job network holds it. One
-                    // labelled listing at boot on a host that never had one.
+                    // previous config left, once no job network holds it, or at
+                    // once when it holds faber's token. One labelled listing at
+                    // boot on a host that never had one.
                     tokio::spawn(faber::mirror::retire_lingering());
                 }
                 // Hold off idle sleep while a job's runner is up (issue #90). Off
@@ -1664,6 +1687,7 @@ fn check_config(
             }
             if errors.is_empty() {
                 let mut warnings = Vec::new();
+                warnings.extend(faber::config::topic_problem(&cfg.topic));
                 warnings.extend(faber::config::recreatable_ignored_warning(&cfg.host));
                 // ADR-0051: a layout key this host has nothing for.
                 warnings.extend(faber::config::vm_layout_warnings(
