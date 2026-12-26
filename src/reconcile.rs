@@ -5228,6 +5228,9 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         if !orch.gh.is_rejected() {
             reconcile_claims(orch, &HashSet::new(), &HashSet::new()).await;
         }
+        // An owed kill asks GitHub nothing, so a rejected credential does not
+        // hold it either (ADR-0059 §4).
+        orch.retry_bypass_kills().await;
         return Ok(Vec::new());
     }
     // Read finished jobs' CI conclusions for the popover's pips (ADR-0044), off
@@ -5252,10 +5255,14 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         orch.retry_bypass_kills().await;
         return Ok(spawned);
     }
-    let repos = orch
-        .gh
-        .repos_with_topic(&orch.owner, &orch.cfg.topic)
-        .await?;
+    let repos = match orch.gh.repos_with_topic(&orch.owner, &orch.cfg.topic).await {
+        Ok(repos) => repos,
+        Err(e) => {
+            // The kill needs no search: a failing one must not hold it.
+            orch.retry_bypass_kills().await;
+            return Err(e);
+        }
+    };
     // Every job id observed this cycle, across all repos. Used to prune the dedup
     // map so it tracks the live working set instead of growing forever.
     let mut seen = HashSet::new();
@@ -22351,6 +22358,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Queue a kill owed to a runner that no claim holds, so the retry finds it
+    /// gone and drops the entry without asking Docker.
+    fn owe_kill_to_a_gone_runner(orch: &Orchestrator) {
+        let owed = BypassView {
+            ts_ms: now_ms(),
+            repo: "owner/demo".to_string(),
+            run_id: 900,
+            job_id: 7,
+            job_name: "build".to_string(),
+            workflow: "CI".to_string(),
+            runner: "faber-5-1000".to_string(),
+            minted_for: 5,
+            class: BypassClass::Trust,
+            verdict: "refused".to_string(),
+        };
+        orch.kill_retries
+            .lock()
+            .unwrap()
+            .insert(owed.runner.clone(), (owed, true));
+    }
+
     /// ADR-0059 §4: a pause or a drain takes on no new work, and a kill already
     /// owed is not new work.
     #[tokio::test]
@@ -22362,24 +22390,7 @@ pub(crate) mod tests {
             } else {
                 assert!(orch.pause(Pause::Operator));
             }
-            // No claim holds this runner, so the retry finds it gone and drops
-            // the entry without asking Docker.
-            let owed = BypassView {
-                ts_ms: now_ms(),
-                repo: "owner/demo".to_string(),
-                run_id: 900,
-                job_id: 7,
-                job_name: "build".to_string(),
-                workflow: "CI".to_string(),
-                runner: "faber-5-1000".to_string(),
-                minted_for: 5,
-                class: BypassClass::Trust,
-                verdict: "refused".to_string(),
-            };
-            orch.kill_retries
-                .lock()
-                .unwrap()
-                .insert(owed.runner.clone(), (owed, true));
+            owe_kill_to_a_gone_runner(&orch);
             for h in reconcile_once(&orch).await.expect("the cycle succeeds") {
                 h.await.unwrap();
             }
@@ -22388,6 +22399,43 @@ pub(crate) mod tests {
                 "retried, draining: {draining}"
             );
         }
+    }
+
+    /// ADR-0059 §4: the kill needs nothing from GitHub, so a credential that
+    /// claims nothing, rejected or not yet confirmed, does not hold it.
+    #[tokio::test]
+    async fn an_owed_kill_is_retried_while_the_credential_is_blocked() {
+        for rejected in [false, true] {
+            let base = if rejected {
+                counting_api(401, r#"{"message":"Bad credentials"}"#)
+                    .await
+                    .0
+            } else {
+                "http://127.0.0.1:9".to_string()
+            };
+            let gh = Github::at(base);
+            gh.mark_unconfirmed();
+            let (orch, _tmp) = test_orch_on(bypass_profiles(OnBypass::Enforce), gh);
+            owe_kill_to_a_gone_runner(&orch);
+            let spawned = reconcile_once(&orch).await.expect("the cycle succeeds");
+            assert!(spawned.is_empty());
+            assert!(orch.gh.claim_block().is_some());
+            assert_eq!(orch.gh.is_rejected(), rejected);
+            assert!(
+                orch.kill_retries.lock().unwrap().is_empty(),
+                "retried, rejected: {rejected}"
+            );
+        }
+    }
+
+    /// ADR-0059 §4: a cycle that fails at the topic search still retries.
+    #[tokio::test]
+    async fn an_owed_kill_is_retried_when_the_topic_search_fails() {
+        let gh = Github::at("http://127.0.0.1:9".to_string());
+        let (orch, _tmp) = test_orch_on(bypass_profiles(OnBypass::Enforce), gh);
+        owe_kill_to_a_gone_runner(&orch);
+        assert!(reconcile_once(&orch).await.is_err());
+        assert!(orch.kill_retries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
