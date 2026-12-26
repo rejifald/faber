@@ -646,9 +646,10 @@ const HOST_FIELDS: &[FieldSpec] = &[
              own charge (10 GiB with dind, 3 GiB without) and those of the jobs started in the \
              last 10 minutes — and don't restart a wedged Docker below it either (ADR-0024, \
              ADR-0032). A stated floor also freezes the newest Docker job below 3 GiB free, \
-             thawing above 6 GiB. 0 = off. At most the disk floor above, so reclamation \
-             starts first. Blank = unstated: no gate, warned at every boot; saving the form \
-             writes 0.",
+             thawing above 6 GiB. When the Mac's volume is the one short, the newest job may be \
+             a macOS VM's, and that one is stopped, which fails it. 0 = off. At most the disk \
+             floor above, so reclamation starts first. Blank = unstated: no gate, warned at \
+             every boot; saving the form writes 0.",
         ),
         ..f(
             "host.disk_admission_floor_gib",

@@ -1300,8 +1300,10 @@ async fn cli() -> anyhow::Result<()> {
                 // Docker volume it freezes the newest Docker job. Its own loop,
                 // apart from the janitor's two-minute tick, and not tied to the
                 // sweep interval. Where the admission floor is unstated or 0 it
-                // never freezes, but still thaws a job it finds frozen.
-                if sweeps_docker {
+                // never freezes, but still thaws a job it finds frozen. macOS VM jobs
+                // write to the host volume too, so a host that runs only those has
+                // the floor as well (ADR-0024).
+                if sweeps_docker || runs_vms {
                     tokio::spawn(faber::freeze::run_loop(orch.clone()));
                 }
                 // The git mirrors' refresh timer (ADR-0035 §1). Only when a

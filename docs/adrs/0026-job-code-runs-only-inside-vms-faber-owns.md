@@ -192,7 +192,13 @@ framework.
     directory, which `_faber_vm` cannot enter (ADR-0025, amended 2026-10-18).
   - The golden image belongs to root.
   - `_faber_vm` can read both and write neither, so a VM escape, which lands in
-    `_faber_vm`, cannot alter them.
+    `_faber_vm`, cannot alter them once they are installed.
+  - *Amended 2026-12-25:* a golden image is not covered while it is being built.
+    `sudo faber golden build` runs its VM as `_faber_vm`, in a bundle that account
+    owns, and root installs the result. Code already running as `_faber_vm` during
+    a build could change what later macOS jobs start from. See
+    [ADR-0049](0049-faber-builds-the-golden-image-and-runs-only-a-verified-one.md)
+    §2, *What the build trusts*.
 
 **The wall is built in, not configured.** The launcher builds exactly these
 devices and refuses to start a VM with any other:
