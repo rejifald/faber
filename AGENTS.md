@@ -62,6 +62,9 @@ when you turn a real failure into a test fixture, an ADR or a bug report especia
 - Re-read the diff, the commit message and the PR or issue text with this list in mind.
 - Run the scanner on any text you are about to publish that is not a tracked file:
   `cargo run --example privacy_scan -- <file>...`.
+- Before the first push of a branch, read every commit on it, not only the last state:
+  a push publishes them all. `scripts/privacy-history.sh origin/main HEAD <new dir>`
+  writes what they publish into files the scanner reads.
 - If you need real details to debug, keep them in local, untracked files or in the
   conversation, never in the tree or on GitHub.
 - Render a tracked screenshot from fixtures with placeholder names, never from a live
@@ -75,8 +78,8 @@ when you turn a real failure into a test fixture, an ADR or a bug report especia
 
 `tests/privacy.rs` checks every tracked file on every `cargo test`, so CI fails on a
 leak before review does. `.github/workflows/privacy-text.yml` checks the text that is
-not a file: a pull request's title, body, branch name and commit messages, and issue,
-comment and review text. `release.yml` scans the release notes the same way before any
+not a file: a pull request's title, body and branch name, what each of its commits says,
+adds and names as author, and issue, comment and review text. `release.yml` scans the release notes the same way before any
 draft exists. All three run the one scanner in `src/privacy.rs`.
 
 It matches names against keyed digests, HMAC-SHA256 under `FABER_PRIVACY_KEY`

@@ -17,9 +17,10 @@
 //! that a missing key fails it.
 //!
 //! A binary file is not skipped: it is scanned as its printable runs, each a
-//! line of its own, and a PNG whose text chunk is compressed is refused (see
-//! `scan_binary` in `src/privacy.rs`). Its pixels are not read; AGENTS.md
-//! covers screenshots.
+//! line of its own, and as text where it is UTF-16. A PNG whose text chunk is
+//! compressed is refused, and so is a compressed file that nobody has looked into
+//! (see `scan_binary` and `CHECKED_FILES` in `src/privacy.rs`). A picture's
+//! pixels are not read; AGENTS.md covers screenshots.
 //!
 //! A failure reports the file and line (for a binary, the byte offset of the
 //! run) and **never the token that matched**,
@@ -36,9 +37,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use faber::privacy::{
-    announce_skip, carries_personal_path, carries_secret, denylist_from_env, key_from_env,
-    name_token, scan_binary, words, Denylist, Key, Kind, MAX_JOIN, MIN_KEY_BYTES, MIN_TOKEN,
-    SKIP_ENTRIES,
+    announce_skip, carries_personal_path, carries_secret, denylist_from_env, is_binary,
+    key_from_env, name_token, scan_binary, words, Denylist, Key, Kind, MAX_JOIN, MIN_KEY_BYTES,
+    MIN_TOKEN, SKIP_ENTRIES,
 };
 
 fn repo_root() -> PathBuf {
@@ -136,9 +137,9 @@ enum Published {
 /// what it points at. Reading through the link would scan a file that is not
 /// published, or, where the target is absent (as in CI), nothing at all.
 ///
-/// Otherwise, text is anything without a NUL byte near the front, and the rest
-/// (icons, fonts, screenshots, `.icns` bundles) is binary, without maintaining
-/// an extension list. Bytes in text that are not UTF-8 are replaced, as
+/// Otherwise [`is_binary`] tells text from the rest (icons, fonts, screenshots,
+/// `.icns` bundles) by how a file starts, without maintaining an extension
+/// list. Bytes in text that are not UTF-8 are replaced, as
 /// `examples/privacy_scan.rs` does, so one stray Latin-1 byte cannot hide a
 /// whole file. `None` only for a file that cannot be read.
 fn read_published(path: &Path) -> Option<Published> {
@@ -146,7 +147,7 @@ fn read_published(path: &Path) -> Option<Published> {
         return Some(Published::Text(target.to_string_lossy().into_owned()));
     }
     let bytes = std::fs::read(path).ok()?;
-    if bytes.iter().take(8192).any(|b| *b == 0) {
+    if is_binary(&bytes) {
         return Some(Published::Binary(bytes));
     }
     Some(Published::Text(
@@ -179,7 +180,12 @@ fn binary_findings(
 }
 
 /// What the tree gate checks without the key.
-const UNKEYED: &[Kind] = &[Kind::Credential, Kind::PersonalPath, Kind::CompressedText];
+const UNKEYED: &[Kind] = &[
+    Kind::Credential,
+    Kind::PersonalPath,
+    Kind::CompressedText,
+    Kind::CompressedFile,
+];
 
 #[test]
 fn a_file_that_is_not_utf8_is_still_scanned() {
