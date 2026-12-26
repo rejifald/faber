@@ -26,6 +26,7 @@ use crate::audit::now_ms;
 use crate::docker::RunReport;
 use crate::github::{Github, GithubError, Job, WorkflowRun, ACTIVE_STATUSES};
 use crate::limiter::class_key;
+use crate::reconcile::WIDE_SEARCH_WINDOW;
 
 /// The job GitHub actually dispatched to one of faber's runners — enough to build
 /// the autolimiter's class key and human label for it, and the identity an
@@ -399,6 +400,11 @@ async fn look_up(
 /// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct [`look_up`]. A
 /// job starting or finishing updates its run, so a run untouched since the runner
 /// was admitted cannot hold its job.
+///
+/// The listings by status can leave a run out, so the unfiltered one is read as
+/// well, back to [`WIDE_SEARCH_WINDOW`] before the floor: it goes by
+/// creation, and a job may have waited that long for its runner. Its failure is
+/// logged and costs only the runs it alone would have shown.
 async fn runs_changed_since(
     gh: &Github,
     repo: &str,
@@ -408,6 +414,14 @@ async fn runs_changed_since(
     let mut runs: Vec<WorkflowRun> = Vec::new();
     for status in ACTIVE_STATUSES.iter().chain(&["completed"]) {
         runs.extend(gh.runs_with_status(repo, status).await?);
+    }
+    let created_since = floor.saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
+    match gh.runs_since(repo, created_since).await {
+        Ok(listed) => runs.extend(listed),
+        Err(e) => warn!(
+            "{repo}: the unfiltered run listing failed ({e}); looking for the job in the \
+             status listings only"
+        ),
     }
     let mut ids = HashSet::new();
     runs.retain(|r| {
@@ -528,6 +542,49 @@ mod tests {
             .await
             .is_some());
         assert_eq!(seen.lock().unwrap().len(), before);
+    }
+
+    /// GitHub's status listings can leave a run out: the lookup finds the
+    /// runner's job in a run only the unfiltered listing shows, though the run was
+    /// created hours before the runner was admitted.
+    #[tokio::test]
+    async fn attribution_finds_a_run_only_the_unfiltered_listing_shows() {
+        let (base, seen) = spawn_routed_api(|req| match req {
+            r if r.contains("/actions/runs?per_page=") => (
+                "200 OK",
+                r#"{"workflow_runs":[
+                    {"id":41,"event":"push","workflow_id":900,"name":"CI",
+                     "status":"in_progress",
+                     "repository":{"full_name":"owner/demo","private":true},
+                     "created_at":"2026-03-02T04:00:00Z",
+                     "updated_at":"2026-03-02T10:01:30Z"},
+                    {"id":7,"event":"push","workflow_id":901,"name":"CI",
+                     "status":"completed",
+                     "repository":{"full_name":"owner/demo","private":true},
+                     "created_at":"2026-03-02T03:00:00Z",
+                     "updated_at":"2026-03-02T03:30:00Z"}]}"#,
+            ),
+            r if r.contains("/actions/runs?") => ("200 OK", r#"{"workflow_runs":[]}"#),
+            r if r.contains("/actions/runs/41/jobs") => (
+                "200 OK",
+                r#"{"jobs":[{"id":671,"name":"build","status":"in_progress",
+                             "runner_name":"faber-904-100"}]}"#,
+            ),
+            _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
+        })
+        .await;
+        let (gh, map) = (Github::at(base), Mutex::new(Harvest::new()));
+        let admitted = crate::retry::parse_rfc3339_to_ms("2026-03-02T10:00:00Z").unwrap();
+
+        let (ran, _) = look_up(&gh, &map, "owner/demo", "faber-904-100", admitted)
+            .await
+            .expect("found through the unfiltered listing");
+        assert_eq!(ran, 671);
+        let asked = seen.lock().unwrap().clone();
+        assert!(
+            !asked.iter().any(|r| r.contains("/runs/7/jobs")),
+            "a run untouched since admission is not read: {asked:?}"
+        );
     }
 
     /// A runner no job names stays unattributed after the lookup, rather than
