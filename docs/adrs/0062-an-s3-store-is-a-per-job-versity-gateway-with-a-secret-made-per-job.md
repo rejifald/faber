@@ -1,7 +1,7 @@
 ---
 title: An S3 store is a per-job Versity Gateway, with a secret made per job
 type: adr
-status: proposed
+status: accepted
 date: 2026-11-01
 owner: rejifald
 ---
@@ -10,7 +10,8 @@ owner: rejifald
 
 ## Status
 
-proposed (2026-11-01). Builds on
+accepted (2026-12-25). Proposed on 2026-11-01. The owner accepted it on 2026-12-25 with the gaps
+in *Origin of the image* written down rather than closed. Builds on
 [ADR-0046](0046-jobs-declare-services-and-faber-runs-them-without-dind.md) and
 amends its A2 in one respect: a per-job table's credentials no longer have to be
 fixed values in config. Everything else in A1–A4 stands.
@@ -213,8 +214,31 @@ Not checked, and so not a clean verdict:
 - the US state company register (behind a CAPTCHA),
 - the Go modules compiled into the binary, one by one.
 
-Nothing found points to a Russian origin. Before this ADR is accepted, the owner
-completes the register checks above, or records why they are not needed.
+Checked again on 2026-12-25, from public sources:
+
+- **The company.** Versity Software, Inc. is a Delaware corporation, file number 4946916
+  ([OpenCorporates](https://opencorporates.com/companies/us_de/4946916), a mirror of the state
+  register).
+- **The vendor's own account,** which is weak evidence: founded in 2011 by Bruce Gilpin and
+  Harriet Coverston, founder and employee controlled, no venture capital, an address in San
+  Jose ([about](https://www.versity.com/about/),
+  [leadership](https://www.versity.com/leadership/)).
+- **Sanctions.** An [OpenSanctions search](https://www.opensanctions.org/search/?q=Versity+Software)
+  found no match for the company or for either founder.
+- **Modules.** No module path in [`go.mod` at
+  v1.10.0](https://github.com/versity/versitygw/blob/v1.10.0/go.mod) points to a Russian host
+  or a known Russian company. This reads the paths, not where each module comes from.
+
+Nothing found points to a Russian origin. **This is not a clean verdict.** Not checked:
+
+- the Ukrainian official register (only an aggregator was searched, which showed no company of
+  that name);
+- the Russian official register, for the brand or for either founder (it did not answer);
+- the state officer lists, in Delaware or any other US state;
+- the origin of each module compiled into the binary, one by one;
+- the image's base.
+
+The owner accepted on 2026-12-25 knowing these gaps.
 
 ## Consequences
 
