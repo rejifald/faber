@@ -231,9 +231,9 @@ pub struct MinimalRepo {
     pub full_name: String,
     #[serde(default)]
     pub fork: bool,
-    /// Repo visibility. faber services **private repos only** — it mints runners
-    /// that execute the repo's code on the host, so a public repo's queue (fork
-    /// PRs, drive-by contributions) must never reach a runner. Defaults to `false`
+    /// Repo visibility. faber services **private repos only**, unless `[gate]
+    /// allow_public_repos` is on — it mints runners that execute the repo's code
+    /// on the host, and anyone can queue a public repo's jobs. Defaults to `false`
     /// (public) when the field is absent, so a payload that omits it fails
     /// **closed** — refused, never silently serviced.
     #[serde(default)]
