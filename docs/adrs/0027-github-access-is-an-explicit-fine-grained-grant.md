@@ -268,8 +268,9 @@ repositories are served, so it takes `sudo`
 ([ADR-0028](0028-the-control-api-knows-its-caller.md)). A change has to meet
 GitHub's topic grammar: 1 to 50 lowercase letters, digits and hyphens. A host that
 already runs on another value keeps it; boot and `check-config` warn. The search
-percent-encodes the topic, so it cannot add a parameter to the request, and a
-qualifier once written into it with `+` no longer works.
+percent-encodes the topic except a literal `+`, so it cannot add a parameter to
+the request. A qualifier an existing host wrote into it with `+` keeps working,
+and a save can no longer set one.
 
 faber flags two mismatches:
 
