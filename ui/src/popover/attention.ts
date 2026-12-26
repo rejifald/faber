@@ -515,6 +515,8 @@ export function appUpdateRows(a: AppUpdate | null | undefined): AttentionRow[] {
       key: 'app-floor',
       sev: 'warn',
       icon: 'alert',
+      // The two waits are the occurrence: with digits masked, a dismissal would hide a later, lower one.
+      ident: `${a.floor_secs}/${a.daemon_maturity_secs}`,
       parts: [{ strong: 'Update waits differ' }, ` — ${a.floor_warning}`],
       actions: d >= 3600 ? [{ label: 'Match daemon', cmd: 'set_update_floor', args: { secs: d } }] : [],
     });
