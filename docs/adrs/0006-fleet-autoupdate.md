@@ -171,6 +171,30 @@ a binary that dies on boot would otherwise crash-loop forever with no way out
 except someone walking over to the machine; this closes that loop
 automatically.
 
+**Amended 2026-12-26 ([rejifald/faber#138](https://github.com/rejifald/faber/issues/138)):
+the daemon is restored last.** The restore moves several files that must match, one at
+a time, and a process killed between two of them used to leave a mix that the next boot
+took for a manual install. This records the order; it changes no decision above.
+
+1. Copy `bin/faber.prev` to a temp file beside `bin/faber` and sync it. If that fails,
+   nothing is moved: the marker is deleted and the host stays whole on the new version.
+2. Restore the config, then the VM launcher and the guest agent
+   ([ADR-0026](0026-job-code-runs-only-inside-vms-faber-owns.md)), from their snapshots.
+3. Quarantine the version and leave the "rolled back" breadcrumb.
+4. Rename the temp file over `bin/faber`, then delete the marker.
+
+A kill before the rename boots the new daemon, whose marker still says crash-loop, and it
+runs every step again. A kill after it boots the old daemon with everything already back.
+That order is why the marker needs no "rollback has begun" field: the old release's code,
+which may not know such a field, has nothing left to finish.
+
+An install can be cut short the same way, after the new launcher or agent went in and
+before the daemon did. So when the marker's `to` is not the running version but its `from`
+is exactly the running build, `+g<sha>` included, the boot puts the launcher and agent
+snapshots back before it deletes the marker. The version is not quarantined, because it
+never ran. A marker that names the running build as neither is still a manual install, and
+nothing is restored.
+
 ### Why the config is snapshotted alongside the binary — the subtle part
 
 `update/config.prev.toml` is not a nicety; without it, rollback does not

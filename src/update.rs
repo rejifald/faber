@@ -7,7 +7,9 @@
 //! swap the running binary, and `exit(0)` — launchd's `KeepAlive` restarts
 //! the process on the new bytes. A boot-probation marker written just before
 //! the swap lets the very next boot detect a crash-loop and roll itself back
-//! automatically, with no operator required to notice or intervene.
+//! automatically, with no operator required to notice or intervene. Both the
+//! swap and the rollback move the daemon last, so a process killed halfway
+//! leaves a state the next boot finishes (see [`rollback_if_needed`]).
 //!
 //! # Pure core, I/O shell
 //!
@@ -76,8 +78,8 @@
 //! launcher. It is staged and verified with the daemon (digest against the
 //! attested `SHA256SUMS`, then `faber-vm --version` bound to the same tag and
 //! commit), installed *before* the daemon swap so that swap stays the single
-//! point of no return, restored with the daemon on rollback, and proven again
-//! by [`prove_launcher`] during boot probation.
+//! point of no return, restored just before the daemon on rollback, and proven
+//! again by [`prove_launcher`] during boot probation.
 //!
 //! # The guest agent asset (ADR-0026)
 //!
@@ -85,8 +87,8 @@
 //! guest agent that goes onto each per-version tools disk. It is a companion of
 //! the launcher in every respect: digest against the attested `SHA256SUMS`,
 //! `faber-agent --version` bound to the same tag and commit (the line also
-//! carries `protocol=<n>`, see [`check_reported_agent_version`]), installed
-//! before the daemon swap and restored with it. The daemon never runs it; it
+//! carries `protocol=<n>`, see [`check_reported_agent_version`]), installed and
+//! restored before the daemon. The daemon never runs it; it
 //! only reads [`UpdatePaths::agent`] when it builds a tools disk, so the bytes
 //! on a disk are always the verified release's.
 //!
@@ -1051,11 +1053,17 @@ fn write_marker(paths: &UpdatePaths, marker: &Marker) -> std::io::Result<()> {
 /// after a crash trusts what it finds here. An existing file keeps its
 /// permission bits, as it did when it was rewritten in place.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = write_beside(path, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+    rename_into_place(&write_beside(path, bytes)?, path)
+}
+
+/// The second half of [`write_atomic`] and [`atomic_install_sync`]: rename the
+/// synced temp file `tmp` over `dest`, durably. A failed rename removes `tmp`
+/// and leaves `dest` as it was.
+fn rename_into_place(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
     })?;
-    sync_parent(path);
+    sync_parent(dest);
     Ok(())
 }
 
@@ -1252,13 +1260,14 @@ pub struct RollbackReport {
 /// Rules, in order:
 /// - No marker (or an unreadable/corrupt one) -> `None`.
 /// - `marker.to` doesn't match `current_version` (ignoring build metadata) ->
-///   the binary was replaced by something else since the marker was written
-///   (a manual install) — delete the marker, report `restored: false`.
-/// - `attempts >= 2` -> crash-loop: restore `bin/faber.prev` and the config
-///   snapshot, each by temp file and rename (the running binary's file is
-///   never rewritten), quarantine the bad version, leave a rollback breadcrumb for
-///   the next boot, delete the marker, report `restored: true`. If
-///   `faber.prev` is missing, delete the marker anyway (so this can't loop
+///   this is not the binary the marker watches. If `marker.from` is exactly
+///   this build (build metadata included), the update was cut short before the
+///   daemon swap, or its rollback just after it: put the launcher and agent
+///   snapshots back. Anything else is a manual install: restore nothing. Either
+///   way delete the marker and report `restored: false`.
+/// - `attempts >= 2` -> crash-loop: put the previous release back, the daemon
+///   last, and report `restored: true` (see [`roll_back`]). If `faber.prev`
+///   cannot be read, move nothing, delete the marker anyway (so this can't loop
 ///   forever retrying an impossible restore) and report `restored: false`.
 /// - A `clean-exit` breadcrumb is present -> consume it and leave `attempts`
 ///   alone. The previous exit was deliberate (a signal, `faber drain`), so this
@@ -1292,6 +1301,24 @@ pub fn rollback_if_needed(
     };
 
     if parse_version(&marker.to) != parse_version(current_version) {
+        // The whole version string: another build of the same version was put
+        // here by hand, with a launcher and an agent of its own.
+        if marker.from == current_version {
+            let back = restore_companions(paths, &mut |_| {});
+            clear_marker(paths);
+            return Some(RollbackReport {
+                note: Some(format!(
+                    "the update to {} did not go through and this binary is still {} — \
+                     previous files put back: {}; marker cleared",
+                    marker.to,
+                    marker.from,
+                    listed(&back)
+                )),
+                from: marker.from,
+                to: marker.to,
+                restored: false,
+            });
+        }
         let _ = std::fs::remove_file(&marker_path);
         return Some(RollbackReport {
             from: marker.from,
@@ -1306,67 +1333,7 @@ pub fn rollback_if_needed(
     }
 
     if marker.attempts >= 2 {
-        // By temp file and rename, never a copy over `bin/faber`: that is the
-        // file this very process runs from. Rewriting it in place left a torn
-        // daemon if the copy was cut short, and on Linux the open fails with
-        // `ETXTBSY`, so no rollback happened at all.
-        return Some(match atomic_install_sync(&paths.prev_bin(), &paths.bin()) {
-            Ok(()) => {
-                // Best-effort from here on: the binary is already back, which
-                // is what makes the next boot succeed, so nothing past this
-                // point may prevent the marker from being cleared below.
-                //
-                // The config goes back by rename too. A torn one is never
-                // repaired: the next boot runs the restored binary, which the
-                // marker does not name, and clears the marker as a manual install.
-                // Its directory is the one target here faber may not own (a
-                // `--config` elsewhere), so a failed rename still writes in place.
-                if let Ok(config) = std::fs::read(paths.prev_config()) {
-                    if let Err(e) = write_atomic(live_config, &config) {
-                        warn!("autoupdate: restoring the previous config by rename: {e}");
-                        if let Err(e) = std::fs::write(live_config, &config) {
-                            warn!("autoupdate: could not restore the previous config: {e}");
-                        }
-                    }
-                }
-                // The launcher goes back with the daemon it was built with.
-                // With no snapshot (the first release that shipped one) it is
-                // left in place, never deleted.
-                if let Err(e) = restore_launcher(paths) {
-                    warn!("autoupdate: could not restore the previous launcher: {e}");
-                }
-                if let Err(e) = restore_agent(paths) {
-                    warn!("autoupdate: could not restore the previous agent: {e}");
-                }
-                quarantine_add(&paths.quarantine(), &marker.to);
-                write_rollback_breadcrumb(paths, &marker.from, &marker.to);
-                let _ = std::fs::remove_file(&marker_path);
-                RollbackReport {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    restored: true,
-                    note: Some(format!(
-                        "{} crash-looped after {} boot(s) — restored {}",
-                        marker.to, marker.attempts, marker.from
-                    )),
-                }
-            }
-            Err(e) => {
-                // Cannot restore — but the marker must still go, or every
-                // future boot re-attempts the same impossible copy forever.
-                let _ = std::fs::remove_file(&marker_path);
-                RollbackReport {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    restored: false,
-                    note: Some(format!(
-                        "{} crash-looped but bin/faber.prev could not be restored \
-                         ({e}) — marker cleared so rollback does not loop",
-                        marker.to
-                    )),
-                }
-            }
-        });
+        return Some(roll_back(paths, &marker, live_config, &mut |_| {}));
     }
 
     let mut marker = marker;
@@ -1393,6 +1360,143 @@ pub fn rollback_if_needed(
         restored: false,
         note: None,
     })
+}
+
+/// Put the release `marker.from` back over the crash-looping `marker.to`.
+///
+/// The files that must match move one at a time, and the process can be killed
+/// between any two, so the order is what makes a cut-short rollback whole: the
+/// daemon's rename comes last. Until it, the next boot runs the new daemon, whose
+/// marker still says crash-loop, and it does all of this again (every step can
+/// be repeated: no snapshot is used up). After it, the next boot runs the *old*
+/// release's code, which may not know about a half-done rollback, and finds
+/// nothing left to do but clear the marker.
+///
+/// The previous daemon is copied and synced beside `bin/faber` before anything
+/// moves. If that fails, this host cannot go back, and it stays whole on the new
+/// release.
+///
+/// `before_step` is called with each step's name just before it (a seam, so the
+/// tests can cut the rollback short at any of them).
+fn roll_back(
+    paths: &UpdatePaths,
+    marker: &Marker,
+    live_config: &Path,
+    before_step: &mut dyn FnMut(&'static str),
+) -> RollbackReport {
+    let report = |restored: bool, note: String| RollbackReport {
+        from: marker.from.clone(),
+        to: marker.to.clone(),
+        restored,
+        note: Some(note),
+    };
+
+    before_step("daemon copy");
+    let daemon = match copy_beside(&paths.prev_bin(), &paths.bin()) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            // Cannot restore — but the marker must still go, or every
+            // future boot re-attempts the same impossible copy forever.
+            clear_marker(paths);
+            return report(
+                false,
+                format!(
+                    "{} crash-looped but bin/faber.prev could not be restored \
+                     ({e}) — marker cleared so rollback does not loop",
+                    marker.to
+                ),
+            );
+        }
+    };
+
+    // Best-effort up to the daemon's rename: the old daemon with one file it was
+    // not built with beats a release that cannot stay up.
+    let mut back = Vec::new();
+    before_step("config");
+    if restore_config(paths, live_config) {
+        back.push("config");
+    }
+    back.extend(restore_companions(paths, before_step));
+    before_step("quarantine");
+    quarantine_add(&paths.quarantine(), &marker.to);
+    before_step("breadcrumb");
+    write_rollback_breadcrumb(paths, &marker.from, &marker.to);
+
+    // By rename, never a copy over `bin/faber`: that is the file this very
+    // process runs from. Rewriting it in place left a torn daemon if the copy
+    // was cut short, and on Linux the open fails with `ETXTBSY`, so no rollback
+    // happened at all.
+    before_step("daemon");
+    if let Err(e) = rename_into_place(&daemon, &paths.bin()) {
+        // No rollback happened, so nothing may say on the next boot that one did.
+        let _ = std::fs::remove_file(paths.rolled_back());
+        clear_marker(paths);
+        return report(
+            false,
+            format!(
+                "{} crash-looped but bin/faber could not be replaced ({e}) — already \
+                 back to {}: {}; marker cleared so rollback does not loop",
+                marker.to,
+                marker.from,
+                listed(&back)
+            ),
+        );
+    }
+    before_step("marker");
+    clear_marker(paths);
+    report(
+        true,
+        format!(
+            "{} crash-looped after {} boot(s) — restored {}",
+            marker.to, marker.attempts, marker.from
+        ),
+    )
+}
+
+/// Put the config snapshot back over `live_config`; `false` when there is none
+/// or it could not be written. By rename, so it is never torn. Its directory is
+/// the one rollback target faber may not own (a `--config` elsewhere), so a
+/// failed rename still writes in place.
+fn restore_config(paths: &UpdatePaths, live_config: &Path) -> bool {
+    let Ok(config) = std::fs::read(paths.prev_config()) else {
+        return false;
+    };
+    let Err(e) = write_atomic(live_config, &config) else {
+        return true;
+    };
+    warn!("autoupdate: restoring the previous config by rename: {e}");
+    std::fs::write(live_config, &config)
+        .inspect_err(|e| warn!("autoupdate: could not restore the previous config: {e}"))
+        .is_ok()
+}
+
+/// Put back the launcher and the agent the previous daemon was built with, best
+/// effort, and name the ones that went back. One with no snapshot (the first
+/// release that shipped it) is left in place, never deleted. `before_step` as
+/// in [`roll_back`].
+fn restore_companions(
+    paths: &UpdatePaths,
+    before_step: &mut dyn FnMut(&'static str),
+) -> Vec<&'static str> {
+    let mut back = Vec::new();
+    let mut note = |name: &'static str, restored: std::io::Result<bool>| match restored {
+        Ok(true) => back.push(name),
+        Ok(false) => {}
+        Err(e) => warn!("autoupdate: could not restore the previous {name}: {e}"),
+    };
+    before_step("launcher");
+    note("launcher", restore_launcher(paths));
+    before_step("agent");
+    note("agent", restore_agent(paths));
+    back
+}
+
+/// `names` for a report's note.
+fn listed(names: &[&str]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    names.join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -2526,8 +2630,10 @@ impl Updater {
         // (d0) The launcher goes in *before* the daemon, so the daemon swap
         // below stays the last, single point of no return (ADR-0026). A failure
         // here has changed nothing but the armed marker, which the daemon-swap
-        // failure below leaves just the same: the next boot finds it naming a
-        // version this binary is not, and clears it as a manual install.
+        // failure below leaves just the same. A kill before the daemon swap can
+        // leave the new launcher or agent beside the old daemon. Either way the
+        // next boot finds a marker naming this build as `from`, puts both
+        // snapshots back and clears it (`rollback_if_needed`).
         if LAUNCHER_ASSET_NAME.is_some() {
             if let Err(e) = atomic_install(
                 &self.shared.paths.staged_launcher(),
@@ -2904,11 +3010,18 @@ async fn atomic_install(staged: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// The blocking body of [`atomic_install`], and the one way a binary faber runs
-/// is replaced: the swap, its snapshots and the rollback all go through it. The
-/// temp name carries `dest`'s own file name, so the launcher's temp file never
-/// collides with the daemon's. The bytes are synced before the rename, so a
-/// power cut after it never leaves `dest` naming a file whose data never landed.
+/// is replaced: the swap, its snapshots and the rollback all go through its two
+/// halves. The bytes are synced before the rename, so a power cut after it never
+/// leaves `dest` naming a file whose data never landed.
 fn atomic_install_sync(staged: &Path, dest: &Path) -> std::io::Result<()> {
+    rename_into_place(&copy_beside(staged, dest)?, dest)
+}
+
+/// The first half of [`atomic_install_sync`]: `staged`'s bytes, executable and
+/// synced, in a temp file beside `dest`, which is not touched. The temp name
+/// carries `dest`'s own file name, so the launcher's temp file never collides
+/// with the daemon's.
+fn copy_beside(staged: &Path, dest: &Path) -> std::io::Result<PathBuf> {
     let dir = dest.parent().ok_or_else(|| {
         std::io::Error::other(format!("{} has no parent directory", dest.display()))
     })?;
@@ -2918,17 +3031,13 @@ fn atomic_install_sync(staged: &Path, dest: &Path) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
-    let install = (|| {
+    let copied = (|| {
         std::fs::copy(staged, &tmp)?;
         chmod_executable(&tmp)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        std::fs::rename(&tmp, dest)
+        std::fs::File::open(&tmp)?.sync_all()
     })();
-    match install {
-        Ok(()) => {
-            sync_parent(dest);
-            Ok(())
-        }
+    match copied {
+        Ok(()) => Ok(tmp),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -4573,22 +4682,235 @@ mod tests {
         assert_eq!(mode(&live_config), 0o640, "the config keeps its mode");
     }
 
+    /// A build the marker names as neither `to` nor `from` was installed by hand,
+    /// with its own launcher and agent: the marker goes and they are left alone.
+    /// Another build of `from`'s version is such a build too.
     #[test]
     fn rollback_marker_naming_a_different_version_is_cleared() {
-        let root = TempRoot::new("mismatched-version");
+        for current in ["0.2.0", "0.1.0+gbbbbbbb", "0.1.0"] {
+            let root = TempRoot::new("mismatched-version");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            new_release_installed(&paths, &live_config);
+            write_file(
+                &paths.marker(),
+                r#"{"from":"0.1.0+gaaaaaaa","to":"0.3.0","attempts":1,"written_ms":1000}"#,
+            );
+
+            let report = rollback_if_needed(&paths, current, &live_config).expect("marker present");
+            assert!(!report.restored, "{current}");
+            assert_eq!(report.to, "0.3.0");
+            assert!(!paths.marker().exists(), "{current}");
+            assert_eq!(on_disk(&paths, &live_config), ["new"; 4], "{current}");
+        }
+    }
+
+    /// The four files a release and its rollback move, each holding "new", with
+    /// a snapshot beside it holding "old".
+    fn new_release_installed(paths: &UpdatePaths, live_config: &Path) {
+        for live in [
+            paths.bin(),
+            paths.launcher(),
+            paths.agent(),
+            live_config.to_path_buf(),
+        ] {
+            write_file(&live, "new");
+        }
+        for snapshot in [
+            paths.prev_bin(),
+            paths.prev_launcher(),
+            paths.prev_agent(),
+            paths.prev_config(),
+        ] {
+            write_file(&snapshot, "old");
+        }
+    }
+
+    /// What the live daemon, launcher, agent and config hold, in that order.
+    fn on_disk(paths: &UpdatePaths, live_config: &Path) -> [String; 4] {
+        [
+            paths.bin(),
+            paths.launcher(),
+            paths.agent(),
+            live_config.to_path_buf(),
+        ]
+        .map(|path| std::fs::read_to_string(path).unwrap())
+    }
+
+    fn crash_looped_marker() -> Marker {
+        Marker {
+            from: "0.1.0+gaaaaaaa".into(),
+            to: "0.2.0".into(),
+            attempts: 2,
+            written_ms: 1000,
+        }
+    }
+
+    /// [`roll_back`]'s steps, in order.
+    const ROLLBACK_STEPS: [&str; 8] = [
+        "daemon copy",
+        "config",
+        "launcher",
+        "agent",
+        "quarantine",
+        "breadcrumb",
+        "daemon",
+        "marker",
+    ];
+
+    /// A rollback killed before any of its steps is finished by the boots that
+    /// follow, each running whichever daemon is in `bin/faber`. The kill is an
+    /// unwind out of `roll_back`, so none of its own clean-up runs either.
+    #[test]
+    fn a_rollback_killed_before_any_step_ends_whole() {
+        for (cut, killed_before) in ROLLBACK_STEPS.into_iter().enumerate() {
+            let root = TempRoot::new("rollback-killed");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            new_release_installed(&paths, &live_config);
+            let marker = crash_looped_marker();
+            write_marker(&paths, &marker).unwrap();
+
+            let mut steps = Vec::new();
+            let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                roll_back(&paths, &marker, &live_config, &mut |step| {
+                    steps.push(step);
+                    if steps.len() > cut {
+                        // Unlike `panic!`, this prints nothing.
+                        std::panic::resume_unwind(Box::new("killed"));
+                    }
+                })
+            }));
+            assert!(killed.is_err(), "not killed before {killed_before}");
+            assert_eq!(steps, ROLLBACK_STEPS[..=cut]);
+            if on_disk(&paths, &live_config)[0] == "old" {
+                // The next boot may run a release that predates this code and
+                // only clears the marker, so nothing else may be left to it.
+                assert_eq!(on_disk(&paths, &live_config), ["old"; 4], "{killed_before}");
+                assert_eq!(read_quarantine(&paths.quarantine()), ["0.2.0"]);
+                assert!(paths.rolled_back().exists(), "{killed_before}");
+            }
+
+            let mut boots = 0;
+            while paths.marker().exists() {
+                boots += 1;
+                assert!(boots <= 2, "killed before {killed_before}: still not whole");
+                let running = match on_disk(&paths, &live_config)[0].as_str() {
+                    "old" => "0.1.0+gaaaaaaa",
+                    _ => "0.2.0+gccccccc",
+                };
+                rollback_if_needed(&paths, running, &live_config).expect("a marker");
+            }
+            assert_eq!(on_disk(&paths, &live_config), ["old"; 4], "{killed_before}");
+            assert_eq!(
+                read_quarantine(&paths.quarantine()),
+                ["0.2.0"],
+                "{killed_before}"
+            );
+            assert_eq!(
+                take_rollback_breadcrumb(&paths).as_deref(),
+                Some("0.2.0"),
+                "{killed_before}"
+            );
+        }
+    }
+
+    /// The steps the test above cuts at are all of them, in this order.
+    #[test]
+    fn a_rollback_moves_the_daemon_last() {
+        let root = TempRoot::new("rollback-order");
         let paths = root.paths();
         let live_config = paths.root.join("config.toml");
-        write_file(
-            &paths.marker(),
-            r#"{"from":"0.1.0","to":"0.3.0","attempts":1,"written_ms":1000}"#,
-        );
+        new_release_installed(&paths, &live_config);
+        let mut steps = Vec::new();
+        let report = roll_back(&paths, &crash_looped_marker(), &live_config, &mut |step| {
+            steps.push(step);
+        });
+        assert!(report.restored);
+        assert_eq!(steps, ROLLBACK_STEPS);
+    }
 
-        // The running binary is 0.2.0, not the 0.3.0 the marker expected — as
-        // if someone hand-installed a different build in between.
-        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("marker present");
+    /// An install killed after the launcher, or after the launcher and the
+    /// agent, leaves the old daemon with a marker naming it as `from`. Its next
+    /// boot puts the old companions back. The new version never ran, so it is
+    /// not quarantined, and the config, which no install changes, is left alone.
+    #[tokio::test]
+    async fn an_install_killed_before_the_daemon_swap_ends_whole() {
+        for agent_in in [false, true] {
+            let root = TempRoot::new("install-killed");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            for live in [paths.bin(), paths.launcher(), paths.agent()] {
+                write_file(&live, "old");
+            }
+            write_file(&live_config, "edited since");
+            write_file(&paths.prev_config(), "old");
+            write_file(&paths.staged_launcher(), "new");
+            write_file(&paths.staged_agent(), "new");
+            // `do_commit`'s own steps, in its order, up to the kill.
+            atomic_install(&paths.bin(), &paths.prev_bin())
+                .await
+                .unwrap();
+            snapshot_launcher(&paths).await.unwrap();
+            snapshot_agent(&paths).await.unwrap();
+            let marker = Marker {
+                attempts: 0,
+                ..crash_looped_marker()
+            };
+            write_marker(&paths, &marker).unwrap();
+            atomic_install(&paths.staged_launcher(), &paths.launcher())
+                .await
+                .unwrap();
+            if agent_in {
+                atomic_install(&paths.staged_agent(), &paths.agent())
+                    .await
+                    .unwrap();
+            }
+
+            let report = rollback_if_needed(&paths, &marker.from, &live_config).expect("a marker");
+            assert!(!report.restored, "agent in: {agent_in}");
+            assert!(report.note.is_some(), "a boot with no note is on probation");
+            assert_eq!(
+                on_disk(&paths, &live_config),
+                ["old", "old", "old", "edited since"],
+                "agent in: {agent_in}"
+            );
+            assert!(!paths.marker().exists(), "agent in: {agent_in}");
+            assert!(!paths.quarantine().exists(), "agent in: {agent_in}");
+            assert_eq!(take_rollback_breadcrumb(&paths), None);
+        }
+    }
+
+    /// The daemon's rename is the last step, so when it fails the rest is back
+    /// already. The report says so, and nothing claims a rollback happened.
+    #[test]
+    fn a_rollback_whose_daemon_rename_fails_says_what_is_already_back() {
+        let root = TempRoot::new("rollback-rename-fails");
+        let paths = root.paths();
+        let live_config = paths.root.join("config.toml");
+        new_release_installed(&paths, &live_config);
+        // No file can be renamed over a directory.
+        std::fs::remove_file(paths.bin()).unwrap();
+        std::fs::create_dir(paths.bin()).unwrap();
+        write_marker(&paths, &crash_looped_marker()).unwrap();
+
+        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("a marker");
         assert!(!report.restored);
-        assert_eq!(report.to, "0.3.0");
+        let note = report.note.expect("a note");
+        assert!(
+            note.contains("already back to 0.1.0+gaaaaaaa: config, launcher, agent"),
+            "{note}"
+        );
+        assert_eq!(std::fs::read_to_string(paths.launcher()).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(paths.agent()).unwrap(), "old");
         assert!(!paths.marker().exists());
+        assert_eq!(take_rollback_breadcrumb(&paths), None);
+        let leftovers: Vec<_> = std::fs::read_dir(paths.root.join("bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
@@ -4600,14 +4922,19 @@ mod tests {
             &paths.marker(),
             r#"{"from":"0.1.0","to":"0.2.0","attempts":2,"written_ms":1000}"#,
         );
-        write_file(&paths.bin(), "bad-binary-bytes");
-        // No faber.prev written.
+        new_release_installed(&paths, &live_config);
+        std::fs::remove_file(paths.prev_bin()).unwrap();
 
         let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("marker present");
         assert!(!report.restored);
         assert!(
             !paths.marker().exists(),
             "marker must be cleared so rollback does not loop forever"
+        );
+        assert_eq!(
+            on_disk(&paths, &live_config),
+            ["new"; 4],
+            "a host that cannot go back stays whole on the new release"
         );
     }
 
