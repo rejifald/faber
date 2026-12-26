@@ -344,6 +344,7 @@ pub fn sudo_command(w: &Widening, old: &FileConfig, new: &FileConfig) -> String 
     }
     let (g, u, r, h) = (&new.gate, &new.update, &new.registry_auth, &new.host);
     match w.key.as_str() {
+        "topic" => set(&w.key, &new.topic),
         "gate.allowed_events" => list(&w.key, &g.allowed_events),
         "gate.allow_public_repos" => set(&w.key, &g.allow_public_repos.to_string()),
         "gate.allow_job_token_dispatches" => set(&w.key, &g.allow_job_token_dispatches.to_string()),
@@ -431,8 +432,9 @@ fn named_dind_image(p: &crate::config::FileProfile) -> Option<&str> {
 /// added or changed, or an extension or Postgres major added, and a mirror
 /// switched on (a profile's `git_mirror` or `mirror`, `[mirror]`, or its
 /// `lfs` or `npm` table added or changed), `[autolimit] probe_image` changed,
-/// `[host] pull_unqualified_images` turned on, and (ADR-0059) a `[gate]`
-/// job-start deadline shortened. Empty means the change is routine.
+/// `[host] pull_unqualified_images` turned on, (ADR-0059) a `[gate]`
+/// job-start deadline shortened, and any change to the discovery `topic`
+/// (ADR-0027), which decides which repositories are served. Empty means the change is routine.
 ///
 /// The test for each field (#238): does it widen what runs next to a
 /// privileged container, a Docker socket or a secret? The narrowing direction
@@ -448,6 +450,19 @@ fn named_dind_image(p: &crate::config::FileProfile) -> Option<&str> {
 /// compared as the daemon matches it, trimmed and without regard to case.
 pub fn trust_widening(old: &FileConfig, new: &FileConfig) -> Vec<Widening> {
     let mut out = Vec::new();
+
+    // 0. The discovery topic. It is each repository's own opt-in, and another
+    // topic selects another set of repositories, so there is no narrowing
+    // direction to tell apart.
+    if old.topic != new.topic {
+        out.push(widening(
+            "topic",
+            format!(
+                "topic {:?} -> {:?}: faber serves the repositories that carry the new one",
+                old.topic, new.topic
+            ),
+        ));
+    }
 
     // 1. dind granted. Absent `dind` is effective `true` (ADR-0013).
     for p in new
@@ -2406,6 +2421,29 @@ mod tests {
         );
     }
 
+    /// Every change of the discovery topic takes a present caller, whatever
+    /// the two values are, and names the command that makes it.
+    #[test]
+    fn a_changed_topic_widens_in_every_direction() {
+        for (from, to) in [("faber", "rust"), ("rust", "faber"), ("faber", "Faber")] {
+            let (mut old, mut new) = (base(), base());
+            old.topic = from.into();
+            new.topic = to.into();
+            let found = trust_widening(&old, &new);
+            assert_eq!(found.len(), 1, "{from} -> {to}: {found:?}");
+            assert_eq!(found[0].key, "topic");
+            assert!(matches!(
+                authorize(Class::Operator, &found),
+                Verdict::Refuse(_)
+            ));
+            assert_eq!(
+                needs(&found, &old, &new)[0].command,
+                format!("sudo faber config set topic {to}")
+            );
+        }
+        assert!(trust_widening(&base(), &base()).is_empty());
+    }
+
     /// The threshold is a parameter: a lower one lets the operator widen, and
     /// a refusal names each key and the class it needs.
     #[test]
@@ -2476,7 +2514,9 @@ mod tests {
         new.registry_auth.server = "registry.example".into();
         new.registry_auth.username = "someone".into();
         new.registry_auth.password_env = "REG_SECRET".into();
+        new.topic = "other-topic".into();
         for (key, want) in [
+            ("topic", "sudo faber config set topic other-topic"),
             (
                 "profile.linux-docker.dind",
                 "sudo faber config set profile.linux-docker.dind true",
@@ -3872,6 +3912,7 @@ mod tests {
                     .env
                     .insert("HTTPS_PROXY".into(), "http://proxy.example".into());
             }),
+            ("topic", "topic", |c| c.topic = "other-topic".into()),
         ];
 
         let schema = crate::settings::FORM_SCHEMA;
@@ -4162,8 +4203,9 @@ mod tests {
         new.profiles[0]
             .env
             .insert("HTTPS_PROXY".into(), "http://proxy.example".into());
+        new.topic = "other-topic".into();
         let found = keys(&old, &new);
-        assert_eq!(found.len(), 23, "{found:?}");
+        assert_eq!(found.len(), 24, "{found:?}");
         let schema = crate::settings::FORM_SCHEMA;
         for key in found {
             let field = match key.strip_prefix("profile.") {

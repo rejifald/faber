@@ -22,7 +22,7 @@ const env = profiles[0].env as Record<string, string>;
 
 export const KindInt: Story = {};
 export const KindFloat: Story = { args: { field: fields.margin, value: 1.2, loaded: 1.2 } };
-export const KindText: Story = { args: { field: fields.topic, value: 'faber', loaded: 'faber' } };
+export const KindText: Story = { args: { field: pf('name'), value: 'linux-docker', loaded: 'linux-docker' } };
 export const KindBool: Story = { args: { field: fields.reviveDocker, value: true, loaded: true } };
 export const KindBoolOptional: Story = { args: { field: fields.pullUnqualified, value: null, loaded: null } };
 export const KindEnum: Story = { args: { field: fields.provisioning, value: 'demand', loaded: 'demand' } };

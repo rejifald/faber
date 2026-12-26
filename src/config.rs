@@ -314,6 +314,8 @@
 //!                             # grants in /etc/faber/grants.toml this profile's
 //!                             # jobs must not have (ADR-0026). It only narrows:
 //!                             # a grant is made by root, `sudo faber grant add`.
+//!                             # One another profile of the same backend keeps
+//!                             # stays open to this one too.
 //!                             # Applied at the next `sudo faber grant` change,
 //!                             # or at once with `sudo faber grant apply`.
 //! ```
@@ -1718,6 +1720,9 @@ pub struct FileProfile {
     /// by root, with `sudo faber grant add`. A drop takes effect when root next
     /// renders the wall: at the next `sudo faber grant` change, or at once with
     /// `sudo faber grant apply`. Absent drops nothing.
+    ///
+    /// A grant reaches every VM of its kind, so a drop closes a destination only
+    /// when no other profile of the same backend still holds that grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drop_grants: Vec<String>,
     /// Docker only: extra environment for the runner container.
@@ -3613,6 +3618,27 @@ pub const REGISTRY_AUTH_HELD: &str =
      so faber mounts none and pulls anonymously; it returns when faber pulls images on the \
      job's behalf. Set registry_auth.enabled = false or remove the section.";
 
+/// Whether `topic` is one GitHub would accept: 1 to 50 lowercase letters,
+/// digits and hyphens.
+pub(crate) fn topic_ok(topic: &str) -> bool {
+    (1..=50).contains(&topic.len())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Why `topic` is not a GitHub topic, or `None` when it is one. A blank one is
+/// left to [`FileConfig::validate_structural`], which refuses it. A save that
+/// changes the topic is refused over it; boot and `check-config` warn, since a
+/// host that already runs on such a topic must still be able to save and update.
+pub fn topic_problem(topic: &str) -> Option<String> {
+    (!topic.trim().is_empty() && !topic_ok(topic)).then(|| {
+        format!(
+            "topic {topic:?} is not a GitHub topic: 1 to 50 lowercase letters, digits and hyphens"
+        )
+    })
+}
+
 /// The boot warning for `[registry_auth] enabled = true`. `None` when it is off.
 ///
 /// [`FileConfig::validate`] refuses the switch, so a config that carries it came
@@ -4186,6 +4212,15 @@ impl FileConfig {
         if let Some(problem) = crate::docker::password_env_problem(&self.registry_auth.password_env)
         {
             errs.push(problem);
+        }
+        // Policy, not structure: the service is only out of reach (ADR-0070), and a
+        // host that has one still starts and updates.
+        if self.services.keys().any(|n| n.eq_ignore_ascii_case("run")) {
+            errs.push(
+                "services.run: a job cannot ask for it, since `faber.run` is the label that ties \
+                 a runner to a run (ADR-0070); give the service another name"
+                    .to_string(),
+            );
         }
         // Policy, not structure: the daemon boots on the new key alone.
         if let Err(e) =
@@ -6285,6 +6320,31 @@ mod tests {
         // not stop the daemon: boot warns about it instead (AGENTS.md).
         let cfg = with_host("disk_floor_gib = 25\ndisk_admission_floor_gib = 30");
         assert!(cfg.into_profiles("2.330.0").is_ok());
+    }
+
+    /// A topic outside GitHub's grammar is a problem of its own, not one of the
+    /// config's: a host that runs on one can still save something else.
+    #[test]
+    fn a_topic_outside_githubs_grammar_is_told_apart() {
+        let mut cfg = FileConfig::default();
+        let valid = cfg.validate();
+        for good in ["faber", "my-ci-2", &"a".repeat(50)] {
+            assert_eq!(topic_problem(good), None, "{good:?}");
+        }
+        for odd in [
+            "Faber",
+            "faber ",
+            "a b",
+            "a+b",
+            "a_b",
+            "x&q=user:owner",
+            "a#b",
+            &"a".repeat(51),
+        ] {
+            cfg.topic = odd.to_string();
+            assert!(topic_problem(odd).is_some(), "{odd:?}");
+            assert_eq!(cfg.validate(), valid, "{odd:?}");
+        }
     }
 
     #[test]

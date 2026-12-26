@@ -325,6 +325,33 @@ A Mac without `[services.*]` provisions exactly as before, and a job that keeps 
 `services:` block and its `dind` label keeps working. See
 [ADR-0046](../docs/adrs/0046-jobs-declare-services-and-faber-runs-them-without-dind.md).
 
+## Tie a runner to its run
+
+GitHub gives a runner any queued job of the repo whose labels it carries, so a runner
+faber started for one pull request can end up running another's job. To keep a run's
+runners for that run, add one label to `runs-on`:
+
+```yaml
+runs-on: [faber, docker, "faber.run-${{ github.run_id }}"]
+```
+
+faber registers the runner with the label, and GitHub then gives it no job that carries
+another run's. It works on Docker and macOS VM profiles, and there is nothing to turn on.
+A label that names another run, or has no proper run id, gets no runner, and the log
+says why.
+
+- **Every job must carry it.** The pin holds only once every job of the repo on that
+  profile has the label. Until then a job without it can still take a run's runner, and
+  the run's own job then waits until that job is done.
+- **Update every host first.** Every host that serves the repo must run a faber release
+  with this label before a workflow uses it. An older host starts no runner that such a
+  job can use.
+- **`run` is taken.** A service of your own can't be named `run`: `faber.run` is always
+  read as this label.
+
+Jobs of the same run can still swap runners. See
+[ADR-0070](../docs/adrs/0070-a-repo-orders-its-own-jobs-and-a-run-s-runner-serves-only-that-run.md).
+
 ## VM jobs and the LAN
 
 Every job runs inside a VM faber owns, and the VM wall decides what it can reach: the
@@ -529,12 +556,13 @@ group setup puts you in (from your next login), but you change it through faber:
 
 The Settings page and `faber config` judge a change before they write it. A routine
 change, or one that narrows something, works as you. One that widens trust takes `sudo`:
-granting dind, adding a repo to `[host] dind_repos`, widening `[gate]` or the actor
-lists, changing a Docker profile's image or backend or adding one, adding a service or
-changing its image, switching a mirror on (`git_mirror`, a profile's `mirror`,
-`[mirror]` and its tables), changing `[autolimit] probe_image`, letting faber pull
-unqualified image names, turning updates on, pinning them or shortening their wait, and
-taking an entry out of `drop_grants`, among others. The dashboard can't make such a
+changing the discovery `topic`, granting dind, adding a repo to `[host] dind_repos`,
+widening `[gate]` or the actor lists, changing a Docker profile's image or backend or
+adding one, adding a service or changing its image, switching a mirror on (`git_mirror`,
+a profile's `mirror`, `[mirror]` and its tables), changing `[autolimit] probe_image`,
+letting faber pull unqualified image names, turning updates on, pinning them or
+shortening their wait, and taking an entry out of `drop_grants`, among others. The
+dashboard can't make such a
 change: it refuses with the exact `sudo faber config …` command to run instead. Every
 widening, made or refused, leaves a `control` line in the audit log.
 
