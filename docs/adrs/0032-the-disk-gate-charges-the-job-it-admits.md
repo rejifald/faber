@@ -17,6 +17,11 @@ accepted (2026-10-10). The owner decided it on
 frozen job whose GitHub job is over is thawed so it can exit, and at most two
 jobs are frozen at once. See the amendment at the end.
 
+**Amended 2026-12-25** by
+[ADR-0024](0024-a-full-disk-stops-admission-not-docker.md)'s amendment of that date:
+when the Mac's volume is the one below §2's floor, macOS VM jobs are weighed too, and
+one is stopped rather than frozen.
+
 It amends two ADRs:
 
 - **[ADR-0024](0024-a-full-disk-stops-admission-not-docker.md) §1.** The gate counts

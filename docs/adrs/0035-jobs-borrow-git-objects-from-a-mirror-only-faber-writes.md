@@ -231,8 +231,17 @@ in the permission table. It is asked for only while a profile has `git_mirror` o
   mirror at `/runner/_git` with `:ro`. That is a sibling of `/runner/_cache`,
   outside `_work`. JIT runners are minted per repo
   (`/repos/{owner}/{repo}/actions/runners/generate-jitconfig`), so a job only
-  ever sees the mirror of the repo whose token it already holds. The mirror shows
-  it nothing that `actions/checkout` could not fetch.
+  ever sees the mirror of the repo whose token it already holds. For a job that may
+  read its repo's contents, the mirror shows nothing that `actions/checkout` could
+  not fetch.
+- **A job's `permissions:` do not narrow it.** *Added 2026-12-25.* The mirror is
+  mounted whatever the job's own token may read, so `git_mirror = true` gives every
+  job of the profile read access to its repo's whole history. That includes commits a
+  force-push replaced, until faber prunes them. A job that must not have it needs a
+  label in its `runs-on` that a profile without the key carries and no `git_mirror`
+  profile does. A separate profile alone is not enough: GitHub gives a queued job to
+  any runner whose labels cover its `runs-on`
+  ([ADR-0030](0030-the-gate-is-defense-in-depth-and-a-bypass-is-detected.md)).
 - **The variable is the contract.** `FABER_GIT_MIRROR=/runner/_git` is exported
   only when the volume was mounted, and after the profile's `env`, so it always
   describes the real mount. That mirrors `FABER_CACHE_DIR` (ADR-0005).
@@ -366,7 +375,11 @@ when the commit's branch was force-pushed away and gc then pruned the commit. Th
   volume is deleted, because a bypassing job could have written it. The mirror is
   not deleted: the job could not write it, and that is the point of §2. The
   bypassing job could read it, but it could also read the repo itself, so the
-  mirror discloses nothing new.
+  mirror discloses nothing new. *Amended 2026-12-26:* that last claim holds only for
+  a job that may read the repo's contents. The bypassing job's own `permissions:` do
+  not narrow the mirror, and the mirror holds commits a force-push replaced until
+  they are pruned (§2), so it can show that job more than its token or a checkout
+  would.
 - **GitHub serves bad objects.** This is out of scope. Every checkout already
   trusts GitHub, and the mirror trusts it no more than they do.
 
