@@ -837,6 +837,22 @@ test('update rows are identified by their version', () => {
   assert.equal(attention.appUpdateRows({ updated_to: '0.4.1' })[0].ident, '0.4.1');
 });
 
+test('a dismissed "Update waits differ" stays hidden until either wait changes (ADR-0034)', () => {
+  const rows = (app, daemon) =>
+    attention.appUpdateRows({
+      floor_warning: `App update wait is ${app} h but the daemon's is ${daemon} h`,
+      floor_secs: app * 3600,
+      daemon_maturity_secs: daemon * 3600,
+    });
+  const [row] = rows(24, 12);
+  const att = { dismissed: [{ key: row.key, ident: attention.rowIdent(row), at_ms: 0 }] };
+  const isDismissed = (app, daemon) => attention.splitDismissed(rows(app, daemon), att).dismissed.length === 1;
+  assert.ok(attention.canDismiss(row));
+  assert.equal(isDismissed(24, 12), true);
+  assert.equal(isDismissed(24, 1), false, 'the daemon’s wait dropped');
+  assert.equal(isDismissed(48, 12), false, 'the app’s wait changed');
+});
+
 test('acknowledged trust changes fold into one quiet row; a newer one keeps Acknowledge up to the newest', () => {
   const s = fx.trustAcked.state;
   const { active, dismissed } = attention.applyAttention(attention.trustRows(s, false, fx.NOW), s.attention);

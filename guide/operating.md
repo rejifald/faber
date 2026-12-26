@@ -749,7 +749,9 @@ The menu-bar app and the CLI copy follow on their own terms
 - **The app updates itself,** as you. Once the daemon has installed a release and passed
   its boot check, the app fetches that same version, checks it the same way, waits its
   own maturity time (24 hours by default), and swaps itself once its popover has been
-  closed for a moment. If the new app doesn't come up, it puts the old one back.
+  closed for a moment. That time counts from the later of the release's publication and
+  when the app itself first saw it published: it asks GitHub once, when the daemon first
+  names the release. If the new app doesn't come up, it puts the old one back.
 - **The CLI copy, `/usr/local/bin/faber`, is root's,** and root never runs a file
   faber's own accounts can write, so nothing updates it behind your back. While the
   daemon is newer, every `faber` command prints one line saying so.
