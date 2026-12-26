@@ -11,8 +11,7 @@ owner: rejifald
 ## Status
 
 **Amended 2026-12-14 by
-[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
-(proposed). Phase 2 below is withdrawn: trust-widening changes keep needing `sudo`, and the
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**. Phase 2 below is withdrawn: trust-widening changes keep needing `sudo`, and the
 command the dashboard hands out for them becomes a tracked one. `Present` stays a root
 caller.
 
