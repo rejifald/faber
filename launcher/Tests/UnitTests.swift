@@ -113,8 +113,18 @@ func testOptions(_ t: Harness) {
     }
     t.refuses("a repeated option refused", usage: true) { _ = try options(["--slot", "0", "--slot", "1"]) }
     t.refuses("an unknown option refused", usage: true) { _ = try options(["--slot", "0", "--gui"]) }
-    t.refuses("a bad --disk-cache refused", usage: true) {
-        _ = try options(["--slot", "0", "--network", "shared-nat", "--disk-cache", "fast"])
+    // Gone with every value it took, for both commands (rejifald/faber#158).
+    for mode in ["automatic", "cached", "uncached", "fast"] {
+        for forRun in [false, true] {
+            let command = forRun ? "run" : "validate"
+            let base = ["--slot", "0", "--network", "shared-nat"] + (forRun ? ["--state-dir", "/var/empty"] : [])
+            for spelling in [["--disk-cache", mode], ["--disk-cache=\(mode)"]] {
+                t.refuses("\(command) refuses \(spelling.joined(separator: " "))",
+                          containing: "unknown option --disk-cache", usage: true) {
+                    _ = try options(base + spelling, forRun: forRun)
+                }
+            }
+        }
     }
     t.refuses("--console-log-max-mib needs --console-log", usage: true) {
         _ = try options(["--slot", "0", "--network", "shared-nat", "--console-log-max-mib", "8"])
@@ -128,8 +138,36 @@ func testOptions(_ t: Harness) {
     }
 }
 
+/// The writable disk of each guest kind is attached host-cached, and the `config` line says so
+/// (rejifald/faber#158).
+@MainActor
+func testDiskCaching(_ t: Harness, _ scratch: Scratch) {
+    func checkWritableDisk(_ kind: BundleKind, _ options: RunOptions, _ config: VZVirtualMachineConfiguration) throws {
+        guard let disk = config.storageDevices.first?.attachment as? VZDiskImageStorageDeviceAttachment,
+              !disk.isReadOnly, disk.cachingMode == .cached else { throw Failure("writable disk not attached cached") }
+        let line = configLine(kind, options, config)
+        guard line.contains(" disk_cache=cached ") else { throw Failure("config line: \(line)") }
+    }
+    t.accepts("a macOS guest's writable disk is cached") {
+        let dir = try scratch.dir("caching-macos")
+        let options = try sharedNATOptions()
+        let (config, _) = try macConfiguration(
+            platform: VZMacPlatformConfiguration(), disk: scratch.sparse(dir.appendingPathComponent("disk")),
+            aux: scratch.write(dir.appendingPathComponent("vz-aux")), options, network: .sharedNAT, log: nil)
+        try checkWritableDisk(.macOS, options, config)
+    }
+    t.accepts("a Linux guest's writable disk is cached") {
+        let bundle = try linuxFixture(scratch, "caching-linux")
+        let options = try sharedNATOptions()
+        let (config, _) = try linuxConfiguration(bundle, options, network: .sharedNAT,
+                                                 identity: LinuxIdentity.load(bundle, create: false), log: nil)
+        try checkWritableDisk(.linux, options, config)
+    }
+}
+
 @MainActor
 func testBundlesAndLocks(_ t: Harness, _ scratch: Scratch) {
+    testDiskCaching(t, scratch)
     do {
         let ambiguous = try scratch.dir("ambiguous")
         try scratch.sparse(ambiguous.appendingPathComponent("disk.raw"))

@@ -37,7 +37,6 @@ usage: faber-vm <command> [arguments]
                             this account owns, with one link (never a symlink)
       --console-log-max-mib N  stop writing the log at N MiB (default 64); the guest is
                             still drained, so it never blocks
-      --disk-cache MODE     automatic|cached|uncached (default cached)
       --tools-disk PATH     macOS only: attach PATH read-only as the second disk (the runner
                             and guest agent). It must be a regular file with one link that
                             this account neither owns nor can write, under directories it
