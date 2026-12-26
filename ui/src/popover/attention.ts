@@ -412,6 +412,15 @@ export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
       ],
     });
   }
+  // ADR-0059 § 7: the operator's own opt-in, said for as long as it is on. It stops no job.
+  if (s.gate?.allow_public_repos === true) {
+    rows.push({
+      key: 'gate-public',
+      sev: 'warn',
+      icon: 'alert',
+      parts: [{ strong: 'Public repos allowed' }, ' — at your own risk. Supported only with pull requests off, or limited to collaborators.'],
+    });
+  }
   if (later.length) rows.push(retirementRow(later, 'warn'));
   return rows;
 }
