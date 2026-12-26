@@ -3581,11 +3581,22 @@ impl Orchestrator {
     /// is published through. A claim without a runner name yet has no runner to
     /// freeze, and is left out.
     pub(crate) async fn admitted_docker_claims(&self) -> Vec<crate::freeze::Admitted> {
+        self.admitted_claims(true).await
+    }
+
+    /// Every admitted macOS VM claim, for the critical floor to weigh when the host
+    /// volume is the one short (ADR-0024, amendment 2026-12-25).
+    pub(crate) async fn admitted_vm_claims(&self) -> Vec<crate::freeze::Admitted> {
+        self.admitted_claims(false).await
+    }
+
+    /// The admitted claims whose backend is Docker (`containerized`), or is not.
+    async fn admitted_claims(&self, containerized: bool) -> Vec<crate::freeze::Admitted> {
         self.inflight
             .lock()
             .await
             .iter()
-            .filter(|(_, c)| c.containerized && c.admitted.load(Ordering::SeqCst))
+            .filter(|(_, c)| c.containerized == containerized && c.admitted.load(Ordering::SeqCst))
             .filter_map(|(job_id, c)| {
                 Some(crate::freeze::Admitted {
                     job_id: *job_id,
@@ -3610,8 +3621,10 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Record a freeze or a thaw (ADR-0032 §2): one `freeze` line in the audit
-    /// log, `action` saying which.
+    /// Record a freeze or a thaw (ADR-0032 §2), or a macOS VM job stopped in place
+    /// of a freeze (`stopped`; ADR-0024, amendment 2026-12-25): one `freeze` line in
+    /// the audit log, `action` saying which. A stop is no evidence for the retry
+    /// sweep, which would only have the job write the same disk full again.
     pub(crate) async fn record_freeze(
         &self,
         repo: &str,
@@ -13298,7 +13311,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_critical_floor_weighs_admitted_docker_claims_only() {
+    async fn the_critical_floor_weighs_admitted_claims_by_their_backend() {
         let (orch, _tmp) = test_orch();
         let claim = |runner: Option<&str>, admitted: bool, containerized: bool| {
             let claim = Claim {
@@ -13315,14 +13328,22 @@ pub(crate) mod tests {
             map.insert(2, claim(None, false, true));
             // A macOS VM's: no container to pause.
             map.insert(3, claim(Some("faber-3-300"), true, false));
+            // One still parked has no VM to stop either.
+            map.insert(4, claim(None, false, false));
         }
-        let weighed = orch.admitted_docker_claims().await;
-        assert_eq!(
+        let ids = |weighed: Vec<crate::freeze::Admitted>| {
             weighed
-                .iter()
-                .map(|c| (c.job_id, c.runner.as_str()))
-                .collect::<Vec<_>>(),
-            [(1, "faber-1-100")]
+                .into_iter()
+                .map(|c| (c.job_id, c.runner))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(orch.admitted_docker_claims().await),
+            [(1, "faber-1-100".to_string())]
+        );
+        assert_eq!(
+            ids(orch.admitted_vm_claims().await),
+            [(3, "faber-3-300".to_string())]
         );
     }
 
@@ -17687,6 +17708,16 @@ pub(crate) mod tests {
                 // A setup failure before any job ran: not a vanished runner.
                 RunReport {
                     infra_error: true,
+                    ..Default::default()
+                },
+                "failed",
+                EndKind::Other,
+            ),
+            (
+                // A macOS VM job the critical disk floor stopped: never re-run, since
+                // it would write the same disk full again (ADR-0024).
+                RunReport {
+                    cause: Some("stopped at the critical disk floor".to_string()),
                     ..Default::default()
                 },
                 "failed",

@@ -100,6 +100,9 @@ through the tray, or `sudo` on the CLI.
   (ADR-0006, ADR-0015)
 - ~~turning `require_topic` off (ADR-0027)~~. The key was dropped on
   2026-10-18 (#188): the topic is always required.
+- changing the discovery topic (added 2026-12-25): the topic is always
+  required, but which topic decides which repositories are served, so every
+  change of it is on the list.
 
 Everything else stays one call: state, pause, resume, drain, hold, pin,
 reconcile.

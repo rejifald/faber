@@ -493,7 +493,7 @@ group setup puts you in (from your next login), but you change it through faber:
 
 The Settings page and `faber config` judge a change before they write it. A routine
 change, or one that narrows something, works as you. One that widens trust takes
-`sudo`: granting dind, widening `[gate]` or the actor lists, changing a Docker
+`sudo`: changing the discovery `topic`, granting dind, widening `[gate]` or the actor lists, changing a Docker
 profile's image or backend or adding one, adding a service or changing its image,
 switching a mirror on (`git_mirror`, a profile's `mirror`, `[mirror]` and its tables),
 changing `[autolimit] probe_image`, letting faber pull unqualified image names, turning
