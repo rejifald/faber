@@ -639,8 +639,29 @@ struct JobsInner {
     /// entry faber did not start (an adopted or held VM): its disk is unknown.
     /// Removed with the entry, so a disk is "in use" exactly while a job holds it.
     tools: BTreeMap<String, Option<ImageName>>,
+    /// The jobs the critical disk floor has asked to stop, by claim, and why
+    /// ([`VmJobs::stop_for_room`]). Removed with the entry.
+    no_room: BTreeMap<String, String>,
     #[cfg(test)]
     trail: Vec<(String, VmStep)>,
+}
+
+impl JobsInner {
+    /// [`VmJobs::stoppable`], under the lock.
+    fn stoppable(&self, claim: &str) -> bool {
+        let up = |v: &VmJobView| {
+            self.quarantined & (1 << v.slot) == 0
+                && matches!(
+                    v.step,
+                    VmStep::Cloning
+                        | VmStep::Booting
+                        | VmStep::ProvingWall
+                        | VmStep::StartingRunner
+                        | VmStep::Running
+                )
+        };
+        self.jobs.get(claim).is_some_and(up) && !self.no_room.contains_key(claim)
+    }
 }
 
 /// The macOS VM jobs this daemon is running, and the slots they hold.
@@ -713,6 +734,7 @@ impl VmJobs {
             g.leased &= !(1 << v.slot);
         }
         g.tools.remove(claim.as_str());
+        g.no_room.remove(claim.as_str());
     }
 
     /// The VM could not be confirmed gone: keep the slot out of circulation and
@@ -819,6 +841,43 @@ impl VmJobs {
             g.leased &= !(1 << v.slot);
         }
         g.tools.remove(claim.as_str());
+        g.no_room.remove(claim.as_str());
+    }
+
+    /// Whether the critical disk floor may stop `claim`'s VM (ADR-0024, amendment
+    /// 2026-12-25): it runs a job or is on its way to one, and no stop of it has
+    /// been asked for. A VM already stopping, held or set aside is not one.
+    pub fn stoppable(&self, claim: &str) -> bool {
+        self.inner.lock().unwrap().stoppable(claim)
+    }
+
+    /// Ask the run that holds `claim` to stop its VM because the host volume is out
+    /// of room, saying `cause`. The run does it, through its own teardown, at its
+    /// next poll, so a VM keeps the one owner it has. `false`, and nothing asked,
+    /// when the VM is no longer [`Self::stoppable`].
+    pub fn stop_for_room(&self, claim: &str, cause: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let stoppable = g.stoppable(claim);
+        if stoppable {
+            g.no_room.insert(claim.to_string(), cause.to_string());
+        }
+        stoppable
+    }
+
+    /// Why the critical disk floor asked for `claim`'s VM to be stopped, if it did.
+    fn no_room(&self, claim: &ClaimId) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        g.no_room.get(claim.as_str()).cloned()
+    }
+
+    /// Whether some job's VM is being stopped, so its clone's space is on its way
+    /// back. One faber could not confirm gone is set aside, and does not count.
+    pub fn tearing_down(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.jobs.iter().any(|(claim, v)| {
+            g.quarantined & (1 << v.slot) == 0
+                && (v.step == VmStep::Stopping || g.no_room.contains_key(claim))
+        })
     }
 
     /// The tools disks the live macOS VM jobs boot with (a quarantined VM may
@@ -874,6 +933,9 @@ enum End {
     Reclaimed(&'static str),
     /// The job outlived its cap.
     JobTimedOut,
+    /// The critical disk floor asked for the stop (ADR-0024, amendment
+    /// 2026-12-25). `began`: GitHub may already have handed the runner a job.
+    NoRoom { cause: String, began: bool },
     /// Faber's own infrastructure failed before the job could finish.
     Failed(anyhow::Error),
 }
@@ -884,6 +946,8 @@ enum Wait {
     Gone,
     TimedOut,
     Cancelled,
+    /// The critical disk floor asked for the stop, and why.
+    NoRoom(String),
     Failed(SupervisorError),
 }
 
@@ -979,6 +1043,11 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
     /// A reclaim ends the wait as [`Wait::Cancelled`] once
     /// [`Self::reclaim_cleared`] lets it. One it refuses ends nothing: the
     /// deadline, the gap and a stop in progress are timed on, as if it never came.
+    ///
+    /// A stop the critical disk floor asked for ([`VmJobs::stop_for_room`]) ends the
+    /// wait as [`Wait::NoRoom`], a running job's too: nothing is withdrawn first,
+    /// as at the lifetime cap. A job already finished is finished, and one whose
+    /// supervisor does not answer waits for it, since no stop could land.
     async fn wait_for(
         &mut self,
         until: fn(VmState) -> bool,
@@ -1059,6 +1128,11 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                         }
                     }
                 },
+            }
+            if !stopping_ok && gap.is_none() {
+                if let Some(cause) = self.env.jobs.no_room(&self.claim) {
+                    return Wait::NoRoom(cause);
+                }
             }
             let nap = match deadline {
                 Some(d) => {
@@ -1254,6 +1328,12 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         if *self.cancel.borrow() {
             return End::Reclaimed("before the JIT mint");
         }
+        if let Some(cause) = self.env.jobs.no_room(&self.claim) {
+            return End::NoRoom {
+                cause,
+                began: false,
+            };
+        }
         let minted = match self.env.mint.mint(runner_name, labels).await {
             Ok(m) => m,
             Err(e) => return End::Failed(e),
@@ -1377,6 +1457,10 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         match w {
             Wait::Cancelled => End::Reclaimed("while waiting for the VM to progress"),
             Wait::TimedOut => End::Failed(anyhow!("the VM did not {what} in time")),
+            Wait::NoRoom(cause) => End::NoRoom {
+                cause,
+                began: self.registration.is_some(),
+            },
             Wait::Stopped(Some(r), violation) => {
                 // The guest agent's closed word that the runner never took a job: not a
                 // VM that broke, so it is said as what happened (#392).
@@ -1799,6 +1883,22 @@ fn report(
             image,
             ..Default::default()
         }),
+        // A plain failure, on purpose: none of the endings auto-retry re-runs
+        // (ADR-0003), since a re-run would write the same disk full again.
+        End::NoRoom { cause, began: true } => Ok(RunReport {
+            cause: Some(orphan(cause)),
+            image,
+            ..Default::default()
+        }),
+        // No job was in it: GitHub's is still queued, and is claimed again once
+        // admission has room for it.
+        End::NoRoom {
+            cause,
+            began: false,
+        } => Ok(reclaimed_cause(
+            orphan(format!("{cause}, before its job started")),
+            image,
+        )),
         End::Failed(e) => Err(if confirmed {
             e
         } else {
@@ -2503,6 +2603,77 @@ mod tests {
         );
         assert!(rig.jobs.view().is_empty(), "the entry goes with the job");
         assert!(rig.jobs.quarantined().is_empty());
+    }
+
+    /// Ask for the rig's job to be stopped for want of room once it reaches `step`.
+    async fn stop_for_room_at(rig: &Rig, step: VmStep) {
+        while !rig.jobs.view().iter().any(|v| v.step == step) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!rig.jobs.tearing_down());
+        assert!(rig.jobs.stoppable("42-1760000000"));
+        assert!(rig.jobs.stop_for_room("42-1760000000", "no room"));
+        assert!(rig.jobs.tearing_down(), "asked for is on its way");
+        assert!(
+            !rig.jobs.stop_for_room("42-1760000000", "again"),
+            "asked for once"
+        );
+    }
+
+    /// ADR-0024, amendment 2026-12-25: the critical disk floor stops a running
+    /// job's VM through the run's own teardown, asking GitHub nothing first. It is
+    /// recorded as a plain failure with its reason, which auto-retry never re-runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_job_is_stopped_for_want_of_room() {
+        let rig = Rig::new(Script {
+            // GitHub would refuse a reclaim of this one: a job is assigned to it.
+            withdrawals: vec![Withdrawal::JobAssigned],
+            ..Default::default()
+        });
+        let (report, ()) = tokio::join!(rig.ok(), stop_for_room_at(&rig, VmStep::Running));
+        let report = report.unwrap();
+        assert_eq!(report.cause.as_deref(), Some("no room"));
+        assert!(!report.job_ok && !report.reclaimed && !report.timed_out);
+        assert!(!report.infra_error && !report.lost);
+        assert_eq!(rig.fake.count("stop"), 1);
+        assert_eq!(rig.fake.count("withdraw"), 0, "GitHub is not asked");
+        assert!(rig.jobs.view().is_empty(), "the clone is gone");
+        assert!(!rig.jobs.tearing_down());
+        assert_eq!(rig.counted(), 0, "and the admission with it");
+    }
+
+    /// Stopped before its runner exists, a VM costs no job: GitHub's is still
+    /// queued, so the claim is given back.
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_stopped_for_want_of_room_before_its_job_gives_the_claim_back() {
+        let rig = Rig::new(Script {
+            stall_at: Some(VmState::Booting),
+            ..Default::default()
+        });
+        let (report, ()) = tokio::join!(rig.ok(), stop_for_room_at(&rig, VmStep::Booting));
+        let report = report.unwrap();
+        assert!(report.reclaimed, "{report:?}");
+        let cause = report.cause.unwrap();
+        assert!(cause.contains("no room"), "{cause}");
+        assert_eq!(*rig.mints.lock().unwrap(), 0, "no runner was minted");
+        assert_eq!(rig.fake.count("stop"), 1);
+    }
+
+    /// A VM that is stopping, or that faber could not confirm gone, is not one the
+    /// critical floor may stop, and one set aside gives no space back.
+    #[test]
+    fn a_vm_on_its_way_out_is_not_stopped_again() {
+        let jobs = VmJobs::default();
+        let claim = ClaimId::try_from("7-1000").unwrap();
+        assert!(!jobs.stop_for_room("7-1000", "no room"), "no such VM");
+        jobs.lease(&claim, 0).unwrap();
+        assert!(jobs.stoppable("7-1000"));
+        jobs.set_step(&claim, VmStep::Stopping);
+        assert!(!jobs.stop_for_room("7-1000", "no room"));
+        assert!(jobs.tearing_down());
+        jobs.quarantine(&claim);
+        assert!(!jobs.stoppable("7-1000"));
+        assert!(!jobs.tearing_down());
     }
 
     #[tokio::test(start_paused = true)]
