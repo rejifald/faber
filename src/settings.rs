@@ -197,7 +197,7 @@ pub(crate) fn item_ok(key: &str, item: &str) -> bool {
             !login.is_empty() && login.split('-').all(|part| word(part, b"_"))
         }
         "drop_grants" => crate::wall::grant_edit::parse_drop_spec(item).is_ok(),
-        "autolimit.priority_repos" => item
+        "autolimit.priority_repos" | "host.dind_repos" => item
             .split_once('/')
             .is_some_and(|(owner, repo)| word(owner, b"_.-") && word(repo, b"_.-")),
         _ => true,
@@ -222,12 +222,26 @@ pub fn item_errors(cfg: &FileConfig) -> Vec<String> {
 pub(crate) fn new_item_errors(old: &FileConfig, next: &FileConfig) -> Vec<String> {
     item_errors_where(next, |key, item| match key {
         "denied_actors" => !old.denied_actors.iter().any(|a| a == item),
-        _ => !old
-            .autolimit
-            .priority_repos
+        _ => !repo_lists(old)
             .iter()
+            .filter(|(k, _)| *k == key)
+            .flat_map(|(_, repos)| repos.iter())
             .any(|r| r.trim() == item.trim()),
     })
+}
+
+/// The lists of `owner/repo` entries in `cfg`, by key. An absent one has none.
+fn repo_lists(cfg: &FileConfig) -> [(&'static str, &[String]); 2] {
+    [
+        (
+            "autolimit.priority_repos",
+            cfg.autolimit.priority_repos.as_slice(),
+        ),
+        (
+            "host.dind_repos",
+            cfg.host.dind_repos.as_deref().unwrap_or_default(),
+        ),
+    ]
 }
 
 fn item_errors_where(cfg: &FileConfig, judged: impl Fn(&str, &str) -> bool) -> Vec<String> {
@@ -240,13 +254,13 @@ fn item_errors_where(cfg: &FileConfig, judged: impl Fn(&str, &str) -> bool) -> V
             ));
         }
     }
-    for (i, r) in cfg.autolimit.priority_repos.iter().enumerate() {
-        if judged("autolimit.priority_repos", r) && !item_ok("autolimit.priority_repos", r.trim()) {
-            // The sentence `validate_structural` gives a malformed one, so the
-            // two checks read as one.
-            errs.push(format!(
-                "autolimit.priority_repos[{i}] must be written owner/repo"
-            ));
+    for (key, repos) in repo_lists(cfg) {
+        for (i, r) in repos.iter().enumerate() {
+            if judged(key, r) && !item_ok(key, r.trim()) {
+                // The sentence `validate_structural` gives a malformed one, so the
+                // two checks read as one.
+                errs.push(format!("{key}[{i}] must be written owner/repo"));
+            }
         }
     }
     errs
@@ -306,6 +320,7 @@ const fn f(key: &'static str, label: &'static str, kind: &'static str) -> FieldS
 const DAEMON_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         hint: Some("The GitHub repo topic that opts a repo into faber."),
+        sudo: Some("sudo faber config set topic <topic>"),
         ..f("topic", "Topic", "text")
     },
     FieldSpec {
@@ -645,9 +660,10 @@ const HOST_FIELDS: &[FieldSpec] = &[
              own charge (10 GiB with dind, 3 GiB without) and those of the jobs started in the \
              last 10 minutes — and don't restart a wedged Docker below it either (ADR-0024, \
              ADR-0032). A stated floor also freezes the newest Docker job below 3 GiB free, \
-             thawing above 6 GiB. 0 = off. At most the disk floor above, so reclamation \
-             starts first. Blank = unstated: no gate, warned at every boot; saving the form \
-             writes 0.",
+             thawing above 6 GiB. When the Mac's volume is the one short, the newest job may be \
+             a macOS VM's, and that one is stopped, which fails it. 0 = off. At most the disk \
+             floor above, so reclamation starts first. Blank = unstated: no gate, warned at \
+             every boot; saving the form writes 0.",
         ),
         ..f(
             "host.disk_admission_floor_gib",
@@ -745,6 +761,22 @@ const HOST_FIELDS: &[FieldSpec] = &[
             "Docker daemon only for dind jobs",
             "bool",
         )
+    },
+    FieldSpec {
+        // Editable, not a `sudo` field: stating the list narrows, and the form
+        // is where most operators will. The daemon refuses the widening edits
+        // (an entry added to a stated list, the key removed) without sudo.
+        optional: true,
+        item: Some(REPO_ITEM),
+        hint: Some(
+            "One owner/repo per line, matched case-insensitively. Only these repositories' jobs \
+             may get a Docker daemon, on a profile that grants one. A job with one is root on \
+             the Docker engine every repository's jobs share, so list only repositories you \
+             trust with all of them. Not set = every repository, warned at every boot. Adding \
+             one to a list already saved needs sudo. To let none, set dind = false on the \
+             profiles: an empty list is refused. Applies on restart.",
+        ),
+        ..f("host.dind_repos", "Repos allowed a Docker daemon", "lines")
     },
     FieldSpec {
         min: Some(8.0),
@@ -1081,7 +1113,8 @@ const PROFILE_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Grants this profile's jobs must not have, comma-separated, each ADDRESS/PREFIX \
              PORT/PROTO (10.0.0.5/32 5432/tcp). It only narrows what root granted with `sudo \
-             faber grant add`; nothing here can open anything. Applied at the next `sudo faber \
+             faber grant add`; nothing here can open anything. A grant another profile of the \
+             same backend keeps stays open to this one too. Applied at the next `sudo faber \
              grant` change, or at once with `sudo faber grant apply` (ADR-0026).",
         ),
         ..f("drop_grants", "Dropped grants", "csv")
@@ -1450,6 +1483,7 @@ mod tests {
         c.host.instance = "builder".into();
         c.host.pull_unqualified_images = Some(false);
         c.host.dind_requires_label = Some(true);
+        c.host.dind_repos = Some(vec!["owner/demo".into()]);
         c.host.prevent_sleep = Some(crate::config::SleepPolicy::Always);
         c.linux_vm.enabled = Some(false);
         c.linux_vm.cpus = Some(6);
@@ -1933,6 +1967,11 @@ mod tests {
             &["owner/repo", "owner/demo", "Acme-Co/my.repo_2"],
             &["demo", "owner/", "/repo", "owner/repo/x", "own er/repo", ""],
         ),
+        (
+            "host.dind_repos",
+            &["owner/repo", "owner/demo", "Acme-Co/my.repo_2"],
+            &["demo", "owner/", "/repo", "owner/*", "owner/repo/x", ""],
+        ),
     ];
 
     /// The daemon's check and the pattern the form runs give the same verdict
@@ -1949,7 +1988,12 @@ mod tests {
         let keys: Vec<&str> = all.iter().map(|f| f.key).collect();
         assert_eq!(
             keys,
-            ["denied_actors", "autolimit.priority_repos", "drop_grants"]
+            [
+                "denied_actors",
+                "autolimit.priority_repos",
+                "host.dind_repos",
+                "drop_grants"
+            ]
         );
         for (key, good, bad) in ITEM_CASES {
             let f = all.iter().find(|f| f.key == *key).unwrap();
@@ -2070,6 +2114,75 @@ mod tests {
         assert!(
             errs[1].starts_with("autolimit.priority_repos[1]"),
             "{errs:?}"
+        );
+    }
+
+    /// Absent lets every repository have a daemon and empty lets none, so a save
+    /// that did not touch the field must not turn one into the other: the page
+    /// gets no value for an absent key, and posting its copy back writes none.
+    #[test]
+    fn an_untouched_dind_repos_stays_absent_through_a_save() {
+        let field = SECTIONS
+            .iter()
+            .flat_map(|s| s.fields)
+            .find(|f| f.key == "host.dind_repos")
+            .unwrap();
+        assert_eq!(
+            (field.kind, field.optional, field.live),
+            ("lines", true, false)
+        );
+        // Nothing the form writes on its own for a blank.
+        assert!(field.unstated_saves.is_none() && field.narrow.is_none());
+
+        let mut c = cfg();
+        c.profiles[0].dind = Some(false);
+        let dir = std::env::temp_dir().join(format!(
+            "faber-settings-dind-repos-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SettingsStore::new(dir.join("config.toml"), c.clone(), true);
+        // What the form does: load, change another key, post the whole config.
+        let round_trip = |from: &FileConfig, edit: &dyn Fn(&mut Value)| {
+            store.save(from).unwrap();
+            let mut form = serde_json::to_value(store.current().config).unwrap();
+            edit(&mut form);
+            serde_json::from_value::<FileConfig>(form).unwrap()
+        };
+        let next = round_trip(&c, &|form: &mut Value| {
+            assert!(form["host"].get("dind_repos").is_none(), "{form}");
+            form["poll_interval_secs"] = 45.into();
+        });
+        store.save(&next).unwrap();
+        let read = store.current().config;
+        assert_eq!(
+            (read.poll_interval_secs, read.host.dind_repos),
+            (45, None),
+            "absent stays absent"
+        );
+        // A stated list survives the same save.
+        c.host.dind_repos = Some(vec!["owner/demo".into()]);
+        let next = round_trip(&c, &|form: &mut Value| {
+            form["poll_interval_secs"] = 45.into()
+        });
+        assert_eq!(next.host.dind_repos, c.host.dind_repos);
+        // And a list the operator emptied is refused, never written.
+        let emptied = round_trip(&c, &|form: &mut Value| {
+            form["host"]["dind_repos"] = Value::Array(Vec::new())
+        });
+        let err = store.save(&emptied).unwrap_err().to_string();
+        assert!(err.contains("host.dind_repos is empty"), "{err}");
+        let kept = store.current().config.host.dind_repos;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, c.host.dind_repos);
+        assert_eq!(
+            pending_restart(&cfg(), &{
+                let mut c = cfg();
+                c.host.dind_repos = Some(vec!["owner/demo".into()]);
+                c
+            }),
+            vec!["host"]
         );
     }
 

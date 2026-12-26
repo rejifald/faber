@@ -396,9 +396,11 @@ Two layers keep untrusted work off your machine:
 - **Jobs can't see your network.** A job can reach the internet, but not your Mac, other
   devices at home or the office, or your VPN, unless you open one specific address for
   it.
-- **Nothing carries over.** Each runner is registered for a single job and deleted
-  afterwards, so one job can't leave something behind for the next. (The optional
-  per-repo build cache is the one thing you can choose to keep.)
+- **Nothing carries over, unless you allow it.** Each runner is registered for a single
+  job and deleted afterwards, so a job without Docker access can't leave something behind
+  for the next. Two settings change that: the per-repo build cache, which is kept
+  between jobs, and Docker access, because a job that has it controls the Linux VM that
+  later jobs share (see [the limits](#the-limits)).
 - **faber itself runs as its own hidden user accounts**, not as you. It never has your login,
   your keychain or your browser sessions.
 - **Nothing listens for the internet.** faber only makes outgoing requests. Its
@@ -417,8 +419,9 @@ Two layers keep untrusted work off your machine:
 A job runs with whatever access its workflow and secrets give it. And a job that may
 run Docker itself (the `dind = true` setting) can take over the whole Linux VM, because
 whatever controls that Docker controls the VM. Only turn it on for jobs that really
-build container images. If you only need a database, use
-[services](#databases-and-other-services-per-job--opt-in) instead.
+build container images, and name the repos that may have it in
+[`dind_repos`](guide/operating.md#name-the-repositories-that-may-have-one). If you only
+need a database, use [services](#databases-and-other-services-per-job--opt-in) instead.
 
 ## FAQ
 

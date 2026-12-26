@@ -790,6 +790,19 @@ test('a dismissal follows the row identity: moving figures keep it hidden, new w
   assert.equal(attention.splitDismissed([other], att).active.length, 1);
 });
 
+test('a CLI copy older than the daemon is one warn row with the line the CLI prints (ADR-0034)', () => {
+  const [row, ...rest] = attention.cliCopyRows(fx.cliBehind.state.cli_copy);
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.deepEqual(row.parts, [{ strong: 'CLI 0.3.12 < daemon 0.3.13' }, ': run ', { mono: 'sudo faber upgrade-cli' }]);
+  // A dismissal is for this gap: the next release shows the row again.
+  const next = attention.cliCopyRows({ version: '0.3.12', behind: true, line: 'CLI 0.3.12 < daemon 0.3.14: run `sudo faber upgrade-cli`' })[0];
+  assert.notEqual(attention.rowIdent(row), attention.rowIdent(next));
+  // Current, unread (no marker, LEGACY) and an older daemon: no row.
+  for (const c of [{ version: '0.3.13', behind: false, line: null }, null, undefined]) assert.deepEqual(attention.cliCopyRows(c), []);
+});
+
 test('update rows are identified by their version', () => {
   const [staged] = attention.updateRows({ available: '0.4.2', phase: { phase: 'waiting_idle', version: '0.4.2' } });
   assert.equal(attention.rowIdent(staged), '0.4.2');
