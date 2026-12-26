@@ -168,6 +168,7 @@ update notices that need the operator:
 | warn | Update staged, waiting for idle (ADR-0006) | **Install now** / **Skip** |
 | warn | Update maturity countdown (ADR-0031) | **Skip** |
 | bad | Rolled back, or the updater's self-check is unproven or refused (#92) | — |
+| warn | CLI copy older than the daemon (ADR-0034): the line the CLI prints, with its command in mono | — |
 
 Each VM's state (`starting` … `stopped`, from the supervisor's fixed set) is one
 quiet `VMs:` line under the attention list, shown beside the peer rows; the
