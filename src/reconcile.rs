@@ -13836,6 +13836,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// A provision that fails after its mint withdraws the registration at once
+    /// (rejifald/faber#163), so no connecting runner hides the job and the
+    /// throttle alone paces the next mint: every cycle finds the job unserved.
+    #[test]
+    fn provisions_that_keep_failing_mint_at_the_throttles_waits() {
+        const CYCLE_MS: u64 = 5_000;
+        let mut m = Metrics::default();
+        let job = 11;
+        let mut minted_at = Vec::new();
+        for cycle in 0..400 {
+            let now = cycle * CYCLE_MS;
+            if m.provision_gate(job, now) != ProvisionGate::BackingOff {
+                m.note_provision_attempt(job, now);
+                minted_at.push(now);
+            }
+        }
+        let waits: Vec<u64> = minted_at.windows(2).map(|w| w[1] - w[0]).collect();
+        // The second grace attempt comes on the very next cycle.
+        assert_eq!(
+            waits[..6],
+            [CYCLE_MS, 30_000, 60_000, 120_000, 240_000, 300_000]
+        );
+        assert!(
+            waits[5..]
+                .iter()
+                .all(|w| *w == PROVISION_BACKOFF_CEILING_MS),
+            "never faster than the ceiling once there: {waits:?}"
+        );
+    }
+
     #[test]
     fn provision_throttle_slow_retries_past_cap() {
         // bug-002 defect B: past the fast-attempt cap the gate must NOT strand the
