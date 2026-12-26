@@ -844,8 +844,11 @@ impl Watch {
             .then_some(StartDecision::Refuse(Reason::NoVerdict))
     }
 
-    /// Decide what to do about this runner, given what was seen of it `now`
-    /// (epoch ms).
+    /// Decide what to do about this runner, given what was seen of it `now`:
+    /// elapsed milliseconds on a monotonic clock, with no fixed origin. A watch
+    /// only ever subtracts one `now` from another, so its caller must count
+    /// every one from the same origin, and never pass the time of day, which
+    /// can step.
     pub fn step(
         &mut self,
         now: u64,
