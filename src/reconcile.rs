@@ -430,11 +430,13 @@ pub struct Counts {
     /// profile grants one (ADR-0026 §Consequences). Per claim, so a job whose
     /// provisioning is retried counts again.
     pub dind_provided: u64,
-    /// Docker claims started without a daemon because the job did not ask for
-    /// `dind`, whatever its profile grants. Per claim, as above.
+    /// Docker claims started without a daemon: the job did not ask for `dind`, its
+    /// profile denies one, or its repository is not on `[host] dind_repos`. Per
+    /// claim, as above.
     pub dind_withheld: u64,
-    /// Jobs that asked for `dind` on a profile that denies it, and got no
-    /// runner. Per job, not per retry: see `dind_refused` on [`StateView`].
+    /// Jobs that asked for `dind` on a profile that denies it, or from a
+    /// repository not on `[host] dind_repos`, and got no runner. Per job, not per
+    /// retry: see `dind_refused` on [`StateView`].
     pub dind_refused_total: u64,
     /// Jobs that declared a service this host does not provide, and got no
     /// runner (ADR-0046 §2). Per job, not per retry: see `service_refused` on
@@ -727,6 +729,11 @@ const SERVICE_REFUSED_TTL_MS: u64 = 60 * 60 * 1000;
 /// socket does not exist, so the job's first `docker` call fails at once and the
 /// error message carries the path: the path *is* the instruction.
 const NO_DIND_DOCKER_HOST: &str = "unix:///faber-no-dind/add-dind-to-runs-on";
+
+/// The `DOCKER_HOST` of a job whose repository is not on `[host] dind_repos`: the
+/// same missing socket, naming the list, since adding `dind` to its `runs-on`
+/// would not get it a daemon.
+const UNLISTED_DOCKER_HOST: &str = "unix:///faber-no-dind/repo-is-not-in-dind_repos";
 
 #[derive(Default)]
 struct Metrics {
@@ -1824,8 +1831,10 @@ pub struct RefusedJobView {
 
 /// A job that asked for a Docker daemon (`runs-on` includes `dind`) on a profile
 /// that does not grant one, so no runner was minted for it (ADR-0026
-/// §Consequences). Unlike [`RefusedJobView`] this is not a trust verdict: the
-/// fix is the workflow's labels or the profile's `dind` key.
+/// §Consequences), or from a repository not on `[host] dind_repos`. Unlike
+/// [`RefusedJobView`] this is not a trust verdict on the run: the fix is the
+/// workflow's labels, the profile's `dind` key or the list, and `reason` says
+/// which.
 #[derive(Debug, Clone, Serialize)]
 pub struct DindRefusedView {
     pub repo: String,
@@ -1937,10 +1946,10 @@ pub struct StateView {
     /// Refused jobs beyond [`REFUSED_QUEUED_CAP`] that `refused_queued` does not
     /// list: a current count, not a history.
     pub refused_queued_overflow: usize,
-    /// Jobs that asked for `dind` on a profile that does not grant it, oldest
-    /// first (ADR-0026 §Consequences). No runner is minted for them, so like
-    /// `refused_queued` they wait silently on GitHub; entries age out an hour
-    /// after the last refusal.
+    /// Jobs that asked for `dind` on a profile that does not grant it, or from a
+    /// repository not on `[host] dind_repos`, oldest first (ADR-0026
+    /// §Consequences). No runner is minted for them, so like `refused_queued` they
+    /// wait silently on GitHub; entries age out an hour after the last refusal.
     pub dind_refused: Vec<DindRefusedView>,
     /// Jobs that declared a service this host does not provide, oldest first
     /// (ADR-0046 §2). No runner is minted for them; entries age out an hour
@@ -2329,6 +2338,9 @@ impl Orchestrator {
                 warn!("{msg}");
             }
             if let Some(msg) = dind_label_rule_warning(&cfg.profiles, &cfg.host) {
+                warn!("{msg}");
+            }
+            if let Some(msg) = cfg.host.dind_repos_unstated_warning(&cfg.profiles) {
                 warn!("{msg}");
             }
             for u in unqualified_images(&cfg.profiles, &cfg.host, &cfg.autolimit.probe_image) {
@@ -6813,9 +6825,19 @@ fn spawn_provision(
             // changes nothing a runner gets: no `dind` label, no sentinel
             // `DOCKER_HOST`, never a refusal — main before the rule, byte for
             // byte. Only the counters count in both modes.
+            //
+            // `[host] dind_repos` narrows in both modes: a repository not on a
+            // stated list gets no daemon here, whatever its profile grants.
             let label_rule = orch.cfg.host.dind_label_rule().requires_label();
+            let repo_allowed = orch.cfg.host.allows_dind(&repo);
             if let Backend::Docker(dcfg) = &mut backend {
-                match crate::dind::decide(&job_labels, dcfg.dind, label_rule, &profile_name) {
+                match crate::dind::decide(
+                    &job_labels,
+                    dcfg.dind,
+                    label_rule,
+                    repo_allowed,
+                    &profile_name,
+                ) {
                     crate::dind::Decision::Provide => {
                         // The runner carries `dind` too, so GitHub can hand a dind
                         // job only to a runner that has a daemon, and a daemonless
@@ -6830,24 +6852,8 @@ fn spawn_provision(
                         }
                         orch.metrics.lock().await.counts.dind_provided += 1;
                     }
-                    crate::dind::Decision::Withhold if !label_rule => {
-                        // The rule is off, so this is a profile that denies dind:
-                        // it is already `Denied`, and ADR-0013 sends a denied
-                        // runner no `DOCKER_HOST` at all.
-                        orch.metrics.lock().await.counts.dind_withheld += 1;
-                    }
                     crate::dind::Decision::Withhold => {
-                        dcfg.dind = crate::docker::DindGrant::Denied;
-                        // Tell the job why `docker` fails. A unix socket that does
-                        // not exist fails at once, with the path in the message —
-                        // "Cannot connect to the Docker daemon at unix:///faber-no-
-                        // dind/add-dind-to-runs-on" — where a TCP address could
-                        // hang out a connect timeout, which is why ADR-0013 sent
-                        // a denied runner no `DOCKER_HOST` at all. A profile's own
-                        // `DOCKER_HOST` is the operator's and wins.
-                        dcfg.env
-                            .entry("DOCKER_HOST".to_string())
-                            .or_insert_with(|| NO_DIND_DOCKER_HOST.to_string());
+                        withhold_dind(dcfg, label_rule, repo_allowed);
                         orch.metrics.lock().await.counts.dind_withheld += 1;
                     }
                     crate::dind::Decision::Refuse { reason } => {
@@ -7803,6 +7809,35 @@ fn disk_admission_warnings(profiles: &[Profile], host: &HostPolicy) -> Vec<Strin
         ));
     }
     out
+}
+
+/// Take the daemon out of one claim's copy of its profile, and tell the job why
+/// `docker` fails.
+///
+/// The grant always ends [`DindGrant::Denied`](crate::docker::DindGrant::Denied):
+/// what starts a daemon reads only that, and with the label rule off a repository
+/// that is not on `[host] dind_repos` arrives here with its profile still granting.
+///
+/// The job is told through `DOCKER_HOST`. A unix socket that does not exist fails
+/// at once, with the path in the message — "Cannot connect to the Docker daemon at
+/// unix:///faber-no-dind/add-dind-to-runs-on" — where a TCP address could hang out
+/// a connect timeout, which is why ADR-0013 sent a denied runner no `DOCKER_HOST`
+/// at all. That still holds for a profile that denies dind itself while the label
+/// rule is off. A profile's own `DOCKER_HOST` is the operator's and wins.
+fn withhold_dind(dcfg: &mut crate::docker::DockerConfig, label_rule: bool, repo_allowed: bool) {
+    let profile_granted = dcfg.dind.granted();
+    dcfg.dind = crate::docker::DindGrant::Denied;
+    if !label_rule && !profile_granted {
+        return;
+    }
+    let says = if repo_allowed {
+        NO_DIND_DOCKER_HOST
+    } else {
+        UNLISTED_DOCKER_HOST
+    };
+    dcfg.env
+        .entry("DOCKER_HOST".to_string())
+        .or_insert_with(|| says.to_string());
 }
 
 /// The boot warning while `[host] dind_requires_label` is not `true` (ADR-0026
@@ -19275,6 +19310,217 @@ pub(crate) mod tests {
             None,
             "a host without a Docker profile has nothing the setting could change"
         );
+    }
+
+    #[test]
+    fn an_absent_dind_repos_is_warned_about_while_a_profile_grants_dind() {
+        use crate::docker::DindGrant::{Denied, Granted, Unstated};
+        let labels = vec!["faber".to_string(), "docker".to_string()];
+        let docker = |name: &str, grant| {
+            let mut d =
+                crate::docker::DockerConfig::new("ghcr.io/owner/my-runner:latest".to_string());
+            d.dind = grant;
+            Profile {
+                name: name.to_string(),
+                labels: labels.clone(),
+                backend: Backend::Docker(d),
+                policy: TrustPolicy::new([], ["dependabot[bot]".to_string()], labels.clone()),
+            }
+        };
+        let absent = HostPolicy::default();
+        for grant in [Granted, Unstated] {
+            let msg = absent
+                .dind_repos_unstated_warning(&[docker("plain", Denied), docker("builds", grant)])
+                .expect("a granting profile");
+            assert!(msg.starts_with("host.dind_repos is unstated"), "{msg}");
+            assert!(msg.contains("('builds')"), "{msg}");
+            assert!(msg.contains("faber config set host.dind_repos"), "{msg}");
+        }
+        assert_eq!(
+            absent.dind_repos_unstated_warning(&[docker("plain", Denied)]),
+            None
+        );
+        assert_eq!(absent.dind_repos_unstated_warning(&[]), None);
+        for stated in [vec!["owner/demo".to_string()], Vec::new()] {
+            let host = HostPolicy {
+                dind_repos: Some(stated),
+                ..HostPolicy::default()
+            };
+            assert_eq!(
+                host.dind_repos_unstated_warning(&[docker("builds", Granted)]),
+                None
+            );
+        }
+    }
+
+    /// A withheld daemon is always withheld in what starts one, and the job reads
+    /// the reason that applies to it.
+    #[test]
+    fn a_withheld_daemon_is_denied_and_names_its_fix() {
+        use crate::docker::DindGrant::{Denied, Granted, Unstated};
+        // (grant, label rule, repository allowed, DOCKER_HOST)
+        let cases = [
+            // The label rule on, a job that did not ask.
+            (Granted, true, true, Some(NO_DIND_DOCKER_HOST)),
+            (Denied, true, true, Some(NO_DIND_DOCKER_HOST)),
+            (Granted, true, false, Some(UNLISTED_DOCKER_HOST)),
+            (Denied, true, false, Some(UNLISTED_DOCKER_HOST)),
+            // Off: the list, or the profile's own denial, which sends nothing.
+            (Granted, false, false, Some(UNLISTED_DOCKER_HOST)),
+            (Unstated, false, false, Some(UNLISTED_DOCKER_HOST)),
+            (Denied, false, true, None),
+            (Denied, false, false, None),
+        ];
+        for (grant, label_rule, allowed, want) in cases {
+            let what = format!("{grant:?}, rule {label_rule}, allowed {allowed}");
+            let mut d = crate::docker::DockerConfig::new("faber-runner:local".to_string());
+            d.dind = grant;
+            let mut own = d.clone();
+            withhold_dind(&mut d, label_rule, allowed);
+            assert_eq!(d.dind, Denied, "{what}");
+            assert_eq!(d.env.get("DOCKER_HOST").map(String::as_str), want, "{what}");
+            // The operator's own value wins.
+            let theirs = "tcp://10.0.0.5:2376".to_string();
+            own.env.insert("DOCKER_HOST".to_string(), theirs.clone());
+            withhold_dind(&mut own, label_rule, allowed);
+            assert_eq!(
+                (own.dind, &own.env["DOCKER_HOST"]),
+                (Denied, &theirs),
+                "{what}"
+            );
+        }
+    }
+
+    /// `[host] dind_repos` through the real provision task: what each claim is
+    /// counted as, for a listed and an unlisted repository, in both label modes.
+    #[tokio::test]
+    async fn the_claim_task_asks_dind_repos_about_its_own_repository() {
+        #[derive(Debug, PartialEq)]
+        enum Got {
+            Daemon,
+            None,
+            Refused,
+        }
+        // (dind_repos, label rule, the job asks, what "Owner/Demo" gets)
+        let listed = || Some(vec!["owner/demo".to_string()]);
+        let other = || Some(vec!["owner/docs".to_string()]);
+        let cases = [
+            (None, false, false, Got::Daemon),
+            (None, true, true, Got::Daemon),
+            (listed(), false, false, Got::Daemon),
+            (listed(), true, true, Got::Daemon),
+            (listed(), true, false, Got::None),
+            (other(), false, false, Got::None),
+            (other(), false, true, Got::None),
+            (other(), true, false, Got::None),
+            (other(), true, true, Got::Refused),
+            (Some(Vec::new()), false, false, Got::None),
+            (Some(Vec::new()), true, true, Got::Refused),
+        ];
+        for (dind_repos, label_rule, asks, want) in cases {
+            const JOB: u64 = 88;
+            let what = format!("{dind_repos:?}, rule {label_rule}, asks {asks}");
+            let labels = vec!["faber".to_string(), "docker".to_string()];
+            let profile = Profile {
+                name: "linux-docker".to_string(),
+                labels: labels.clone(),
+                // Unstated, which grants.
+                backend: Backend::Docker(crate::docker::DockerConfig::new(
+                    "ghcr.io/owner/my-runner:latest".to_string(),
+                )),
+                policy: TrustPolicy::new([], ["dependabot[bot]".to_string()], labels.clone()),
+            };
+            let (orch, _tmp) = test_orch_full(
+                vec![profile],
+                // Nothing listens there: no case gets as far as GitHub.
+                Github::at("http://127.0.0.1:9".to_string()),
+                HostPolicy {
+                    dind_requires_label: Some(label_rule),
+                    dind_repos,
+                    ..HostPolicy::default()
+                },
+            );
+            // Held, so a claim that would run parks before it registers anything.
+            orch.limiter.set_vm_total_for_test(20_480);
+            orch.limiter.hold("test".to_string(), now_ms());
+            let waiting = Arc::new(std::sync::Mutex::new(Parking::default()));
+            let (cancel, _) = watch::channel(false);
+            orch.inflight.lock().await.insert(
+                JOB,
+                Claim {
+                    repo: "Owner/Demo".to_string(),
+                    profile: "linux-docker".to_string(),
+                    pr: None,
+                    branch: None,
+                    workflow: None,
+                    job_name: "build".to_string(),
+                    event: "push".to_string(),
+                    started_ms: now_ms(),
+                    step: Arc::new(std::sync::Mutex::new(None)),
+                    occupant: Arc::default(),
+                    started: Arc::new(AtomicBool::new(false)),
+                    cancel: cancel.clone(),
+                    admitted: Arc::new(AtomicBool::new(false)),
+                    containerized: true,
+                    runner_name: Arc::new(std::sync::Mutex::new(None)),
+                    own_mint: true,
+                    image: Arc::new(std::sync::Mutex::new(None)),
+                    waiting: waiting.clone(),
+                    frozen: Arc::new(std::sync::Mutex::new(None)),
+                    job_over: Arc::new(AtomicBool::new(false)),
+                    footprint: Arc::default(),
+                },
+            );
+            let mut job_labels = labels;
+            if asks {
+                job_labels.push("dind".to_string());
+            }
+            let task = spawn_provision(
+                orch.clone(),
+                "Owner/Demo".to_string(),
+                ProvisionIntent {
+                    job_id: JOB,
+                    profile_idx: 0,
+                    job_name: "build".to_string(),
+                    workflow_id: 900,
+                    workflow_name: None,
+                    run_id: 900,
+                    head_sha: String::new(),
+                    content_ref: String::new(),
+                    pr: None,
+                    run_created_at: None,
+                    attempt: 1,
+                    private: true,
+                    job_labels,
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while waiting.lock().unwrap().waiting().is_none() && !task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // Reclaimed while parked: it ends with nothing started.
+                cancel.send_replace(true);
+                task.await.expect("provision task");
+            })
+            .await
+            .expect("the claim parks or is refused, then ends");
+
+            let m = orch.metrics.lock().await;
+            let c = &m.counts;
+            let got = match (c.dind_provided, c.dind_withheld, c.dind_refused_total) {
+                (1, 0, 0) => Got::Daemon,
+                (0, 1, 0) => Got::None,
+                (0, 0, 1) => Got::Refused,
+                other => panic!("{what}: {other:?}"),
+            };
+            assert_eq!(got, want, "{what}");
+            if want == Got::Refused {
+                assert!(
+                    m.dind_refused[&JOB].reason.contains("[host] dind_repos"),
+                    "{what}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

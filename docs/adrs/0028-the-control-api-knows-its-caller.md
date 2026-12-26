@@ -126,7 +126,11 @@ audit log. The paths:
 
 The list also covers what runs beside a Docker daemon (#220): a profile's
 `image` or `dind_image` while it has Docker access, and `[runner_image]
-dockerfile` while variants are built. While any profile has `drop_grants`,
+dockerfile` while variants are built. A `dind_image` other than faber's own
+also widens on a Docker profile without Docker access, a new one included,
+because it takes effect when dind is granted; unsetting it there stays one
+call. A grant of dind, on an existing or a new profile, names such an image
+in its sentence. While any profile has `drop_grants`,
 every routing change widens (#221): a rename, a removal, a reorder, a relabel
 or a new profile can move that profile's jobs where fewer grants are dropped.
 `sudo faber config apply` sends the digest of the config its dry run judged

@@ -834,6 +834,15 @@ async fn cli() -> anyhow::Result<()> {
                     text,
                 });
             }
+            // ADR-0013's 2026-12-25 amendment: any repository can have a daemon
+            // while the list is absent. The orchestrator logs it at every boot;
+            // this keeps it on the dashboard.
+            if let Some(text) = cfg.host.dind_repos_unstated_warning(&cfg.profiles) {
+                notices.push(faber::reconcile::Notice {
+                    kind: "dind_repos_unstated".to_string(),
+                    text,
+                });
+            }
             // Warned, never refused: only a save that sets such a topic is.
             if let Some(problem) = faber::config::topic_problem(&boot.topic) {
                 tracing::warn!("{problem}");

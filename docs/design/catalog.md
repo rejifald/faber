@@ -65,7 +65,7 @@ How many stories show each entry. Counted per story file.
 | EmptyProfiles | Blocks | 2 |
 | FacetList | Blocks | 4 |
 | FactList | Blocks | 3 |
-| FieldRow | Blocks | 20 |
+| FieldRow | Blocks | 21 |
 | FoldToggle | Blocks | 8 |
 | GateRow | Blocks | 5 |
 | GaugeBar | Blocks | 9 |
@@ -1010,7 +1010,7 @@ One field of the Settings form: its label and hint, a `live` or `restart` tag (o
 - **Use when:** every field of a SectionSpec or a profile, rendered from its FieldSpec. Never one hard-coded per key.
 - **States:** default, changed, invalid, live, restart
 - **Source:** `src/blocks/FieldRow.tsx`
-- **Stories:** 20
+- **Stories:** 21
 
 | Prop | Type | Description |
 | --- | --- | --- |

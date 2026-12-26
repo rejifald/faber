@@ -148,6 +148,13 @@
 //! # that grants one (ADR-0026). Absent is "unstated": every job on a granting
 //! # profile gets a daemon, as before, warned at boot. The cut sets it true.
 //! # dind_requires_label = true
+//! # The repositories whose jobs may get a Docker daemon, on a profile that grants
+//! # one. A job with one is root on the Docker engine every repository's jobs
+//! # share, so list only those you trust with all of them. owner/repo,
+//! # case-insensitive, no wildcards. It only narrows: `dind = false` still denies.
+//! # Absent is "unstated": every repository, as before, warned at boot. An empty
+//! # list is refused: set `dind = false` on the profiles instead.
+//! # dind_repos = ["owner/demo"]
 //! # Show a neutral dashboard row when a faster way to run jobs exists on this
 //! # host and is off (a git mirror, say), with what the step it shortens costs
 //! # here. A hint changes nothing faber does. false = no hints.
@@ -2976,6 +2983,24 @@ pub struct HostPolicy {
     /// holding unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dind_requires_label: Option<bool>,
+    /// The repositories whose jobs may get a Docker daemon, on a profile that
+    /// grants one (ADR-0013, amended 2026-12-25). Exact `owner/repo` entries,
+    /// matched through [`HostPolicy::allows_dind`]; no wildcards.
+    ///
+    /// A job with a daemon is root on the one Docker engine every repository's
+    /// jobs share, and a profile serves any watched repository whose job carries
+    /// its labels. The list says which of them may have that. It only narrows: a
+    /// profile with `dind = false` still grants nothing, and
+    /// [`HostPolicy::dind_requires_label`] still applies to a listed repository.
+    ///
+    /// Absent is *unstated* (AGENTS.md): every repository may, as before the key
+    /// existed, warned at every boot and shown on the dashboard
+    /// ([`HostPolicy::dind_repos_unstated_warning`]). Empty is no repository at
+    /// all: a daemon that boots on it withholds every daemon, while
+    /// [`FileConfig::validate`] refuses it where a human is looking. Applied on
+    /// restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dind_repos: Option<Vec<String>>,
     /// Show speed-up hints on the dashboard: a faster way to run jobs that this
     /// host has and leaves off, with what the step it shortens costs here (ADR
     /// faber-says-when-a-faster-way-to-run-jobs-is-off). On by default, and safe
@@ -3026,6 +3051,7 @@ impl Default for HostPolicy {
             prevent_sleep: None,
             prevent_sleep_while_busy: None,
             dind_requires_label: None,
+            dind_repos: None,
             speed_hints: default_true(),
         }
     }
@@ -3085,6 +3111,41 @@ impl HostPolicy {
     /// [`HostPolicy::dind_requires_label`] resolved into its three states.
     pub fn dind_label_rule(&self) -> DindLabelRule {
         DindLabelRule::from_key(self.dind_requires_label)
+    }
+
+    /// Whether `[host] dind_repos` lets `repo`'s jobs have a Docker daemon. Absent
+    /// lets every repository; set, only those listed, compared trimmed and ASCII
+    /// case-insensitively, as GitHub compares repository names. Whether the job
+    /// gets one is still the profile's and the label rule's to say
+    /// ([`crate::dind::decide`]).
+    pub fn allows_dind(&self, repo: &str) -> bool {
+        self.dind_repos
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|r| same_repo(r, repo)))
+    }
+
+    /// The boot warning and dashboard notice while `[host] dind_repos` is absent
+    /// and one of `profiles` grants dind, stated or not. `None` otherwise: with no
+    /// grant there is nothing the list could narrow.
+    pub fn dind_repos_unstated_warning(&self, profiles: &[Profile]) -> Option<String> {
+        if self.dind_repos.is_some() {
+            return None;
+        }
+        let granting: Vec<String> = profiles
+            .iter()
+            .filter(|p| matches!(&p.backend, Backend::Docker(d) if d.dind.granted()))
+            .map(|p| format!("'{}'", p.name))
+            .collect();
+        (!granting.is_empty()).then(|| {
+            format!(
+                "host.dind_repos is unstated: a job of any repository can get a Docker daemon \
+                 on a profile that grants one ({}), and a job with a daemon is root on the \
+                 Docker engine every repository's jobs share. Name the repositories that need \
+                 one (`faber config set host.dind_repos owner/repo`), or set `dind = false` on \
+                 those profiles",
+                granting.join(", ")
+            )
+        })
     }
 
     /// Whether a machine hold admits light extras beside its one job
@@ -3219,6 +3280,26 @@ pub fn resolve_sleep_policy(
         (None, Some(true)) => Ok(SleepPolicy::WhileBusy),
         (None, Some(false) | None) => Ok(SleepPolicy::Off),
     }
+}
+
+/// Whether two `owner/repo` entries name the same repository: trimmed, and
+/// without regard to ASCII case, as GitHub compares them.
+pub(crate) fn same_repo(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// An error for each entry of the repository list at `key` that is not written
+/// `owner/repo`.
+fn repo_list_errors(key: &str, list: &[String]) -> Vec<String> {
+    list.iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.trim()
+                .split_once('/')
+                .is_none_or(|(o, r)| o.is_empty() || r.is_empty() || r.contains('/'))
+        })
+        .map(|(i, _)| format!("{key}[{i}] must be written owner/repo"))
+        .collect()
 }
 
 /// `[host] dind_requires_label`, resolved (ADR-0026 § Consequences).
@@ -4028,15 +4109,12 @@ impl FileConfig {
         if !(a.escalation_frac > 0.0 && a.escalation_frac <= 1.0) {
             errs.push("autolimit.escalation_frac must be between 0 and 1".into());
         }
-        for (i, p) in a.priority_repos.iter().enumerate() {
-            let p = p.trim();
-            if p.split_once('/')
-                .is_none_or(|(o, r)| o.is_empty() || r.is_empty() || r.contains('/'))
-            {
-                errs.push(format!(
-                    "autolimit.priority_repos[{i}] must be written owner/repo"
-                ));
-            }
+        errs.extend(repo_list_errors(
+            "autolimit.priority_repos",
+            &a.priority_repos,
+        ));
+        if let Some(repos) = &self.host.dind_repos {
+            errs.extend(repo_list_errors("host.dind_repos", repos));
         }
         if a.probe_image.trim().is_empty() {
             errs.push("autolimit.probe_image must not be empty".into());
@@ -4149,6 +4227,16 @@ impl FileConfig {
             resolve_sleep_policy(self.host.prevent_sleep, self.host.prevent_sleep_while_busy)
         {
             errs.push(e);
+        }
+        // Policy, not structure: a daemon that boots on an empty list starts, and
+        // gives no job a Docker daemon.
+        if self.host.dind_repos.as_ref().is_some_and(Vec::is_empty) {
+            errs.push(
+                "host.dind_repos is empty, so no repository may have a Docker daemon: to say \
+                 that, set `dind = false` on the docker profiles; otherwise list the \
+                 repositories, or leave the key out"
+                    .into(),
+            );
         }
         // Policy, not structure: a name outside this set still starts (boot
         // only warns, `check-config --for-update` never asks), but a save or a
@@ -4580,13 +4668,17 @@ impl FileConfig {
                         // those whose runs-on includes `dind`; off or unstated,
                         // every job on the profile, as before the rule existed.
                         let label_rule = self.host.dind_label_rule().requires_label();
-                        let which_jobs = if label_rule {
+                        let mut which_jobs = if label_rule {
                             "jobs whose runs-on includes `dind` get one, its other jobs none \
                              (ADR-0026)"
                         } else {
                             "every job on it gets one ([host] dind_requires_label is not \
                              true, ADR-0026)"
-                        };
+                        }
+                        .to_string();
+                        if self.host.dind_repos.is_some() {
+                            which_jobs.push_str(", only for the repositories on [host] dind_repos");
+                        }
                         cfg.dind = match p.dind {
                             Some(true) => {
                                 // Once per boot: which jobs the grant reaches is a
@@ -8879,6 +8971,71 @@ allowed_events = ["pull_request_target"]"#,
         assert!(
             toml::from_str::<RepoConfig>("[autolimit]\npriority_repos = [\"acme/app\"]").is_err()
         );
+    }
+
+    #[test]
+    fn dind_repos_absent_allows_every_repository_and_stays_absent() {
+        let absent = with_host("");
+        assert_eq!(absent.host.dind_repos, None);
+        assert!(absent.host.allows_dind("owner/demo"));
+        let text = absent.to_toml().unwrap();
+        assert!(!text.contains("dind_repos"), "{text}");
+        // The settings form posts JSON: absent stays absent there too, and so
+        // does the `null` that `faber config unset` writes.
+        let mut json = serde_json::to_value(&absent).unwrap();
+        assert!(json["host"].get("dind_repos").is_none(), "{json}");
+        json["host"]["dind_repos"] = serde_json::Value::Null;
+        let back: FileConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.host.dind_repos, None);
+    }
+
+    #[test]
+    fn dind_repos_lists_exact_repositories_case_insensitively() {
+        let c = with_host(r#"dind_repos = ["owner/demo", " Owner/Docs "]"#);
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        for (repo, want) in [
+            ("owner/demo", true),
+            ("Owner/DEMO", true),
+            ("owner/docs", true),
+            ("owner/demo2", false),
+            ("owner/dem", false),
+            ("other/demo", false),
+            ("demo", false),
+        ] {
+            assert_eq!(c.host.allows_dind(repo), want, "{repo}");
+        }
+        let reread: FileConfig = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(reread.host.dind_repos, c.host.dind_repos);
+        // No wildcards: a star is a name nothing has.
+        let star = with_host(r#"dind_repos = ["owner/*"]"#);
+        assert!(!star.host.allows_dind("owner/demo"));
+        // A repo never says it for itself.
+        assert!(toml::from_str::<RepoConfig>(r#"dind_repos = ["owner/demo"]"#).is_err());
+    }
+
+    #[test]
+    fn an_empty_dind_repos_allows_nobody_and_is_refused_as_policy() {
+        let empty = with_host("dind_repos = []");
+        assert_eq!(empty.host.dind_repos, Some(Vec::new()));
+        assert!(!empty.host.allows_dind("owner/demo"));
+        // Never what keeps an unattended update back, or a daemon from booting.
+        assert!(empty.validate_structural().is_empty());
+        let errs = empty.validate();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("host.dind_repos is empty"), "{errs:?}");
+        assert!(errs[0].contains("`dind = false`"), "{errs:?}");
+        assert!(errs[0].contains("leave the key out"), "{errs:?}");
+    }
+
+    #[test]
+    fn a_malformed_dind_repos_entry_is_refused_by_index() {
+        let bad = with_host(r#"dind_repos = ["owner/demo", "demo", "owner/", "a/b/c", ""]"#);
+        assert_eq!(
+            bad.validate(),
+            [1, 2, 3, 4].map(|i| format!("host.dind_repos[{i}] must be written owner/repo"))
+        );
+        // It matches nothing, and the well-formed one still does.
+        assert!(bad.host.allows_dind("owner/demo") && !bad.host.allows_dind("demo/x"));
     }
 
     #[test]
