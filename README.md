@@ -116,6 +116,15 @@ After that, faber runs in the background under its own hidden user accounts (not
 yours), starts when the Mac starts, and doesn't need you logged in. The menu-bar app
 comes with it.
 
+[`install.sh`](install.sh) runs all of step 1 for you, with a few more checks:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | bash
+```
+
+A script piped from `main` is only as trustworthy as `main` is at that moment. The
+[install guide](guide/install.md#or-let-the-script-do-both-steps) says what it checks.
+
 ### 2. Connect it to GitHub
 
 ```bash
