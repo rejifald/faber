@@ -64,10 +64,11 @@ function reserveRow(b: Budget, now: number): AttentionRow | null {
 
 /**
  * A retirement's identity (ADR-0064 § 2), shared with the dashboard's row for the same profile so a
- * dismissal holds on both: its profile and cutoff, and whether it is urgent, so turning urgent shows it again.
+ * dismissal holds on both: its profile and cutoff, and whether it is urgent or unconfirmed, so turning
+ * urgent or being confirmed shows it again.
  */
 export const retireIdent = (r: NonNullable<DaemonState['runner_retirements']>[number]) =>
-  `${r.profile}@${r.cutoff ?? ''}${r.urgent ? ':urgent' : ''}`;
+  `${r.profile}@${r.cutoff ?? ''}${r.urgent ? ':urgent' : r.unconfirmed ? ':unconfirmed' : ''}`;
 
 // Keyed by its first profile, like the dashboard's row for it.
 function retirementRow(list: NonNullable<DaemonState['runner_retirements']>, sev: Severity): AttentionRow {

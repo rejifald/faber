@@ -168,15 +168,16 @@ pub fn parse_deprecation(msg: &str) -> Option<Deprecation> {
     })
 }
 
-/// The deprecation among a job's annotation messages, if any. Should a job ever
-/// carry two, the earlier cutoff is the one that matters. One already past is left
-/// out: the job that carries it just ran on that runner.
-pub fn find_deprecation(messages: &[&str], now_ms: u64) -> Option<Deprecation> {
+/// Every deprecation among a job's annotation messages. All are kept: a job can
+/// write a note of its own beside GitHub's, so which one counts is for
+/// [`Retirements::observed`] to say. One already past is left out: the job that
+/// carries it just ran on that runner.
+pub fn find_deprecation(messages: &[&str], now_ms: u64) -> Vec<Deprecation> {
     messages
         .iter()
         .filter_map(|m| parse_deprecation(m))
         .filter(|d| days_remaining(d.cutoff, now_ms) >= 0)
-        .min_by_key(|d| d.cutoff)
+        .collect()
 }
 
 /// Whole days from today (UTC) to the cutoff: `0` on the cutoff day itself,
@@ -388,6 +389,10 @@ impl Retirements {
 
     /// Record what one job's annotations said about `profile`'s runner.
     ///
+    /// `found` holds every deprecation the job carried. If one is the standing
+    /// warning's, the job agrees with it, whatever else it says; otherwise the
+    /// earliest cutoff counts.
+    ///
     /// `ran` is whether the job reported any step. Only a job that ran can clear
     /// a warning: a runner that died before its first step leaves no annotations
     /// at all, and that silence says nothing about its version.
@@ -396,7 +401,7 @@ impl Retirements {
         profile: &str,
         repo: &str,
         job_id: u64,
-        found: Option<Deprecation>,
+        found: impl IntoIterator<Item = Deprecation>,
         ran: bool,
         now_ms: u64,
     ) -> Change {
@@ -405,7 +410,11 @@ impl Retirements {
         note_repo(&mut e.repos, repo);
         // An annotation read for free counts as this profile's sample.
         e.last_sample_ms = Some(now_ms);
-        match found {
+        let standing = e.warning.as_ref().map(|w| &w.deprecation);
+        let said = found
+            .into_iter()
+            .min_by_key(|d| (Some(d) != standing, d.cutoff));
+        match said {
             Some(d) => {
                 e.runner_version = Some(d.version.clone());
                 let new = e.warning.as_ref().is_none_or(|w| w.deprecation != d);
@@ -603,12 +612,12 @@ mod tests {
             &["Process completed with exit code 1.", later, ANN],
             at("2026-09-01T00:00:00Z"),
         );
-        assert_eq!(found.unwrap().cutoff, SEPT_24);
-        assert_eq!(
-            find_deprecation(&["Process completed with exit code 1."], 0),
-            None
-        );
-        assert_eq!(find_deprecation(&[], 0), None);
+        assert_eq!(found.len(), 2);
+        let mut r = Retirements::default();
+        r.observed("docker", REPO, 1, found, true, 1_000);
+        assert_eq!(r.warnings()[0].1.deprecation.cutoff, SEPT_24);
+        assert!(find_deprecation(&["Process completed with exit code 1."], 0).is_empty());
+        assert!(find_deprecation(&[], 0).is_empty());
     }
 
     // --- days and wording ------------------------------------------------------
@@ -674,8 +683,11 @@ mod tests {
 
     #[test]
     fn a_cutoff_already_past_is_not_believed() {
-        assert!(find_deprecation(&[ANN], at("2026-09-24T23:00:00Z")).is_some());
-        assert_eq!(find_deprecation(&[ANN], at("2026-09-25T00:00:00Z")), None);
+        assert_eq!(
+            find_deprecation(&[ANN], at("2026-09-24T23:00:00Z")),
+            [dep()]
+        );
+        assert!(find_deprecation(&[ANN], at("2026-09-25T00:00:00Z")).is_empty());
     }
 
     /// On a profile two repos share, one repo's word is not enough to turn a
@@ -708,6 +720,48 @@ mod tests {
         assert_eq!(r.log_due(now + every).len(), 1, "urgent is logged at once");
         // Confirmed, it stands past its date.
         assert_eq!(r.warnings().len(), 1);
+    }
+
+    /// A note a job writes itself, dated earlier than GitHub's.
+    fn earlier() -> Deprecation {
+        parse_deprecation(
+            "Runner Version 2.335.1 will no longer be able to run jobs on September 23, 2026.",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_extra_earlier_note_does_not_unconfirm_a_warning() {
+        let now = at("2026-09-22T10:00:00Z");
+        let mut r = Retirements::default();
+        r.observed("docker", "owner/other", 1, Some(dep()), true, now);
+        r.observed("docker", REPO, 2, Some(dep()), true, now);
+        r.observed("docker", REPO, 3, [earlier(), dep()], true, now);
+        let w = &r.warnings()[0].1;
+        assert_eq!(w.deprecation, dep());
+        assert!(w.urgent(now));
+    }
+
+    #[test]
+    fn an_extra_earlier_note_does_not_stop_two_repos_agreeing() {
+        let now = at("2026-09-22T10:00:00Z");
+        let mut r = Retirements::default();
+        r.finished("docker", cand(1));
+        r.finished(
+            "docker",
+            Candidate {
+                repo: "owner/other".into(),
+                ..cand(2)
+            },
+        );
+        r.observed("docker", REPO, 1, [earlier(), dep()], true, now);
+        assert_eq!(r.warnings()[0].1.deprecation, earlier());
+        r.observed("docker", "owner/other", 2, Some(dep()), true, now);
+        assert!(r.warnings()[0].1.unconfirmed);
+        r.observed("docker", REPO, 3, [earlier(), dep()], true, now);
+        let w = &r.warnings()[0].1;
+        assert_eq!(w.deprecation, dep());
+        assert!(!w.unconfirmed);
     }
 
     #[test]

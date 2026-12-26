@@ -763,6 +763,14 @@ test('a retirement only one repo reports is a "may" that never blocks', () => {
   assert.equal(row.parts[0].strong, 'Runner may be retiring: linux');
 });
 
+test('a retirement that is confirmed has another identity than the unconfirmed one', () => {
+  const ident = (unconfirmed) => {
+    const r = { profile: 'linux', days_remaining: 10, urgent: false, unconfirmed, cutoff: '2026-12-01' };
+    return attention.rowIdent(attention.daemonRows({ runner_retirements: [r] }, fx.NOW)[0]);
+  };
+  assert.notEqual(ident(true), ident(false));
+});
+
 test('an expiring token is one dismissable warn row; no other credential state adds one', () => {
   const rows = (credential) => attention.daemonRows({ credential }, fx.NOW).filter((r) => r.key === 'credential-expiring');
   const reason = 'Expires in 5 days, on 2026-10-23.';

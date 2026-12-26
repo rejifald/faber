@@ -167,6 +167,14 @@ test('every encroach line is shown, not the first alone', () => {
   ]);
 });
 
+test('a confirmed retirement has another identity than the unconfirmed one', () => {
+  const ident = (unconfirmed) =>
+    run(with_({ runner_retirements: [{ profile: 'linux', days_remaining: 10, urgent: false, unconfirmed, cutoff: '2026-12-01' }] })).find(
+      (a) => a.key === 'retire:linux',
+    ).ident;
+  assert.notEqual(ident(true), ident(false));
+});
+
 test('every retiring profile is listed, with the daemon\'s own message', () => {
   const s = with_({
     runner_retirements: [
