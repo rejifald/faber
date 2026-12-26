@@ -306,6 +306,7 @@ const fn f(key: &'static str, label: &'static str, kind: &'static str) -> FieldS
 const DAEMON_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         hint: Some("The GitHub repo topic that opts a repo into faber."),
+        sudo: Some("sudo faber config set topic <topic>"),
         ..f("topic", "Topic", "text")
     },
     FieldSpec {
