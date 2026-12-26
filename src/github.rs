@@ -91,6 +91,30 @@ pub enum GithubError {
     Refused(String),
 }
 
+/// The body of `resp`, refused once it is over `max` bytes: at once when the
+/// declared length says so, and otherwise by counting the bytes as they arrive.
+/// Nothing decompresses on faber's client, and `chunk` yields what is kept in
+/// memory either way. `what` names the body in the error.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    what: &str,
+    max: usize,
+) -> Result<Vec<u8>, GithubError> {
+    let too_large =
+        || GithubError::Unexpected(format!("{what} is larger than the {max} bytes faber reads"));
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > max - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Refuse a runner request whose repo is not `owner/repo`, or whose runner name
 /// (when there is one) is not faber's own `faber-{job_id}-{ts}`.
 ///
@@ -2200,13 +2224,20 @@ impl Github {
         owner: &str,
         topic: &str,
     ) -> Result<Vec<String>, GithubError> {
+        // Both are text in the `q` parameter, so neither may end it or add one.
+        // The topic keeps a literal `+`: a host may already run on one with a
+        // qualifier written into it (`faber+archived:false`), and encoding it
+        // would leave that host discovering nothing after an update. A save can
+        // no longer set such a topic.
+        let owner_q = escape_ref(owner);
+        let topic_q = escape_ref(topic).replace("%2B", "+");
         let mut out: Vec<String> = Vec::new();
         let mut total = None;
         for n in 1..=SEARCH_PAGES {
             let page: SearchPage = self
                 .get(
                     &format!(
-                        "search/repositories?q=user:{owner}+topic:{topic}\
+                        "search/repositories?q=user:{owner_q}+topic:{topic_q}\
                          &per_page={SEARCH_PAGE_SIZE}&page={n}"
                     ),
                     None,
@@ -2881,14 +2912,16 @@ impl Github {
     /// envelope: the contents API only inlines (base64) files up to 1 MB and
     /// returns `encoding: "none"` with an empty body above that, so a large
     /// monorepo lockfile would read as unreadable. The raw type streams the file
-    /// directly for any size up to 100 MB. Not ETag-cached (drift checks are
-    /// infrequent and the raw body isn't a JSON envelope), so it always reflects
-    /// the ref's current bytes.
+    /// directly for any size up to 100 MB. The file is the repo's to write and
+    /// the body is held in memory, so one over `max_bytes` is an error. Not
+    /// ETag-cached (drift checks are infrequent and the raw body isn't a JSON
+    /// envelope), so it always reflects the ref's current bytes.
     pub async fn get_file_at_ref(
         &self,
         owner_repo: &str,
         path: &str,
         at: &str,
+        max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, GithubError> {
         let base_url = contents_url(&self.base, owner_repo, path);
         // Build the request directly (not via `request`, which pins the JSON
@@ -2923,7 +2956,7 @@ impl Github {
             });
         }
         self.observe(scope, status.as_u16(), false, "");
-        Ok(Some(resp.bytes().await?.to_vec()))
+        Ok(Some(read_capped(resp, path, max_bytes).await?))
     }
 
     /// Post a commit status on `sha`. Drift detection uses this to surface a
@@ -3909,6 +3942,38 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
+    /// Whatever the owner and topic hold, the search has one `q`, and they stay
+    /// inside it. A `+` in the topic is sent as it is, so a qualifier already
+    /// written into a config keeps working.
+    #[tokio::test]
+    async fn the_topic_search_sends_the_topic_as_text() {
+        let (addr, seen) = spawn_scripted_api(vec![(200, search_body(0, false, 0..0))]).await;
+        let gh = Github::at(format!("http://{addr}"));
+        gh.repos_with_topic("own&er", "x&q=user:other+y#z %20")
+            .await
+            .expect("answer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /search/repositories?q=user:own%26er\
+                 +topic:x%26q%3Duser%3Aother+y%23z%20%2520&per_page=100&page=1"
+            ]
+        );
+
+        let (addr, seen) = spawn_scripted_api(vec![(200, search_body(0, false, 0..0))]).await;
+        let gh = Github::at(format!("http://{addr}"));
+        gh.repos_with_topic("owner", "faber+archived:false")
+            .await
+            .expect("answer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /search/repositories?q=user:owner\
+                 +topic:faber+archived%3Afalse&per_page=100&page=1"
+            ]
+        );
+    }
+
     /// A whole answer comes back whole, one page or several.
     #[tokio::test]
     async fn the_topic_search_returns_a_complete_answer() {
@@ -4262,6 +4327,39 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// A repo file is the repo's to write and is held in memory, so one over
+    /// the caller's limit is refused: by its declared length, and by count when
+    /// none is declared.
+    #[tokio::test]
+    async fn get_file_at_ref_refuses_a_file_over_the_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn answering(response: &'static str) -> Github {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    read_request_head(&mut sock).await;
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+            Github::at(base)
+        }
+
+        const DECLARED: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678";
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n";
+        for response in [DECLARED, CHUNKED] {
+            let gh = answering(response).await;
+            let at_limit = gh.get_file_at_ref("owner/demo", "f", "main", 8).await;
+            assert_eq!(at_limit.unwrap().as_deref(), Some(&b"12345678"[..]));
+            let over = gh.get_file_at_ref("owner/demo", "f", "main", 7).await;
+            assert!(matches!(over, Err(GithubError::Unexpected(_))), "{over:?}");
+        }
     }
 
     /// The updater's client never sends a credential (ADR-0027): not a token

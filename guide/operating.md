@@ -112,7 +112,10 @@ on_bypass = "record"
   log and on the dashboard. `"enforce"` also acts on a bypass whose code may be hostile,
   which is any but an event this Mac merely chose not to run: it kills that runner,
   deletes the repo's build cache, and holds the repo, so faber starts no runner for it
-  until you run `sudo faber repo-hold clear owner/demo`.
+  until you run `sudo faber repo-hold clear owner/demo`. It also starts no runner that a
+  refused job waiting in the same repo could be given, until that job leaves the queue.
+  That includes a job faber wouldn't pick up itself, because it asks for only some of a
+  profile's labels.
 
 Only your own config can say any of this. A repo's own `.faber/config.toml` is reachable
 from a pull request, so it can never name a gate key, and a test pins that. The boundary
@@ -182,6 +185,42 @@ Labels can require, never exclude. GitHub may hand a runner that has a daemon to
 sibling job of the same repo that never asked for one, as long as the runner's labels
 cover it. Treat every job of a repo with a dind job as one that can reach the daemon. See
 [ADR-0013's amendment](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-10-17-a-job-asks-for-the-daemon-with-dind).
+
+### Name the repositories that may have one
+
+A profile serves every repo you watch whose jobs carry its labels. So by default, once a
+profile grants dind, a job of any of them can get a daemon. `[host] dind_repos` says
+which repos may:
+
+```toml
+[host]
+dind_repos = ["owner/demo"]   # owner/repo, any letter case, no wildcards
+```
+
+- **It only narrows.** A listed repo still needs a profile that grants dind, and the
+  `dind` label when `dind_requires_label` is on.
+- **A job of any other repo gets no daemon.** With the label rule on, one that asks for
+  `dind` gets no runner and is listed under `dind_refused` in `/api/state`. Any other runs
+  without a daemon, and its first `docker` call fails with
+  `unix:///faber-no-dind/repo-is-not-in-dind_repos` in the error.
+- **Left out, every repo may,** as before the key existed. While a profile grants dind,
+  every boot and the dashboard say so.
+- **An empty list is refused** by `faber check-config` and the Settings page. To let no
+  repo have a daemon, set `dind = false` on the profiles.
+- **Adding a repo to the list, or removing the key, widens trust,** so it takes `sudo`.
+  Writing the list for the first time, or taking a repo out, doesn't.
+
+The list says who gets a daemon, not what they can do with it. All Docker jobs share one
+Linux VM, so a job of a listed repo can still reach every other repo's jobs there. List
+only repos you trust with all of them.
+
+The list applies on restart, to runners started after it; a job already running keeps its
+daemon. It doesn't clean up either: what an earlier dind job may have left on the engine
+stays there, even after you take dind away from everyone. Only a fresh engine is rid of
+it, which on a Mac is a fresh Linux VM disk. The old disk may hold the only copy of your
+runner image, so have the image again before you delete it. Rebuild it if you can: a copy
+taken off that engine is only as trustworthy as the engine was. See
+[ADR-0013's amendment](../docs/adrs/0013-docker-in-docker-is-a-grant-not-a-default.md#amendment-2026-12-25-the-operator-names-the-repositories-that-may-have-a-daemon).
 
 ### The mirrors stay off beside dind
 
@@ -288,6 +327,33 @@ To move a workflow in `owner/demo` off dind:
 A Mac without `[services.*]` provisions exactly as before, and a job that keeps its
 `services:` block and its `dind` label keeps working. See
 [ADR-0046](../docs/adrs/0046-jobs-declare-services-and-faber-runs-them-without-dind.md).
+
+## Tie a runner to its run
+
+GitHub gives a runner any queued job of the repo whose labels it carries, so a runner
+faber started for one pull request can end up running another's job. To keep a run's
+runners for that run, add one label to `runs-on`:
+
+```yaml
+runs-on: [faber, docker, "faber.run-${{ github.run_id }}"]
+```
+
+faber registers the runner with the label, and GitHub then gives it no job that carries
+another run's. It works on Docker and macOS VM profiles, and there is nothing to turn on.
+A label that names another run, or has no proper run id, gets no runner, and the log
+says why.
+
+- **Every job must carry it.** The pin holds only once every job of the repo on that
+  profile has the label. Until then a job without it can still take a run's runner, and
+  the run's own job then waits until that job is done.
+- **Update every host first.** Every host that serves the repo must run a faber release
+  with this label before a workflow uses it. An older host starts no runner that such a
+  job can use.
+- **`run` is taken.** A service of your own can't be named `run`: `faber.run` is always
+  read as this label.
+
+Jobs of the same run can still swap runners. See
+[ADR-0070](../docs/adrs/0070-a-repo-orders-its-own-jobs-and-a-run-s-runner-serves-only-that-run.md).
 
 ## VM jobs and the LAN
 
@@ -500,13 +566,14 @@ group setup puts you in (from your next login), but you change it through faber:
   when faber would refuse it. Without `--config` it checks this Mac's own file.
 
 The Settings page and `faber config` judge a change before they write it. A routine
-change, or one that narrows something, works as you. One that widens trust takes
-`sudo`: granting dind, widening `[gate]` or the actor lists, changing a Docker
-profile's image or backend or adding one, adding a service or changing its image,
-switching a mirror on (`git_mirror`, a profile's `mirror`, `[mirror]` and its tables),
-changing `[autolimit] probe_image`, letting faber pull unqualified image names, turning
-updates on, pinning them or shortening their wait, and taking an entry out of
-`drop_grants`, among others. The dashboard can't make such a
+change, or one that narrows something, works as you. One that widens trust takes `sudo`:
+changing the discovery `topic`, granting dind, adding a repo to `[host] dind_repos`,
+widening `[gate]` or the actor lists, changing a Docker profile's image or backend or
+adding one, adding a service or changing its image, switching a mirror on (`git_mirror`,
+a profile's `mirror`, `[mirror]` and its tables), changing `[autolimit] probe_image`,
+letting faber pull unqualified image names, turning updates on, pinning them or
+shortening their wait, and taking an entry out of `drop_grants`, among others. The
+dashboard can't make such a
 change: it refuses with the exact `sudo faber config …` command to run instead. Every
 widening, made or refused, leaves a `control` line in the audit log.
 
@@ -587,7 +654,7 @@ enforces it stops the job, and writes that.
 Some keys tighten what faber does, and a release must not tighten a Mac that didn't ask.
 Those have a third state, *unstated*: left out, faber behaves as it did before the key
 existed, warns at every boot, and shows the key as unstated. A profile's `dind`,
-`[host] dind_requires_label`, `keep_memory_gib`, `keep_cpus` and
+`[host] dind_requires_label`, `dind_repos`, `keep_memory_gib`, `keep_cpus` and
 `disk_admission_floor_gib`, and `[autolimit] cpu` work this way. Say what you mean.
 
 ### Leave the Mac its share

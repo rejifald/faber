@@ -477,6 +477,18 @@ export function updateRows(u: UpdateView | undefined): AttentionRow[] {
   return rows;
 }
 
+/**
+ * ADR-0034: the CLI copy is older than the daemon until the operator promotes it. The words are the
+ * line every CLI command prints, its backticked command set in mono.
+ */
+export function cliCopyRows(c: DaemonState['cli_copy']): AttentionRow[] {
+  if (!c?.line) return [];
+  const [head, ...rest] = c.line.split(': ');
+  const tail = `: ${rest.join(': ')}`.split('`').map((t, i): Part => (i % 2 ? { mono: t } : t));
+  // The whole line is the identity: with digits masked, a dismissal would hide every later gap.
+  return [{ key: 'cli-copy', sev: 'warn', icon: 'alert', ident: c.line, parts: [{ strong: head }, ...tail.filter(Boolean)] }];
+}
+
 /** The app's own update (ADR-0034): it installs itself, so these only report. */
 export function appUpdateRows(a: AppUpdate | null | undefined): AttentionRow[] {
   const rows: AttentionRow[] = [];

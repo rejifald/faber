@@ -114,8 +114,21 @@ function control(p: FieldRowProps): ReactNode {
   }
   switch (field.kind) {
     case 'csv':
-    case 'lines':
-      return <ListField field={field} items={strings(value)} loaded={strings(loaded)} onChange={onChange} profile={profile} />;
+    case 'lines': {
+      // An absent optional list is not an empty one: its hint says what "not set" means. Taking
+      // back the first item added to it leaves it absent.
+      const unset = field.optional && loaded == null;
+      return (
+        <ListField
+          field={field}
+          items={strings(value)}
+          loaded={strings(loaded)}
+          onChange={(items) => onChange(unset && items.length === 0 ? loaded : items)}
+          profile={profile}
+          empty={unset ? 'Not set.' : undefined}
+        />
+      );
+    }
     case 'map':
       return <MapField field={field} entries={record(value)} loaded={record(loaded)} onChange={onChange} profile={profile} />;
     case 'bool':
