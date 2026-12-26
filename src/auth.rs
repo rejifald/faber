@@ -183,11 +183,7 @@ async fn daemon_topic(port: u16) -> Option<String> {
     let state = api_state(port).await?;
     state["topic"]
         .as_str()
-        .filter(|t| {
-            (1..=50).contains(&t.len())
-                && t.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+        .filter(|t| crate::config::topic_ok(t))
         .map(str::to_string)
 }
 

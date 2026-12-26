@@ -192,7 +192,13 @@ framework.
     directory, which `_faber_vm` cannot enter (ADR-0025, amended 2026-10-18).
   - The golden image belongs to root.
   - `_faber_vm` can read both and write neither, so a VM escape, which lands in
-    `_faber_vm`, cannot alter them.
+    `_faber_vm`, cannot alter them once they are installed.
+  - *Amended 2026-12-25:* a golden image is not covered while it is being built.
+    `sudo faber golden build` runs its VM as `_faber_vm`, in a bundle that account
+    owns, and root installs the result. Code already running as `_faber_vm` during
+    a build could change what later macOS jobs start from. See
+    [ADR-0049](0049-faber-builds-the-golden-image-and-runs-only-a-verified-one.md)
+    §2, *What the build trusts*.
 
 **The wall is built in, not configured.** The launcher builds exactly these
 devices and refuses to start a VM with any other:
@@ -352,7 +358,11 @@ never define one (ADR-0025).
 - **A destination is a CIDR with a port and protocol, never a hostname.** pf
   matches addresses, and a name that resolves somewhere else tomorrow would
   quietly widen the wall. A tailnet host is granted by its `100.x` address.
-- **A grant names a profile,** and only that profile's jobs get it.
+- **A grant names a profile, and reaches every VM of that profile's kind.** *Corrected
+  2026-12-25;* this said that only the named profile's jobs get it. Every macOS VM slot
+  can run every `macos-vm` profile, and all Docker jobs share one VM, so a grant to one
+  profile opens the destination to all profiles of its kind. `sudo faber grant add`
+  names the others it reaches.
   `config.toml` may drop a profile's grant, but never add one.
 - **The same file holds `[dns] resolvers`,** the one place the default pair can
   be changed.
@@ -361,8 +371,9 @@ never define one (ADR-0025).
   jobs reach today, so it relies on the hard-cut exception that ADR-0027 records:
   every host is upgraded by hand. ADR-0013's shape, in which an absent key
   grants, does not apply here.
-- **For macOS jobs, a grant can follow a profile,** since each macOS VM has its
-  own address.
+- **For macOS jobs, a grant could follow a profile,** since each macOS VM has its
+  own address. It does not today: that takes slots set aside per profile, and there
+  are two at most. *(Corrected 2026-12-25.)*
 - **For Docker jobs, it covers the whole Linux VM,** because pf sees a single
   address for all of them.
 

@@ -130,6 +130,13 @@ built**, `org.faber.kind=image` or `org.faber.kind=git-mirror`, on faber's own
 judgement, because it can rebuild it from nothing it does not own (ADR-0008,
 ADR-0035).
 
+The build cache is bounded, not kept: faber deletes entries inside a cache volume under
+the operator's own limits (ADR-0055), and removes a whole one only when it carries
+`org.faber.kind=cache`, nothing mounts it, and its entries stay out of faber's reach
+while a limit or the disk floor asks for the space (ADR-0024's 2026-12-25 addendum). A
+job starts an empty cache cold (ADR-0005), so nothing in it is an only copy. A cache
+volume without that label is never removed.
+
 There used to be a second route, the operator's declared-recreatable compose projects
 and volumes ([ADR-0016](docs/adrs/0016-reclamation-is-delegated-not-inferred.md)).
 Those lived in Docker Desktop, which ADR-0026 took out of faber's hands, so

@@ -11,8 +11,7 @@ owner: rejifald
 ## Status
 
 **Amended 2026-12-14 by
-[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**
-(proposed). ADR-0028's phase 2 is withdrawn, so replacing the token keeps needing `sudo`;
+[ADR-0072](0072-maintenance-is-a-button-where-the-operator-suffices-and-a-tracked-command-where-root-is-needed.md)**. ADR-0028's phase 2 is withdrawn, so replacing the token keeps needing `sudo`;
 the tray app gets no Touch ID path for it.
 
 **Amended 2026-10-09 by
@@ -262,6 +261,15 @@ draft proposed a `require_topic` key. The owner dropped it: the token's
 repository list is already the explicit grant, and the topic is a second opt-in
 that belongs to the repository's own admins. Turning it off would remove a
 defence and save only clicks. A real need comes back as an ADR of its own.
+
+Which topic it is can be set (note, 2026-12-25). Changing it changes which
+repositories are served, so it takes `sudo`
+([ADR-0028](0028-the-control-api-knows-its-caller.md)). A change has to meet
+GitHub's topic grammar: 1 to 50 lowercase letters, digits and hyphens. A host that
+already runs on another value keeps it; boot and `check-config` warn. The search
+percent-encodes the topic except a literal `+`, so it cannot add a parameter to
+the request. A qualifier an existing host wrote into it with `+` keeps working,
+and a save can no longer set one.
 
 faber flags two mismatches:
 

@@ -522,6 +522,8 @@ dependencies = [
  "axum",
  "base64",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",

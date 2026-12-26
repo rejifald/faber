@@ -88,7 +88,7 @@ the running container at the next janitor pass.
 
 | | |
 |---|---|
-| Container | `faber-mirror`, labelled `org.faber.owned=true` and `org.faber.kind=mirror`, `--restart unless-stopped`, `--memory 256m`, on the default bridge for its own upstream traffic |
+| Container | `faber-mirror`, labelled `org.faber.owned=true` and `org.faber.kind=mirror`, `--restart unless-stopped`, `--memory 384m`, on the default bridge for its own upstream traffic |
 | Cache | the named volume `faber-mirror-cache`, same labels, mounted at `/cache` |
 | Port | 7470, inside the container only. Nothing is published to the host |
 | Health | `GET /healthz` answers `{"version", "status": "ok" \| "passing_through", "reason"?}`. faber reads it every 15 s with `docker exec faber-mirror faber-mirror health`, so it needs no published port |
@@ -261,7 +261,9 @@ the token as a label, so a rotated token replaces it at the next janitor pass.
 Mounted read-only is not the same as out of reach: the volume is on the engine
 that runs jobs, which is why LFS is off beside dind. When it goes off, the next
 pass replaces the container with one that has no credential, and faber deletes
-`faber-mirror-auth` by its label.
+`faber-mirror-auth` by its label. With the mirror's image missing there is nothing
+to replace it with, so faber only removes it, and the jobs still on it lose the
+mirror.
 
 ### What to expect: the counters
 
@@ -394,8 +396,9 @@ seconds after a replace, is counted as `(unattributed)`.
    service's memory, for 5 minutes, and served stale when the registry fails
    (a `5xx` or no answer; a `404` is passed on). Each version's `dist.tarball`
    on the registry is rewritten to point at the mirror. A packument over 16 MiB
-   (a few full packuments of very prolific packages) is passed through as the
-   registry sent it.
+   (a few full packuments of very prolific packages), or one the mirror has no
+   memory free to hold just then, is passed through as the registry sent it,
+   its links unrewritten.
 4. **Passing through**: with `fill = "off"`, an unwritable store, or the host's
    disk low (as for LFS), a tarball miss is streamed without being kept. When the
    mirror knows its hash it still checks it on the way, holding the last chunk
