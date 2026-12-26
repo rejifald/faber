@@ -358,7 +358,11 @@ never define one (ADR-0025).
 - **A destination is a CIDR with a port and protocol, never a hostname.** pf
   matches addresses, and a name that resolves somewhere else tomorrow would
   quietly widen the wall. A tailnet host is granted by its `100.x` address.
-- **A grant names a profile,** and only that profile's jobs get it.
+- **A grant names a profile, and reaches every VM of that profile's kind.** *Corrected
+  2026-12-25;* this said that only the named profile's jobs get it. Every macOS VM slot
+  can run every `macos-vm` profile, and all Docker jobs share one VM, so a grant to one
+  profile opens the destination to all profiles of its kind. `sudo faber grant add`
+  names the others it reaches.
   `config.toml` may drop a profile's grant, but never add one.
 - **The same file holds `[dns] resolvers`,** the one place the default pair can
   be changed.
@@ -367,8 +371,9 @@ never define one (ADR-0025).
   jobs reach today, so it relies on the hard-cut exception that ADR-0027 records:
   every host is upgraded by hand. ADR-0013's shape, in which an absent key
   grants, does not apply here.
-- **For macOS jobs, a grant can follow a profile,** since each macOS VM has its
-  own address.
+- **For macOS jobs, a grant could follow a profile,** since each macOS VM has its
+  own address. It does not today: that takes slots set aside per profile, and there
+  are two at most. *(Corrected 2026-12-25.)*
 - **For Docker jobs, it covers the whole Linux VM,** because pf sees a single
   address for all of them.
 

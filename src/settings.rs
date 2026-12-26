@@ -1083,7 +1083,8 @@ const PROFILE_FIELDS: &[FieldSpec] = &[
         hint: Some(
             "Grants this profile's jobs must not have, comma-separated, each ADDRESS/PREFIX \
              PORT/PROTO (10.0.0.5/32 5432/tcp). It only narrows what root granted with `sudo \
-             faber grant add`; nothing here can open anything. Applied at the next `sudo faber \
+             faber grant add`; nothing here can open anything. A grant another profile of the \
+             same backend keeps stays open to this one too. Applied at the next `sudo faber \
              grant` change, or at once with `sudo faber grant apply` (ADR-0026).",
         ),
         ..f("drop_grants", "Dropped grants", "csv")
