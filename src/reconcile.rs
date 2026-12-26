@@ -2231,6 +2231,9 @@ pub struct Orchestrator {
     /// Repos whose cache volume an enforced trust bypass condemned, still to be
     /// deleted once nothing mounts it (ADR-0030).
     cache_purges: std::sync::Mutex<BTreeSet<String>>,
+    /// Whether claims with dind wait for a copy of faber's GitHub token to leave
+    /// the Docker engine. Open unless boot armed it.
+    token_hold: Arc<crate::mirror_beside_dind::Hold>,
     /// Enforced trust bypasses whose runner faber failed to kill, by runner name,
     /// tried again every cycle until the runner is gone (ADR-0059 §4). A runner
     /// whose kill failed is still executing a job the gate refuses.
@@ -2555,6 +2558,7 @@ impl Orchestrator {
             minted: std::sync::Mutex::new(HashMap::new()),
             repo_holds: std::sync::Mutex::new(repo_holds),
             cache_purges: std::sync::Mutex::new(cache_purges),
+            token_hold: Arc::default(),
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
@@ -2741,6 +2745,12 @@ impl Orchestrator {
     /// The autolimiter, for the web layer (tuning, pinning, snapshot).
     pub fn limiter(&self) -> &Arc<Limiter> {
         &self.limiter
+    }
+
+    /// What holds claims with dind while a copy of faber's GitHub token is on
+    /// the Docker engine, for boot to arm and the cleanup to open.
+    pub fn token_hold(&self) -> &Arc<crate::mirror_beside_dind::Hold> {
+        &self.token_hold
     }
 
     /// faber's GitHub client: the pull-through mirror's LFS adapter fetches
@@ -7180,6 +7190,13 @@ fn spawn_provision(
             // begins.
             footprint.lock().unwrap().prepared_ms = Some(now_ms());
             waiting.lock().unwrap().set_claim(&repo, reservation.mib);
+            // A job with dind is root on the engine, so it does not start while a
+            // copy of faber's GitHub token is there. Once, and ahead of the loop:
+            // the hold never closes again, and the wait spends no reservation.
+            if dind && !orch.await_token_gone(&mut cancel, &waiting).await {
+                orch.release_claim(job_id).await;
+                return;
+            }
             let guard = loop {
                 if !orch
                     .await_repo_clear(&repo, &labels, &mut cancel, &waiting)
@@ -11167,6 +11184,33 @@ impl Orchestrator {
                 biased;
                 _ = wait_cancelled(cancel) => return false,
                 _ = tokio::time::sleep(REPO_BLOCK_POLL) => {}
+            }
+        }
+    }
+
+    /// Park until no copy of faber's GitHub token is left on the Docker engine
+    /// ([`crate::mirror_beside_dind::Hold`]), saying why through `waiting`.
+    /// `false` means the claim was reclaimed while it waited, or that nothing will
+    /// look again (`run --once`), so waiting would never end.
+    async fn await_token_gone(
+        &self,
+        cancel: &mut watch::Receiver<bool>,
+        waiting: &std::sync::Mutex<Parking>,
+    ) -> bool {
+        let mut hold = self.token_hold.watch();
+        loop {
+            let held = hold.borrow_and_update().clone();
+            let Some(held) = held else {
+                return true;
+            };
+            publish_wait(waiting, WaitView::new("credential", held.why()));
+            if matches!(held, crate::mirror_beside_dind::Held::GaveUp(_)) {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => return false,
+                _ = hold.changed() => {}
             }
         }
     }
@@ -16362,6 +16406,7 @@ pub(crate) mod tests {
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
+            token_hold: Arc::default(),
             profile_images: std::sync::Mutex::new(profile_images),
             retirements: std::sync::Mutex::new(Retirements::default()),
             verdicts_running: Arc::new(AtomicBool::new(false)),
@@ -20015,6 +20060,157 @@ pub(crate) mod tests {
             None,
             "an admitted claim waits on nothing"
         );
+    }
+
+    // --- no dind beside a copy of faber's token --------------------------------
+
+    /// A provision task for one docker job, on a host whose engine has yet to say
+    /// whether it holds a copy of faber's token. Returns the parking cell, the
+    /// claim's cancel, the task and the registrations GitHub saw.
+    #[allow(clippy::type_complexity)]
+    async fn provision_beside_a_token(
+        dind: crate::docker::DindGrant,
+    ) -> (
+        Arc<Orchestrator>,
+        TempDir,
+        Arc<std::sync::Mutex<Parking>>,
+        watch::Sender<bool>,
+        JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<JitRequest>>>,
+    ) {
+        const JOB: u64 = 67;
+        let admitted = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(std::sync::Mutex::new(None));
+        let (base, requests) = spawn_jit_api(admitted.clone(), published.clone()).await;
+        let mut profile = docker_profile("linux-docker", "ghcr.io/owner/my-runner:latest");
+        if let Backend::Docker(d) = &mut profile.backend {
+            d.dind = dind;
+        }
+        let labels = profile.labels.clone();
+        let (orch, tmp) = test_orch_on(vec![profile], Github::at(base));
+        orch.limiter.set_vm_total_for_test(20_480); // room to spare
+        orch.token_hold().arm();
+        let waiting = Arc::new(std::sync::Mutex::new(Parking::default()));
+        let (cancel, _) = watch::channel(false);
+        orch.inflight.lock().await.insert(
+            JOB,
+            Claim {
+                repo: "owner/demo".to_string(),
+                profile: "linux-docker".to_string(),
+                pr: None,
+                branch: None,
+                workflow: None,
+                job_name: "build".to_string(),
+                event: "push".to_string(),
+                started_ms: now_ms(),
+                step: Arc::new(std::sync::Mutex::new(None)),
+                occupant: Arc::default(),
+                started: Arc::new(AtomicBool::new(false)),
+                cancel: cancel.clone(),
+                admitted: admitted.clone(),
+                containerized: true,
+                runner_name: published.clone(),
+                own_mint: true,
+                image: Arc::new(std::sync::Mutex::new(None)),
+                waiting: waiting.clone(),
+                frozen: Arc::new(std::sync::Mutex::new(None)),
+                job_over: Arc::new(AtomicBool::new(false)),
+                footprint: Arc::default(),
+            },
+        );
+        let task = spawn_provision(
+            orch.clone(),
+            "owner/demo".to_string(),
+            ProvisionIntent {
+                job_id: JOB,
+                profile_idx: 0,
+                job_name: "build".to_string(),
+                workflow_id: 900,
+                workflow_name: None,
+                run_id: 900,
+                head_sha: String::new(),
+                content_ref: String::new(),
+                pr: None,
+                run_created_at: None,
+                attempt: 1,
+                private: true,
+                job_labels: labels,
+            },
+        );
+        (orch, tmp, waiting, cancel, task, requests)
+    }
+
+    async fn parked_at(waiting: &std::sync::Mutex<Parking>) -> WaitView {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = waiting.lock().unwrap().waiting();
+                if let Some(w) = now {
+                    return w;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claim says why it waits")
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_dind_waits_until_the_token_is_off_the_engine() {
+        // An unstated `dind` grants, and so waits as a stated one does.
+        let (orch, _tmp, waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Unstated).await;
+        let why = parked_at(&waiting).await;
+        assert_eq!(why.gate, "credential");
+        assert!(why.detail.contains("GitHub token"), "{}", why.detail);
+        assert!(requests.lock().unwrap().is_empty(), "nothing registers");
+
+        orch.token_hold().open();
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the claim runs on to its registration by itself")
+            .expect("provision task");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_dind_never_waits_for_the_token() {
+        let (_orch, _tmp, _waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Denied).await;
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("it runs on to its registration")
+            .expect("provision task");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_dind_is_released_once_nothing_will_look_again() {
+        // `run --once` waits for its claims, so one that parked for good would
+        // hang it.
+        let (orch, _tmp, waiting, _cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Granted).await;
+        parked_at(&waiting).await;
+        orch.token_hold().give_up();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("it does not park for good")
+            .expect("provision task");
+        assert!(orch.inflight.lock().await.is_empty());
+        assert!(requests.lock().unwrap().is_empty(), "nothing registers");
+    }
+
+    #[tokio::test]
+    async fn a_claim_reclaimed_while_the_token_is_there_is_released() {
+        let (orch, _tmp, waiting, cancel, task, requests) =
+            provision_beside_a_token(crate::docker::DindGrant::Granted).await;
+        parked_at(&waiting).await;
+        cancel.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the reclaimed claim stops waiting")
+            .expect("provision task");
+        assert!(orch.inflight.lock().await.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     // --- the waste check, through the real provision task (ADR-0063 §4) ------

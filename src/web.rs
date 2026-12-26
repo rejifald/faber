@@ -277,6 +277,13 @@ async fn with_update(w: &Web) -> StateView {
             text,
         });
     }
+    // Live too: gone once no copy of faber's token is left beside dind.
+    if let Some(text) = w.orch.token_hold().notice() {
+        view.notices.push(Notice {
+            kind: crate::mirror_beside_dind::HELD_NOTICE_KIND.to_string(),
+            text,
+        });
+    }
     view.trust_changes = w.trust_changes.list();
     view.attention = w.attention.view();
     // The figures come from the whole audit log, so a state read never waits on
@@ -1912,6 +1919,17 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, "linux_vm_waiting");
         web.orch.limiter().set_linux_vm_waiting(None);
+        assert!(with_update(&web).await.notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_still_beside_dind_is_a_live_notice() {
+        let (web, _tmp) = test_web();
+        web.orch.token_hold().find("faber-mirror-auth");
+        let notices = with_update(&web).await.notices;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, "token_beside_dind");
+        web.orch.token_hold().open();
         assert!(with_update(&web).await.notices.is_empty());
     }
 
