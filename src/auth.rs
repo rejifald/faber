@@ -177,14 +177,20 @@ pub async fn link(opts: LinkOpts) -> Result<()> {
     Ok(())
 }
 
-/// The repository topic the running daemon discovers by, if one answers with
+/// The repository topic the running daemon discovers by, if its state holds
 /// a topic GitHub would accept: up to 50 lowercase letters, digits and hyphens.
-async fn daemon_topic(port: u16) -> Option<String> {
-    let state = api_state(port).await?;
+fn topic_of(state: &serde_json::Value) -> Option<String> {
     state["topic"]
         .as_str()
         .filter(|t| crate::config::topic_ok(t))
         .map(str::to_string)
+}
+
+/// Whether the running daemon runs public repositories (`[gate]
+/// allow_public_repos`), from its state. `None` when the state doesn't say, as
+/// from an older daemon or one in standby: unknown is never reported as off.
+fn public_repos_allowed(state: &serde_json::Value) -> Option<bool> {
+    state["gate"]["allow_public_repos"].as_bool()
 }
 
 /// The owner the running daemon reports, if one answers and knows it.
@@ -276,13 +282,21 @@ async fn set_unix(opts: SetOpts) -> Result<()> {
         credential::date_of(expires_at_ms)
     );
 
-    // The topic comes from the running daemon, never from config.toml: root
-    // does not read a file faber's own accounts can write. It only labels the
-    // report below, so any failure falls back to the default.
-    let topic = daemon_topic(opts.port)
-        .await
+    // The topic and the public-repos setting come from the running daemon, never
+    // from config.toml: root does not read a file faber's own accounts can write.
+    // They only word the report below, so without an answer the topic falls back
+    // to the default and the setting is reported as unknown.
+    let state = api_state(opts.port).await;
+    let topic = state
+        .as_ref()
+        .and_then(topic_of)
         .unwrap_or_else(|| crate::config::DEFAULT_TOPIC.to_string());
-    cancellable(report_repos(&gh, &login, &topic), "nothing was stored").await;
+    let public_repos = state.as_ref().and_then(public_repos_allowed);
+    cancellable(
+        report_repos(&gh, &login, &topic, public_repos),
+        "nothing was stored",
+    )
+    .await;
 
     let layout = crate::platform::system();
     let faber = crate::setup::fsx::Account {
@@ -513,7 +527,7 @@ struct Reach {
 /// stands in for write, which cannot be probed without side effects), and
 /// flag ADR-0027's two mismatches. Warns, never refuses: the grant is the
 /// operator's to make.
-async fn report_repos(gh: &Github, login: &str, topic: &str) {
+async fn report_repos(gh: &Github, login: &str, topic: &str, public_repos: Option<bool>) {
     let granted: Vec<GrantedRepo> = match gh.granted_repos().await {
         Ok(repos) => repos,
         Err(e) => {
@@ -557,12 +571,19 @@ async fn report_repos(gh: &Github, login: &str, topic: &str) {
     };
     print!(
         "{}",
-        crate::term::sanitize(&reach_text(&reach, &opted, login, topic))
+        crate::term::sanitize(&reach_text(&reach, &opted, login, topic, public_repos))
     );
 }
 
-/// The table and the mismatches `auth set` prints.
-fn reach_text(reach: &[Reach], opted: &[String], login: &str, topic: &str) -> String {
+/// The table and the mismatches `auth set` prints. `public_repos` is
+/// [`public_repos_allowed`]'s answer, `None` when no daemon gave one.
+fn reach_text(
+    reach: &[Reach],
+    opted: &[String],
+    login: &str,
+    topic: &str,
+    public_repos: Option<bool>,
+) -> String {
     let yes = |b: bool| if b { "yes" } else { "NO" };
     let mut out = String::new();
     if reach.is_empty() {
@@ -613,11 +634,33 @@ fn reach_text(reach: &[Reach], opted: &[String], login: &str, topic: &str) -> St
     }
     for r in reach.iter().filter(|r| !r.private && r.opted_in) {
         out.push_str(&format!(
-            "  public: {}. faber never runs a public repository's jobs.\n",
-            r.repo
+            "  public: {}. {}\n",
+            r.repo,
+            public_text(public_repos)
         ));
     }
     out
+}
+
+/// What this host does with a public repository's jobs (ADR-0059 §7), by what
+/// the running daemon says of `[gate] allow_public_repos`.
+fn public_text(allowed: Option<bool>) -> &'static str {
+    match allowed {
+        Some(true) => {
+            "This host is set to run public repositories, at your own risk. That is supported \
+             only while the repository's pull requests are off, or limited to collaborators. \
+             faber refuses code by anyone who isn't its owner, an organization member or a \
+             collaborator: before it starts a runner, and again at job start for Docker jobs."
+        }
+        Some(false) => {
+            "This host doesn't run it: it refuses public repositories unless [gate] \
+             allow_public_repos is on."
+        }
+        None => {
+            "Unknown whether this host runs it: no running daemon said whether [gate] \
+             allow_public_repos is on."
+        }
+    }
 }
 
 /// Keep the store out of Time Machine (macOS): `tmutil addexclusion` marks the
@@ -855,7 +898,7 @@ mod tests {
             "owner/no-pulls".to_string(),
             "owner/missing".to_string(),
         ];
-        let text = reach_text(&reach, &opted, "owner", "faber");
+        let text = reach_text(&reach, &opted, "owner", "faber", None);
         // ADR-0059: the box the gate's read of a pull request's author needs.
         assert!(
             text.contains("lacks Pull requests: read: owner/no-pulls."),
@@ -878,10 +921,93 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("WARNING"), "{text}");
-        let empty = reach_text(&[], &[], "owner", "faber");
+        let empty = reach_text(&[], &[], "owner", "faber", None);
         assert!(
             empty.contains("WARNING: this token reaches none"),
             "{empty}"
         );
+    }
+
+    #[test]
+    fn a_public_repo_is_reported_by_what_the_host_is_set_to() {
+        // ADR-0059 §7: on, off, and no answer are three different reports.
+        let repo = |name: &str, opted_in: bool, private: bool| Reach {
+            repo: name.into(),
+            administer: true,
+            pulls: true,
+            opted_in,
+            private,
+        };
+        let reach = [
+            repo("owner/open", true, false),
+            repo("owner/also-open", true, false),
+            repo("owner/not-opted-in", false, false),
+            repo("owner/closed", true, true),
+        ];
+        let opted = ["owner/open", "owner/also-open", "owner/closed"].map(String::from);
+        let lines = |allowed: Option<bool>| -> Vec<String> {
+            reach_text(&reach, &opted, "owner", "faber", allowed)
+                .lines()
+                .filter(|l| l.starts_with("  public: "))
+                .map(String::from)
+                .collect()
+        };
+        for (allowed, said) in [
+            (
+                Some(true),
+                "set to run public repositories, at your own risk",
+            ),
+            (Some(false), "This host doesn't run it"),
+            (None, "Unknown whether this host runs it"),
+        ] {
+            let lines = lines(allowed);
+            assert_eq!(lines.len(), 2, "{allowed:?}: {lines:?}");
+            assert!(lines[0].starts_with("  public: owner/open. "), "{lines:?}");
+            assert!(
+                lines[1].starts_with("  public: owner/also-open. "),
+                "{lines:?}"
+            );
+            assert!(lines.iter().all(|l| l.contains(said)), "{lines:?}");
+            assert_eq!(
+                lines[0].contains("at your own risk"),
+                allowed == Some(true),
+                "{lines:?}"
+            );
+        }
+        let on = &lines(Some(true))[0];
+        assert!(
+            on.contains("pull requests are off, or limited to collaborators"),
+            "{on}"
+        );
+        assert!(
+            on.contains("before it starts a runner, and again at job start for Docker jobs"),
+            "{on}"
+        );
+    }
+
+    #[test]
+    fn a_state_that_does_not_say_leaves_public_repos_unknown() {
+        use serde_json::json;
+        let read = |state| public_repos_allowed(&state);
+        assert_eq!(
+            read(json!({"gate": {"allow_public_repos": true}})),
+            Some(true)
+        );
+        assert_eq!(
+            read(json!({"gate": {"allow_public_repos": false}})),
+            Some(false)
+        );
+        // No gate (an older daemon, or one in standby), no key, a wrong type.
+        for state in [
+            json!({}),
+            json!(null),
+            json!({"gate": null}),
+            json!({"gate": {}}),
+            json!({"gate": {"allow_public_repos": null}}),
+            json!({"gate": {"allow_public_repos": "false"}}),
+            json!({"gate": {"allow_public_repos": 0}}),
+        ] {
+            assert_eq!(read(state.clone()), None, "{state}");
+        }
     }
 }

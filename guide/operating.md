@@ -59,10 +59,10 @@ Two layers keep other people's code off the machine, and they are not equal:
    requests from people you haven't listed, and Dependabot to GitHub's runners. This is
    the control you rely on. Never point a workflow that can run a stranger's code at
    faber's labels.
-2. **faber's gate, before it starts a runner.** It refuses public repos, trigger events
-   outside an allow-list, fork pull requests, and code written by anyone who is not the
-   repo's owner, a member of its organization or a collaborator. When it can't tell, it
-   refuses.
+2. **faber's gate, before it starts a runner.** It refuses public repos (unless you allow
+   them), trigger events outside an allow-list, fork pull requests, and code written by
+   anyone who is not the repo's owner, a member of its organization or a collaborator.
+   When it can't tell, it refuses.
 
 The gate is the second layer because of how GitHub hands out work. A runner faber starts
 for one job can be given any other queued job of the same repo that its labels cover,
@@ -94,9 +94,14 @@ on_bypass = "record"
   and `workflow_run` are outside it. `faber check-config` and the Settings page refuse
   an event outside the ceiling, and so catch a typo that would otherwise quietly stop a
   whole trigger. A daemon that starts on such a file ignores the event and warns.
-- **Public repos are opt-in.** Turning `allow_public_repos` on weakens nothing else:
-  fork pull requests are still refused, and the ceiling stays the ceiling. But anyone can
-  then queue jobs against a repo faber watches.
+- **Public repos are opt-in, at your own risk.** `allow_public_repos = true` is supported
+  only on a public repo whose pull requests are off, or limited to collaborators: GitHub
+  has a setting for each. The backstop is that faber refuses code by anyone who isn't the
+  repo's owner, an organization member or a collaborator, in a pull request (fork or not)
+  or a merge-queue run that carries one. It refuses before it starts a runner, and again
+  at job start for Docker jobs. It can't see a workflow that fetches an outsider's code
+  under an event it admits. It warns at every boot, on the dashboard and in the menu-bar
+  popover while the setting is on.
 - **There is no `allow_fork_prs`.** Writing it is an error, and faber won't start on the
   file. While job code can reach a privileged Docker daemon (next section), running a
   stranger's pull request would hand out root on faber's Linux VM, and that is not a
@@ -744,7 +749,9 @@ The menu-bar app and the CLI copy follow on their own terms
 - **The app updates itself,** as you. Once the daemon has installed a release and passed
   its boot check, the app fetches that same version, checks it the same way, waits its
   own maturity time (24 hours by default), and swaps itself once its popover has been
-  closed for a moment. If the new app doesn't come up, it puts the old one back.
+  closed for a moment. That time counts from the later of the release's publication and
+  when the app itself first saw it published: it asks GitHub once, when the daemon first
+  names the release. If the new app doesn't come up, it puts the old one back.
 - **The CLI copy, `/usr/local/bin/faber`, is root's,** and root never runs a file
   faber's own accounts can write, so nothing updates it behind your back. While the
   daemon is newer, every `faber` command prints one line saying so.

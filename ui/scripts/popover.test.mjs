@@ -796,6 +796,16 @@ test('an expiring token is one dismissable warn row; no other credential state a
   assert.equal(attention.daemonRows(fx.tokenExpiring.state, fx.NOW).filter((r) => r.key === 'credential-expiring').length, 1);
 });
 
+test('public repos allowed is one dismissable warn row, exactly while the gate says so (ADR-0059 § 7)', () => {
+  const rows = (gate) => attention.daemonRows({ gate }, fx.NOW).filter((r) => r.key === 'gate-public');
+  const [row, ...rest] = rows({ allow_public_repos: true });
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.match(attention.plainText(row.parts), /^Public repos allowed — at your own risk\..*pull requests off, or limited to collaborators/);
+  for (const gate of [{ allow_public_repos: false }, { allow_public_repos: 'true' }, {}, null, undefined]) assert.deepEqual(rows(gate), [], JSON.stringify(gate));
+});
+
 test('a dismissal follows the row identity: moving figures keep it hidden, new words show it', () => {
   const row = (cores) => ({ key: 'warning:cpu:x', sev: 'warn', icon: 'alert', parts: [`x wants ${cores} cores, held at 4`] });
   assert.equal(attention.rowIdent(row('6')), 'x wants # cores, held at #');
@@ -825,6 +835,22 @@ test('update rows are identified by their version', () => {
   const [wait] = attention.updateRows({ available: '0.4.3', install_in_secs: 600 });
   assert.equal(attention.rowIdent(wait), '0.4.3');
   assert.equal(attention.appUpdateRows({ updated_to: '0.4.1' })[0].ident, '0.4.1');
+});
+
+test('a dismissed "Update waits differ" stays hidden until either wait changes (ADR-0034)', () => {
+  const rows = (app, daemon) =>
+    attention.appUpdateRows({
+      floor_warning: `App update wait is ${app} h but the daemon's is ${daemon} h`,
+      floor_secs: app * 3600,
+      daemon_maturity_secs: daemon * 3600,
+    });
+  const [row] = rows(24, 12);
+  const att = { dismissed: [{ key: row.key, ident: attention.rowIdent(row), at_ms: 0 }] };
+  const isDismissed = (app, daemon) => attention.splitDismissed(rows(app, daemon), att).dismissed.length === 1;
+  assert.ok(attention.canDismiss(row));
+  assert.equal(isDismissed(24, 12), true);
+  assert.equal(isDismissed(24, 1), false, 'the daemon’s wait dropped');
+  assert.equal(isDismissed(48, 12), false, 'the app’s wait changed');
 });
 
 test('acknowledged trust changes fold into one quiet row; a newer one keeps Acknowledge up to the newest', () => {

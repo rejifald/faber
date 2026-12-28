@@ -2247,6 +2247,9 @@ pub struct Orchestrator {
     /// the name each registered with GitHub. Written at mint and adoption; a
     /// watch leaves once its container is gone or its job was allowed.
     job_starts: std::sync::Mutex<HashMap<String, crate::job_start::Watch>>,
+    /// Where the time the job-start watches are stepped with is counted from
+    /// ([`Orchestrator::job_start_now`]).
+    job_start_origin: std::time::Instant,
     /// Runners faber stopped at job start, or over a hook fault → when. What
     /// ran on them taught the learner nothing (ADR-0059 §6). Bounded by
     /// [`EXECUTED_TTL`].
@@ -2566,6 +2569,7 @@ impl Orchestrator {
             token_hold: Arc::default(),
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
+            job_start_origin: std::time::Instant::now(),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
             profile_images: std::sync::Mutex::new(ProfileImages::default()),
             retirements: std::sync::Mutex::new(Retirements::default()),
@@ -4924,7 +4928,9 @@ impl Orchestrator {
         cancel: &mut watch::Receiver<bool>,
         waiting: &std::sync::Mutex<Parking>,
     ) -> Option<PoolImage> {
-        let deadline = now_ms().saturating_add(POOL_HOLD_MAX.as_millis() as u64);
+        // Monotonic, so a wall clock that steps neither ends the hold early nor
+        // stretches it.
+        let deadline = tokio::time::Instant::now() + POOL_HOLD_MAX;
         let mut held_since: Option<u64> = None;
         loop {
             if let PoolDecision::Mint(image) = self.claim_pool_image(job_id, repo, &candidate).await
@@ -4938,7 +4944,7 @@ impl Orchestrator {
                 }
                 return Some(image);
             }
-            if now_ms() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 warn!(
                     "{repo} job {job_id}: runner-image pool still holding {} after {}s — \
                      minting {} anyway rather than starving the job; it may be handed to a \
@@ -5390,7 +5396,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
         // One repo's transient API error must not abort the whole cycle — but
         // "must not abort" is not "must not be recorded". A repo whose scan fails
         // every cycle (a token that lost `repo` scope, a repo made public,
-        // sustained 403s) is silently never serviced, and the only prior evidence
+        // sustained 403s) silently gets no runners, and the only prior evidence
         // was a `tracing` line among thousands. Recorded per repo, on transitions
         // only, so the persistent case stands out from the transient one.
         let err = reconcile_repo(orch, repo, &mut spawned, &mut seen, &mut live, &mut started)
@@ -10365,6 +10371,13 @@ impl Orchestrator {
         self.job_starts.lock().unwrap().insert(w.runner.clone(), w);
     }
 
+    /// The time the job-start watches are stepped with: milliseconds since this
+    /// orchestrator was built. Monotonic, never [`now_ms`]: a wall clock that
+    /// steps would end a watch's waits early or stretch them.
+    fn job_start_now(&self) -> u64 {
+        u64::try_from(self.job_start_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// One pass over every runner whose job start faber is judging: read its
     /// process table, decide, and do what was decided.
     async fn job_start_pass(&self) {
@@ -10393,7 +10406,7 @@ impl Orchestrator {
                 let Some(w) = watches.get_mut(&runner) else {
                     continue;
                 };
-                w.step(now_ms(), seen, &deadlines, on_bypass)
+                w.step(self.job_start_now(), seen, &deadlines, on_bypass)
             };
             for act in acts {
                 self.job_start_act(&runner, act).await;
@@ -16535,6 +16548,7 @@ pub(crate) mod tests {
             cache_purges: std::sync::Mutex::new(BTreeSet::new()),
             kill_retries: std::sync::Mutex::new(BTreeMap::new()),
             job_starts: std::sync::Mutex::new(HashMap::new()),
+            job_start_origin: std::time::Instant::now(),
             stopped_runners: std::sync::Mutex::new(HashMap::new()),
             token_hold: Arc::default(),
             profile_images: std::sync::Mutex::new(profile_images),
@@ -18769,6 +18783,36 @@ pub(crate) mod tests {
             "{}",
             waited.detail
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_pool_image_mints_anyway_once_the_hold_is_over() {
+        let (orch, _tmp) = test_orch();
+        let live = pool_image("faber-runner:abc-pw-1.62.1", &["1.61.1", "1.62.1"]);
+        let other = pool_image("faber-runner:abc-pw-1.60.0", &["1.61.1", "1.60.0"]);
+        {
+            let mut map = orch.inflight.lock().await;
+            map.insert(1, drain_claim(watch::channel(false).0, true));
+            map.insert(2, drain_claim(watch::channel(false).0, false));
+        }
+        assert_eq!(
+            orch.claim_pool_image(1, "owner/demo", &live).await,
+            PoolDecision::Mint(live)
+        );
+
+        let (_tx, mut rx) = watch::channel(false);
+        let waiting = std::sync::Mutex::new(Parking::default());
+        let began = tokio::time::Instant::now();
+        // Only tokio's paused clock moves here. A hold measured on any other
+        // clock is still waiting when the timeout, on that same clock, fires.
+        let minted = tokio::time::timeout(
+            POOL_HOLD_MAX * 2,
+            orch.await_pool_image(2, "owner/demo", other.clone(), &mut rx, &waiting),
+        )
+        .await
+        .expect("the hold ends by its own deadline");
+        assert_eq!(minted, Some(other));
+        assert!(began.elapsed() >= POOL_HOLD_MAX, "{:?}", began.elapsed());
     }
 
     #[tokio::test]
@@ -21730,6 +21774,28 @@ pub(crate) mod tests {
             .iter()
             .any(|l| l["result"] == "hook_fault" && l["job_id"] == 7));
         assert_eq!(orch.view().await.hook_faults_7d, 1);
+    }
+
+    /// What the job-start watches are stepped with is time elapsed since the
+    /// orchestrator was built, not the time of day: never more than has passed
+    /// since before it existed, and never going back.
+    #[test]
+    fn the_job_start_watches_are_stepped_with_elapsed_time() {
+        let before = std::time::Instant::now();
+        let (orch, _tmp) = test_orch();
+        let first = orch.job_start_now();
+        assert!(
+            u128::from(first) <= before.elapsed().as_millis(),
+            "{first} ms is more than has passed"
+        );
+        let mut last = first;
+        for _ in 0..1_000 {
+            let now = orch.job_start_now();
+            assert!(now >= last, "{now} after {last}");
+            last = now;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(orch.job_start_now() > first, "it moves with time");
     }
 
     /// A job whose start is still being judged is not yet a bypass: detection

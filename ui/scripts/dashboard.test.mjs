@@ -118,6 +118,17 @@ for (const [name, make, key, sev] of TRIGGERS) {
   });
 }
 
+test('public repos allowed is the popover row, once, and a dismissal there holds here', () => {
+  const s = with_({ gate: { ...fx.quiet.gate, allow_public_repos: true } });
+  const list = run(s).filter((a) => a.key === 'gate-public');
+  const [row] = attention.daemonRows(s, fx.NOW).filter((r) => r.key === 'gate-public');
+  assert.deepEqual(list, [row]);
+  assert.ok(attention.canDismiss(list[0]));
+  const { active, dismissed } = alarms.activeAlarms({ ...s, attention: { dismissed: [{ key: row.key, ident: attention.rowIdent(row), at_ms: 0 }] } }, NOW());
+  assert.deepEqual(active, []);
+  assert.deepEqual(dismissed.map((a) => a.key), ['gate-public']);
+});
+
 test('a profile whose image and dind image are both unqualified gets two distinct notes', () => {
   const s = with_({
     unqualified_images: [

@@ -285,8 +285,11 @@ impl Default for RegistryAuth {
 ///
 /// Within a repo the volume is shared across refs — that is the entire point (a
 /// PR job must be able to read what a main job wrote), and it is only defensible
-/// because [`crate::gate`] refuses public repos and fork-PR provenance outright,
-/// so nothing that reaches this volume is untrusted code.
+/// because [`crate::gate`] refuses third-party code: every fork PR, and a pull
+/// request by anyone who isn't the repo's owner, an organization member or a
+/// collaborator. `[gate] allow_public_repos` lifts neither refusal, but a public
+/// repo is served at the operator's own risk (ADR-0059 §7): a runner can be handed
+/// a refused job, which only the check at job start then stops.
 ///
 /// It is marked [`KIND_CACHE`], which is not one of [`crate::sweep`]'s per-job
 /// kinds, so the janitor's volume listing excludes it outright and its orphan

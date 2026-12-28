@@ -107,8 +107,10 @@ function act(v) {
 function main() {
   if (POLICY === null || typeof POLICY !== 'object') return refuse('no verdict');
   const dir = String(POLICY.dir);
-  const deadline = Date.now() + Number(POLICY.deadline_ms);
-  if (!Number.isFinite(deadline)) return refuse('no verdict');
+  if (!Number.isFinite(POLICY.deadline_ms)) return refuse('no verdict');
+  // Monotonic, never Date.now(): a wall clock that steps would end the wait
+  // early or stretch it.
+  const deadline = performance.now() + POLICY.deadline_ms;
   // Whatever is there was not written for this job.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { mode: 0o700 });
@@ -118,7 +120,7 @@ function main() {
   const tick = () => {
     const v = readVerdict(dir);
     if (v !== null) return act(v);
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       if (POLICY.outcome === 'allow') return allow('faber: no verdict by the deadline (unverified)');
       return refuse('no verdict');
     }

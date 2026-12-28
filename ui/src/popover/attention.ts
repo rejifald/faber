@@ -412,6 +412,15 @@ export function daemonRows(s: DaemonState, now: number): AttentionRow[] {
       ],
     });
   }
+  // ADR-0059 § 7: the operator's own opt-in, said for as long as it is on. It stops no job.
+  if (s.gate?.allow_public_repos === true) {
+    rows.push({
+      key: 'gate-public',
+      sev: 'warn',
+      icon: 'alert',
+      parts: [{ strong: 'Public repos allowed' }, ' — at your own risk. Supported only with pull requests off, or limited to collaborators.'],
+    });
+  }
   if (later.length) rows.push(retirementRow(later, 'warn'));
   return rows;
 }
@@ -506,6 +515,8 @@ export function appUpdateRows(a: AppUpdate | null | undefined): AttentionRow[] {
       key: 'app-floor',
       sev: 'warn',
       icon: 'alert',
+      // The two waits are the occurrence: with digits masked, a dismissal would hide a later, lower one.
+      ident: `${a.floor_secs}/${a.daemon_maturity_secs}`,
       parts: [{ strong: 'Update waits differ' }, ` — ${a.floor_warning}`],
       actions: d >= 3600 ? [{ label: 'Match daemon', cmd: 'set_update_floor', args: { secs: d } }] : [],
     });

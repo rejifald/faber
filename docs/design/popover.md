@@ -158,6 +158,7 @@ update notices that need the operator:
 | bad | A class OOM-killed on recent runs and held at the escalation threshold, with how many of its last runs it was killed on and the reservation it is held at (GiB, runner + dind); the worst named, the rest counted ([ADR-0053](../adrs/0053-an-oom-at-the-profiling-ceiling-grows-the-cap.md)) | **Pin at N GiB**: the caps the daemon says stop the OOMs (`pin_runner_mib` + `pin_dind_mib`), through `set_pin`, after an in-row confirmation (question, consequence, Cancel / **Pin**, focus on Cancel, Escape cancels: it grants past the threshold, #385); none from an older daemon |
 | warn | Trust bypasses with enforcement off (ADR-0030) | — |
 | warn | Jobs refused here (#95, #97) | — |
+| warn | Public repos allowed by the gate ([ADR-0059](../adrs/0059-the-gate-runs-again-when-a-job-starts.md) §7), for as long as `[gate] allow_public_repos` is on: at your own risk, and the condition it is supported under. The dashboard shows the same row | **Dismiss** |
 | warn | Runner retiring later (#64), or one that may be: only one of the profile's repos reports it | — |
 | bad | Wall red, or its anchor out of date (ADR-0026) | — |
 | warn | Linux image out of date (ADR-0026) | — |
