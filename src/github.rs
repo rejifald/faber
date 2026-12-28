@@ -269,6 +269,10 @@ pub struct WorkflowRun {
     pub name: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    /// How a completed run ended (`success`, `failure`, …); `null` until then. The
+    /// retry sweep picks failed runs out of the unfiltered listing by it.
+    #[serde(default)]
+    pub conclusion: Option<String>,
     /// Who *first* caused the run to exist. On a re-run this stays the original
     /// triggerer — so for trust decisions prefer [`Self::triggering_actor`].
     #[serde(default)]
@@ -1934,23 +1938,21 @@ impl Github {
     }
 
     /// Workflow runs for `owner/repo` created at or after `since_ms`, whatever
-    /// their status, newest first.
+    /// their status, newest first, read from the listing with **no filter**.
     ///
-    /// The job-start search's wide listing (ADR-0059 §2): a run GitHub lists
-    /// under neither `queued` nor `in_progress` can still hold a job that has
-    /// just started, and [`Self::runs_with_status`] cannot find it. `since_ms`
-    /// is cut to the hour, so searches minutes apart ask the same URL and the
-    /// ETag cache answers the repeats.
-    pub async fn runs_created_since(
+    /// GitHub's filtered listings (`status`, `created`, `branch`) can leave out a
+    /// run that is not finished, for hours, while this one still shows it
+    /// (rejifald/faber#128). So whatever looks for runs reads this listing beside
+    /// [`Self::runs_with_status`]. The window is applied here, never as a
+    /// `created` filter, which would bring the blind spot back: pages are read
+    /// until one holds a run older than `since_ms`, or to [`LIST_PAGES`]. A run
+    /// with no readable `created_at` is kept.
+    pub async fn runs_since(
         &self,
         owner_repo: &str,
         since_ms: u64,
     ) -> Result<Vec<WorkflowRun>, GithubError> {
-        const HOUR_MS: u64 = 3_600_000;
-        let since = crate::config::rfc3339_utc(since_ms - since_ms % HOUR_MS);
-        // `>=`, percent-encoded, as GitHub's `created` filter spells a floor.
-        let first =
-            format!("repos/{owner_repo}/actions/runs?created=%3E%3D{since}&per_page={PAGE_SIZE}");
+        let first = format!("repos/{owner_repo}/actions/runs?per_page={PAGE_SIZE}");
         let mut out = Vec::new();
         for n in 1..=LIST_PAGES {
             let page: RunsPage = self
@@ -1959,9 +1961,16 @@ impl Github {
                     Scope::of(owner_repo, Permission::ActionsRead),
                 )
                 .await?;
-            let last = last_page(page.workflow_runs.len());
-            out.extend(page.workflow_runs);
-            if last {
+            let listed = page.workflow_runs.len();
+            let before = out.len();
+            out.extend(page.workflow_runs.into_iter().filter(|run| {
+                run.created_at
+                    .as_deref()
+                    .and_then(crate::retry::parse_rfc3339_to_ms)
+                    .is_none_or(|created| created >= since_ms)
+            }));
+            let reached_window_end = out.len() - before < listed;
+            if reached_window_end || last_page(listed) {
                 break;
             }
         }
@@ -3273,6 +3282,7 @@ mod tests {
             workflow_id: 1,
             name: None,
             status: None,
+            conclusion: None,
             actor: None,
             triggering_actor: None,
             repository: MinimalRepo {
@@ -3915,6 +3925,71 @@ mod tests {
             .map(|i| format!(r#"{{"id":{i},"name":"j{i}","status":"queued"}}"#))
             .collect();
         Box::leak(format!(r#"{{"total_count":0,"jobs":[{}]}}"#, jobs.join(",")).into_boxed_str())
+    }
+
+    /// A page of `count` runs of the unfiltered listing, ids from `from`, all
+    /// created at `created_at`.
+    fn runs_page(from: u64, count: u64, created_at: &str) -> String {
+        (from..from + count)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{id},"event":"push","status":"queued","created_at":"{created_at}","repository":{{"full_name":"owner/demo","private":true}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn runs_body(runs: &str) -> &'static str {
+        Box::leak(format!(r#"{{"workflow_runs":[{runs}]}}"#).into_boxed_str())
+    }
+
+    /// The unfiltered listing is read back to the window and no further: the
+    /// first page holding an older run is the last one asked for, though it is
+    /// full, and the older run is not returned.
+    #[tokio::test]
+    async fn the_unfiltered_run_listing_stops_at_the_page_that_passes_the_window() {
+        let since = crate::retry::parse_rfc3339_to_ms("2026-03-02T00:00:00Z").unwrap();
+        let crossing = format!(
+            "{},{}",
+            runs_page(101, 99, "2026-03-02T00:00:00Z"),
+            runs_page(200, 1, "2026-03-01T23:59:59Z")
+        );
+        let (addr, seen) = spawn_scripted_api(vec![
+            (200, runs_body(&runs_page(1, 100, "2026-03-02T09:00:00Z"))),
+            (200, runs_body(&crossing)),
+            (200, runs_body(&runs_page(201, 100, "2026-03-01T09:00:00Z"))),
+        ])
+        .await;
+        let gh = Github::at(format!("http://{addr}"));
+        let runs = gh.runs_since("owner/demo", since).await.expect("runs");
+        assert_eq!(runs.len(), 199);
+        assert_eq!(runs.last().map(|r| r.id), Some(199));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /repos/owner/demo/actions/runs?per_page=100",
+                "GET /repos/owner/demo/actions/runs?per_page=100&page=2",
+            ],
+            "no filter is sent, and no page past the window is read"
+        );
+    }
+
+    /// A repository with more runs in the window than [`LIST_PAGES`] hold costs
+    /// that many requests and no more.
+    #[tokio::test]
+    async fn the_unfiltered_run_listing_reads_at_most_the_page_cap() {
+        let pages = (0..u64::from(LIST_PAGES) + 2)
+            .map(|n| {
+                let page = runs_page(n * 100 + 1, 100, "2026-03-02T09:00:00Z");
+                (200, runs_body(&page))
+            })
+            .collect();
+        let (addr, seen) = spawn_scripted_api(pages).await;
+        let gh = Github::at(format!("http://{addr}"));
+        let runs = gh.runs_since("owner/demo", 0).await.expect("runs");
+        assert_eq!(seen.lock().unwrap().len(), LIST_PAGES as usize);
+        assert_eq!(runs.len(), LIST_PAGES as usize * PAGE_SIZE);
     }
 
     /// #66: a job past the 100th in its run is found. The listing reads on while

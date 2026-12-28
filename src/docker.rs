@@ -1393,7 +1393,13 @@ pub async fn run_one(
     )
     .await;
     let services = cfg.services.names();
-    let mirror_incident = teardown(&names, cfg.dind.granted(), &services, owner_repo).await;
+    let (result, mirror_incident) = settle_provision(
+        result,
+        &registration,
+        &names.runner,
+        teardown(&names, cfg.dind.granted(), &services, owner_repo),
+    )
+    .await;
     drop(mirror);
     // ADR-0046 §9: the outcome names the services this runner had.
     result.map(|mut report| {
@@ -1401,6 +1407,41 @@ pub async fn run_one(
         note_mirror_incident(&mut report, &names.runner, mirror_incident);
         report
     })
+}
+
+/// Run `teardown`, then, when `result` is a provision that failed before its
+/// runner was started, withdraw the registration the mint created. Left alone it
+/// counts as connecting supply, hiding its own queued job, until the stale-runner
+/// sweep removes it (ADR-0018); the per-job provision throttle is what paces the
+/// next mint.
+///
+/// The order matters: a launch that overran its budget may have started the
+/// container, and only once teardown has removed it can no job start under the
+/// registration. A [`RunnerLost`] is not such a failure: its runner was launched
+/// and may hold a job. The withdrawal is cleanup, so `result` comes back as it
+/// was whatever GitHub answers.
+async fn settle_provision<T>(
+    result: anyhow::Result<RunReport>,
+    registration: &Registration<'_>,
+    runner: &str,
+    teardown: impl std::future::Future<Output = T>,
+) -> (anyhow::Result<RunReport>, T) {
+    let torn_down = teardown.await;
+    if matches!(&result, Err(e) if !runner_was_lost(e)) {
+        match withdraw_registration(registration, UNSTARTED_WITHDRAWAL).await {
+            Withdrawal::Withdrawn => {}
+            Withdrawal::JobAssigned => warn!(
+                "docker runner {runner}: provisioning failed, and GitHub reports a job assigned \
+                 to a runner that never started — its registration is left to the stale-runner \
+                 sweep"
+            ),
+            Withdrawal::Failed(e) => warn!(
+                "docker runner {runner}: provisioning failed, and its registration could not be \
+                 withdrawn ({e}) — it is left to the stale-runner sweep"
+            ),
+        }
+    }
+    (result, torn_down)
 }
 
 /// The JIT mint failed: the context on a [`run_one`] error that started no
@@ -1780,8 +1821,14 @@ pub(crate) const RECLAIM_WITHDRAWAL: &str =
 pub(crate) const UNUSED_WITHDRAWAL: &str =
     "reclaim while provisioning: withdraw a registration no runner was launched for";
 
+/// The audit reason of a withdrawal after a provision that failed once the runner
+/// was registered and before it was started.
+pub(crate) const UNSTARTED_WITHDRAWAL: &str =
+    "provisioning failed: withdraw a registration whose runner never started";
+
 /// Ask GitHub to forget the runner, reading its answer as a [`Withdrawal`].
-/// `reason` is the write's audit line: [`RECLAIM_WITHDRAWAL`] or [`UNUSED_WITHDRAWAL`].
+/// `reason` is the write's audit line: [`RECLAIM_WITHDRAWAL`], [`UNUSED_WITHDRAWAL`] or
+/// [`UNSTARTED_WITHDRAWAL`].
 ///
 /// This is where [`MintedRunner`]'s rule is enforced: with no record of faber's own
 /// behind the registration, nothing is sent at all, and the reclaim is refused.
@@ -2050,7 +2097,9 @@ async fn create_job_network(
 /// design — the caller's [`teardown`] is what reaps it, on this path as on any
 /// other. No job can be running at any of them: the runner container does not
 /// exist yet. Each withdraws the registration from GitHub on its way out
-/// ([`reclaimed_after_mint`]), since no runner will ever connect under it.
+/// ([`reclaimed_after_mint`]), since no runner will ever connect under it. An
+/// error return leaves the withdrawal to the caller, after its teardown
+/// ([`settle_provision`]).
 #[allow(clippy::too_many_arguments)]
 async fn run_in_sandbox(
     names: &Names,
@@ -6451,7 +6500,7 @@ fn epoch_ms_from_rfc3339(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_full_disk_error_is_classified_as_disk_full() {
         assert!(super::stderr_says_disk_full(
@@ -9564,7 +9613,7 @@ mod tests {
     /// A stand-in for api.github.com that records every request line and answers
     /// each with the next scripted `(status, body)`, closing the connection once
     /// the script runs out.
-    async fn recording_api(
+    pub(crate) async fn recording_api(
         script: Vec<(u16, &'static str)>,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         let script = std::sync::Mutex::new(script.into_iter());
@@ -10192,6 +10241,113 @@ mod tests {
                 line["reason"], UNUSED_WITHDRAWAL,
                 "{status}: audited as a registration no runner was launched for"
             );
+        }
+    }
+
+    // --- a provision that fails after the mint withdraws what it minted -------
+
+    /// The registration a failed provision holds, against the GitHub at `base`.
+    fn minted_registration(gh: &Github) -> Registration<'_> {
+        Registration {
+            gh,
+            minted: Some(MintedRunner::from_mint(
+                "owner/demo",
+                "faber-7-1000",
+                Some(30543),
+            )),
+        }
+    }
+
+    const WITHDRAWN: &str = "DELETE /repos/owner/demo/actions/runners/30543";
+
+    /// Every error `run_in_sandbox` returns after the mint and before a runner was
+    /// started is torn down first and then withdrawn by the mint's id, once.
+    #[tokio::test]
+    async fn a_failed_provision_withdraws_its_registration_after_teardown() {
+        for failure in [
+            "creating network n: refused",
+            "starting dind d: refused",
+            "dind d was not ready",
+            "starting services s for r: refused",
+            "installing the job-started hook for r: short read",
+            "starting runner r: refused",
+            "starting runner r: refused; removing what that launch left failed too",
+            "starting runner r: refused (and before that, with the git mirror: refused)",
+        ] {
+            let (base, seen) = recording_api(vec![(204, "")]).await;
+            let gh = Github::at(base);
+            let scratch = crate::setup::fsx::tests::Scratch::new("docker-unstarted-withdrawal");
+            let audit = scratch.path("audit.jsonl");
+            gh.set_audit(crate::audit::Audit::at(audit.clone()));
+            let torn = seen.clone();
+            let (result, ()) = settle_provision(
+                Err(anyhow::anyhow!(failure)),
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async move { torn.lock().unwrap().push("teardown".into()) },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), failure);
+            assert_eq!(*seen.lock().unwrap(), ["teardown", WITHDRAWN], "{failure}");
+            let line: serde_json::Value =
+                serde_json::from_str(std::fs::read_to_string(&audit).unwrap().trim()).unwrap();
+            assert_eq!(line["reason"], UNSTARTED_WITHDRAWAL, "{failure}");
+            assert!(UNSTARTED_WITHDRAWAL.contains("never started"));
+            assert!(!UNSTARTED_WITHDRAWAL.contains("reclaim"));
+        }
+    }
+
+    /// GitHub refusing, erroring or not answering leaves the provision's own
+    /// error, and so its `infra_error` outcome, as it was.
+    #[tokio::test]
+    async fn a_failed_provision_keeps_its_error_whatever_github_answers() {
+        for answer in [
+            Some((
+                422,
+                r#"{"message":"Runner is currently running a job and cannot be deleted"}"#,
+            )),
+            Some((500, r#"{"message":"Server Error"}"#)),
+            None,
+        ] {
+            let (base, seen) = routed_api(move |_| answer).await;
+            let gh = Github::at(base);
+            let (result, ()) = settle_provision(
+                Err(anyhow::anyhow!("starting dind d: refused")),
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async {},
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "starting dind d: refused", "{answer:?}");
+            assert!(!runner_was_lost(&error), "{answer:?}");
+            let seen = seen.lock().unwrap();
+            // An unanswered DELETE is idempotent, so it may be sent again.
+            assert!(!seen.is_empty(), "{answer:?}");
+            assert!(seen.iter().all(|r| r == WITHDRAWN), "{answer:?}: {seen:?}");
+        }
+    }
+
+    /// A lost runner was launched and may hold a job, and a run that reported is
+    /// not a failed provision: neither withdraws anything.
+    #[tokio::test]
+    async fn a_lost_runner_or_a_report_sends_no_delete() {
+        for result in [
+            Err(anyhow::Error::new(RunnerLost("gone".into())).context("running faber-7-1000")),
+            Ok(RunReport::default()),
+        ] {
+            let (base, seen) = recording_api(Vec::new()).await;
+            let gh = Github::at(base);
+            let failed = result.is_err();
+            let (after, ()) = settle_provision(
+                result,
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async {},
+            )
+            .await;
+            assert_eq!(after.is_err(), failed);
+            assert!(seen.lock().unwrap().is_empty(), "failed: {failed}");
         }
     }
 

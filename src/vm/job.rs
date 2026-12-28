@@ -59,11 +59,15 @@
 //!   An adopted VM's runner is withdrawn by the name faber's own `mint` record
 //!   gives it ([`MintRecord`], #105). The registration of a VM boot adoption
 //!   stops before `begin` is still the sweep's.
+//!   A run that fails after the mint and before its runner starts (a JIT config
+//!   outside the protocol, a `begin` that errors or leaves another state)
+//!   withdraws it once the VM is stopped.
 //! - The tools disk is built (or found) before [`run_one`] is called
 //!   ([`super::tools_disk::for_this_host`]); this flow only names it in `start`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -84,7 +88,7 @@ use crate::audit::now_ms;
 use crate::backend::MacosVmConfig;
 use crate::docker::{
     claim_id, withdraw_minted, MintFailed, MintedRunner, RunReport, Withdrawal, RECLAIM_WITHDRAWAL,
-    UNUSED_WITHDRAWAL,
+    UNSTARTED_WITHDRAWAL, UNUSED_WITHDRAWAL,
 };
 use crate::github::Github;
 use crate::limiter::VmRun;
@@ -275,6 +279,26 @@ pub trait JitMint: Send + Sync {
     ) -> impl Future<Output = Withdrawal> + Send;
 }
 
+/// A mint that registered a runner and got a JIT config outside the VM protocol:
+/// the error carries the registration's id, so the run can withdraw it.
+#[derive(Debug)]
+struct UnfitJitConfig {
+    runner_id: Option<u64>,
+    why: String,
+}
+
+impl std::fmt::Display for UnfitJitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GitHub's JIT config does not fit the VM protocol: {}",
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for UnfitJitConfig {}
+
 /// GitHub's `generate-jitconfig`, for one repo.
 pub struct GithubMint<'a> {
     gh: &'a Github,
@@ -296,8 +320,10 @@ impl JitMint for GithubMint<'_> {
             .map_err(|e| anyhow::Error::new(e).context(MintFailed))?;
         // The protocol's own grammar and bound; a config outside it never leaves
         // faber, and the error never quotes it.
-        let config = JitConfig::try_from(jit.encoded)
-            .map_err(|e| anyhow!("GitHub's JIT config does not fit the VM protocol: {e}"))?;
+        let config = JitConfig::try_from(jit.encoded).map_err(|e| UnfitJitConfig {
+            runner_id: jit.runner_id,
+            why: e.to_string(),
+        })?;
         Ok(Minted {
             jit: config,
             runner_id: jit.runner_id,
@@ -457,6 +483,39 @@ pub fn macos_job_endpoint(record: &crate::platform::record::SetupRecord) -> Endp
         path: crate::platform::vm_supervisor_socket(),
         peer_uid: record.faber_vm_uid(),
     })
+}
+
+/// The state directory of the supervisor that runs macOS VMs for `record`,
+/// where it keeps their guest consoles: the home [`macos_job_endpoint`]'s
+/// socket is under. With no record no supervisor is reached, so no VM ran;
+/// the session account's is named then. Pure.
+pub fn macos_state_dir(record: Option<&crate::platform::record::SetupRecord>) -> PathBuf {
+    let home = match record {
+        Some(r) if session_endpoint(r).is_none() => crate::platform::vm_home(),
+        _ => PathBuf::from(crate::platform::layout::FABER_MAC_HOME),
+    };
+    home.join("state")
+}
+
+/// A setup record with or without the session account, for tests of what
+/// depends on it.
+#[cfg(test)]
+pub(super) fn record_for_tests(session_account: bool) -> crate::platform::record::SetupRecord {
+    let mut record = crate::platform::record::SetupRecord::from_json(
+        br#"{"schema": 1, "operator": {"uid": 501, "name": "owner"},
+            "accounts": {"faber": {"uid": 451, "gid": 451},
+                         "faber_vm": {"uid": 452, "gid": 452}},
+            "installed": {"version": "0.4.0"}, "migrated_from": null,
+            "artifacts": []}"#,
+    )
+    .unwrap();
+    record.accounts.faber_mac =
+        session_account.then_some(crate::platform::record::SessionAccount {
+            uid: 600,
+            gid: 20,
+            reboot_mode: None,
+        });
+    record
 }
 
 impl VmSupervisor for ProductionSupervisor {
@@ -986,7 +1045,7 @@ async fn requested(rx: &mut watch::Receiver<bool>, refused: bool) {
 const RECLAIMED_IN_SERVICE: &str =
     "in service, once GitHub had withdrawn its runner (no job was assigned to it)";
 
-/// The registration a job's runner holds once `begin` has handed it over.
+/// A minted runner's registration: what a withdrawal names.
 struct Registration {
     /// The name it registered under: `faber-{claim}`.
     runner: String,
@@ -1018,6 +1077,9 @@ struct Run<'a, S, W, M> {
     /// Set once GitHub may hand the runner a job: from then on a reclaim stops the
     /// VM only after withdrawing this ([`Self::reclaim_cleared`]).
     registration: Option<Registration>,
+    /// A registration whose runner was never started, because what followed its
+    /// mint failed: withdrawn once the VM is stopped ([`Self::withdraw_unstarted`]).
+    unstarted: Option<Registration>,
     /// The reclaim request standing now was refused: only one sent since is asked.
     refused: bool,
     /// When the JIT runner began inside the booted clone: where the run's
@@ -1242,6 +1304,37 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         }
     }
 
+    /// A run that failed after the mint and before its runner started, withdrawn
+    /// once the VM is stopped. The registration would otherwise count as
+    /// connecting supply until the stale-runner sweep removes it (ADR-0018), and
+    /// the per-job provision throttle already paces the next mint. A `begin` that
+    /// failed may still have reached the guest: GitHub refuses the withdrawal
+    /// while it has a job assigned to the runner, and then the sweep has it.
+    async fn withdraw_unstarted(&mut self) {
+        let Some(registration) = self.unstarted.take() else {
+            return;
+        };
+        let claim = self.claim.as_str();
+        match self
+            .env
+            .mint
+            .withdraw(&registration.runner, registration.id, UNSTARTED_WITHDRAWAL)
+            .await
+        {
+            Withdrawal::Withdrawn => tracing::info!(
+                "macos-vm {claim}: the runner never started — its registration is withdrawn"
+            ),
+            Withdrawal::JobAssigned => tracing::warn!(
+                "macos-vm {claim}: the run failed before its runner started, and GitHub reports \
+                 a job assigned to it — the stale-runner sweep removes its registration"
+            ),
+            Withdrawal::Failed(e) => tracing::warn!(
+                "macos-vm {claim}: the runner never started, and its registration could not be \
+                 withdrawn ({e}) — the stale-runner sweep removes it"
+            ),
+        }
+    }
+
     /// Steps 1-3: the VM boots to the runner console and proves the wall. Never
     /// stops the VM. A job and a verification (ADR-0049 §7) share it.
     async fn prove(&mut self) -> Result<(), End> {
@@ -1336,12 +1429,24 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
         }
         let minted = match self.env.mint.mint(runner_name, labels).await {
             Ok(m) => m,
-            Err(e) => return End::Failed(e),
+            Err(e) => {
+                if let Some(unfit) = e.downcast_ref::<UnfitJitConfig>() {
+                    self.unstarted = Some(Registration {
+                        runner: runner_name.to_string(),
+                        id: unfit.runner_id,
+                    });
+                }
+                return End::Failed(e);
+            }
         };
         if *self.cancel.borrow() {
             self.withdraw_unused(runner_name, minted.runner_id).await;
             return End::Reclaimed("after the JIT mint");
         }
+        self.unstarted = Some(Registration {
+            runner: runner_name.to_string(),
+            id: minted.runner_id,
+        });
         match self
             .env
             .supervisor
@@ -1357,10 +1462,7 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
 
         // Step 5: the job. GitHub may hand the runner one from here, so a reclaim
         // has to withdraw it first.
-        self.registration = Some(Registration {
-            runner: runner_name.to_string(),
-            id: minted.runner_id,
-        });
+        self.registration = self.unstarted.take();
         self.step(VmStep::Running);
         match self
             .wait_for(|s| s == VmState::JobFinished, self.timeouts.job, false)
@@ -1492,7 +1594,10 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
                     };
                     msg.push_str(&format!(
                         "; the guest's console, with {lines}, is kept: `{}`",
-                        job_failed_log_command(image.unwrap_or("<image>"))
+                        job_failed_log_command(
+                            crate::platform::setup_record(),
+                            image.unwrap_or("<image>")
+                        )
                     ));
                 }
                 End::Failed(anyhow!(msg))
@@ -1559,19 +1664,26 @@ impl<S: VmSupervisor, W: WallProof, M: JitMint> Run<'_, S, W, M> {
 /// VM that stopped without finishing and without faber asking: the agent's
 /// `FABER-AGENT handoff` line per step of starting the runner
 /// (docs/vm-agent-protocol.md, *The hand-off's console lines*). Like the
-/// verification's ([`super::verify::verify_log_path`]), it is in the session
-/// account's state directory, readable by root and that account only, and faber
-/// never reads it. Pure.
-pub fn job_failed_log_path(image: &str) -> std::path::PathBuf {
-    std::path::Path::new(crate::platform::layout::FABER_MAC_HOME)
-        .join("state")
-        .join(format!("job-{image}-failed-latest.log"))
+/// verification's ([`super::verify::verify_log_path`]), it is in
+/// [`macos_state_dir`] for `record`, readable by root and that supervisor's
+/// account only, and faber never reads it. Pure.
+pub fn job_failed_log_path(
+    record: Option<&crate::platform::record::SetupRecord>,
+    image: &str,
+) -> PathBuf {
+    macos_state_dir(record).join(format!("job-{image}-failed-latest.log"))
 }
 
 /// The operator's command to read [`job_failed_log_path`]: `cat -v`, so no guest
 /// byte reaches the terminal as a control sequence. Display only. Pure.
-pub fn job_failed_log_command(image: &str) -> String {
-    format!("sudo cat -v {}", job_failed_log_path(image).display())
+pub fn job_failed_log_command(
+    record: Option<&crate::platform::record::SetupRecord>,
+    image: &str,
+) -> String {
+    format!(
+        "sudo cat -v {}",
+        job_failed_log_path(record, image).display()
+    )
 }
 
 /// Provision a macOS VM for one job and run it to completion (ADR-0026).
@@ -1630,6 +1742,7 @@ pub async fn run_one<S: VmSupervisor, W: WallProof, M: JitMint>(
     run.job = true;
     let end = run.drive(runner_name, labels).await;
     let confirmed = run.teardown().await;
+    run.withdraw_unstarted().await;
     report(end, confirmed, image, run.timeouts.job).map(|r| RunReport {
         container_started_ms: run.runner_started_ms,
         ..r
@@ -1757,6 +1870,7 @@ async fn launch<'a, S: VmSupervisor, W: WallProof, M: JitMint>(
                     breached: false,
                     job: false,
                     registration: None,
+                    unstarted: None,
                     refused: false,
                     runner_started_ms: None,
                 };
@@ -1780,6 +1894,7 @@ async fn launch<'a, S: VmSupervisor, W: WallProof, M: JitMint>(
         breached: false,
         job: false,
         registration: None,
+        unstarted: None,
         refused: false,
         runner_started_ms: None,
     })
@@ -1829,6 +1944,7 @@ pub async fn watch_adopted<S: VmSupervisor, W: WallProof, M: JitMint>(
         breached: false,
         job: true,
         registration: Some(registration),
+        unstarted: None,
         refused: false,
         runner_started_ms: None,
     };
@@ -2056,6 +2172,13 @@ mod tests {
         stall_at: Option<VmState>,
         /// `in_service` goes on to `job_finished`.
         job_finishes: bool,
+        /// `begin` fails.
+        begin_fails: bool,
+        /// `begin` answers with a state other than `in_service`.
+        begin_stays: bool,
+        /// The fake [`Mint`] registers a runner whose JIT config does not fit
+        /// the VM protocol.
+        jit_unfit: bool,
         /// After `begin`, the guest shuts down instead.
         guest_shuts_down: bool,
         /// After `begin`, the child stops the VM itself (an agent error): `stopping`
@@ -2176,6 +2299,10 @@ mod tests {
             let mut w = self.0.lock().unwrap();
             w.calls.push("begin".into());
             w.jit_seen = jit.is_some_and(|j| !j.expose().is_empty());
+            if w.script.begin_fails {
+                return Err(SupervisorError::NoReply);
+            }
+            let stays = w.script.begin_stays;
             let shut = w.script.guest_shuts_down;
             let agent_error = w.script.agent_error_after_begin || w.script.runner_exits_without_job;
             let vm =
@@ -2184,6 +2311,9 @@ mod tests {
                     .ok_or(SupervisorError::Refused(ErrorCode::UnknownClaim))?;
             if vm.state != VmState::ProbeSent {
                 return Err(SupervisorError::Refused(ErrorCode::WrongState));
+            }
+            if stays {
+                return Ok(vm.clone());
             }
             vm.state = VmState::InService;
             let out = vm.clone();
@@ -2322,6 +2452,12 @@ mod tests {
             *self.calls.lock().unwrap() += 1;
             if self.fail {
                 bail!("GitHub said no");
+            }
+            if self.wire.0.lock().unwrap().script.jit_unfit {
+                return Err(anyhow::Error::new(UnfitJitConfig {
+                    runner_id: Some(7),
+                    why: "too long".into(),
+                }));
             }
             if let Some(tx) = &self.reclaim_on_mint {
                 tx.send_replace(true);
@@ -2844,6 +2980,79 @@ mod tests {
             .collect()
     }
 
+    /// A run that fails after the mint and before its runner starts withdraws
+    /// the registration, by the mint's id, once the VM is stopped, and ends with
+    /// its own error whatever GitHub answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_fails_before_its_runner_starts_withdraws_it_after_the_stop() {
+        type Case = (fn(&mut Script), &'static str, &'static [&'static str]);
+        let cases: [Case; 3] = [
+            (
+                |s| s.begin_fails = true,
+                "starting the JIT runner",
+                &["start:0", "probe", "begin", "stop"],
+            ),
+            (
+                |s| s.begin_stays = true,
+                "begin left the VM in state",
+                &["start:0", "probe", "begin", "stop"],
+            ),
+            (
+                |s| s.jit_unfit = true,
+                "does not fit the VM protocol",
+                &["start:0", "probe", "stop"],
+            ),
+        ];
+        for (break_it, error, before) in cases {
+            for answer in [
+                Withdrawal::Withdrawn,
+                Withdrawal::JobAssigned,
+                Withdrawal::Failed("GitHub did not answer".into()),
+            ] {
+                let mut script = Script {
+                    withdrawals: vec![answer.clone()],
+                    ..finishing()
+                };
+                break_it(&mut script);
+                let rig = Rig::new(script);
+                let failure = rig.ok().await.expect_err("the provision fails");
+                assert!(
+                    format!("{failure:#}").contains(error),
+                    "{answer:?}: {failure:#}"
+                );
+                let mut expected = before.to_vec();
+                expected.push("withdraw:faber-42-1760000000:Some(7)");
+                assert_eq!(wire(&rig), expected, "{error}: {answer:?}");
+                assert_eq!(
+                    rig.fake.0.lock().unwrap().withdraw_reasons,
+                    [UNSTARTED_WITHDRAWAL],
+                    "{error}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    /// The real mint keeps the id GitHub returned when the config it came with
+    /// does not fit the VM protocol, so the run can withdraw the registration.
+    #[tokio::test]
+    async fn a_jit_config_outside_the_protocol_keeps_the_registrations_id() {
+        let body = r#"{"runner":{"id":30543,"name":"faber-7-1000","os":"unknown","status":"offline","busy":false,"labels":[]},"encoded_jit_config":"not base64!"}"#;
+        let (base, _seen) = crate::docker::tests::recording_api(vec![(201, body)]).await;
+        let gh = Github::at(base);
+        let mint = GithubMint {
+            gh: &gh,
+            owner_repo: "owner/demo",
+        };
+        let Err(e) = mint.mint("faber-7-1000", &["faber".to_string()]).await else {
+            panic!("a config outside the protocol is an error");
+        };
+        let unfit = e
+            .downcast_ref::<UnfitJitConfig>()
+            .expect("the error carries the registration");
+        assert_eq!(unfit.runner_id, Some(30543));
+        assert!(!format!("{e:#}").contains("not base64!"), "never quoted");
+    }
+
     /// A runner GitHub agrees to forget holds no job: it is withdrawn, by the id
     /// its mint answered with, and only then is its VM stopped.
     #[tokio::test(start_paused = true)]
@@ -3134,11 +3343,40 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_job_log_is_in_the_session_accounts_state_directory() {
+    fn without_the_session_account_the_failed_job_log_is_in_faber_vms_state_directory() {
+        let log = crate::platform::vm_home().join("state/job-xcode-27.1-failed-latest.log");
         assert_eq!(
-            job_failed_log_command("xcode-27.1"),
-            "sudo cat -v /var/db/faber-mac/state/job-xcode-27.1-failed-latest.log"
+            job_failed_log_command(Some(&record_for_tests(false)), "xcode-27.1"),
+            format!("sudo cat -v {}", log.display())
         );
+    }
+
+    #[test]
+    fn the_state_directory_is_under_the_home_of_the_socket_jobs_go_to() {
+        for session_account in [false, true] {
+            let record = record_for_tests(session_account);
+            let socket = macos_job_endpoint(&record).path;
+            // `<home>/run/supervisor.sock` and `<home>/state`.
+            assert_eq!(
+                Some(macos_state_dir(Some(&record)).as_path()),
+                socket
+                    .parent()
+                    .and_then(|run| run.parent())
+                    .map(|home| home.join("state"))
+                    .as_deref(),
+                "session account: {session_account}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_failed_job_log_is_in_the_session_accounts_state_directory() {
+        for record in [Some(record_for_tests(true)), None] {
+            assert_eq!(
+                job_failed_log_command(record.as_ref(), "xcode-27.1"),
+                "sudo cat -v /var/db/faber-mac/state/job-xcode-27.1-failed-latest.log"
+            );
+        }
         for (r, word) in [
             (StopReason::Requested, "requested"),
             (StopReason::GuestShutdown, "guest_shutdown"),

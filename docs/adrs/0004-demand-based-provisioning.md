@@ -210,3 +210,24 @@ GitHub cancelled the run after 24 hours. Two changes:
   state, is a `stale_queued` fault naming the repo, run and job (up to three, then
   a count). It uses the existing fault feed: recorded when it starts, and again
   when it clears.
+
+## Amendment (2026-12-26): the backstop reads the unfiltered listing
+
+The backstop above asked GitHub for the runs created since yesterday, a listing
+filtered by `created`. GitHub's filtered listings can leave out a run that is not
+finished, whatever its status: two runs seen on 2026-12-16 were `queued` in their own
+record and in the listing with no filter, and in none of the `status`, `created` or
+`branch` ones. Their jobs waited with no decision and no fault.
+
+- **No filter.** The backstop now reads `runs?per_page=100`, newest first, page by page
+  until a page holds a run created more than 24 hours ago, and at most ten pages. It
+  replaces the `created` listing. The merge, the `completed` runs it skips and the
+  `backstop_scan` fault are unchanged.
+- **Everything that looks for runs reads it:** the scan, the job-start search
+  ([ADR-0059](0059-the-gate-runs-again-when-a-job-starts.md) §2), the lookup of the job
+  a runner ran, and the retry sweep
+  ([ADR-0003](0003-auto-retry-faber-caused-failures.md)), the last two beside their
+  status listings.
+- **Cost.** One request per repo per scan, and one more for each further 100 runs the
+  repo created in the last 24 hours. Pages go through the ETag cache, so an unchanged
+  one is an unbilled `304`.
