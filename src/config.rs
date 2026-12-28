@@ -230,8 +230,9 @@
 //!
 //! # The trust boundary this host enforces (issue #42). Every key here NARROWS:
 //! # there is nothing in this section that lets faber run something it would
-//! # otherwise refuse, except `allow_public_repos`. Omit the whole section for
-//! # faber's default boundary.
+//! # otherwise refuse, except `allow_public_repos` and
+//! # `allow_job_token_dispatches`. Omit the whole section for faber's default
+//! # boundary.
 //! [gate]
 //! # Trigger events provisioned for. This is intersected with faber's own
 //! # compiled-in ceiling, so listing `pull_request_target` (or any other trigger

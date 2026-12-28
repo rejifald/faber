@@ -411,8 +411,8 @@ pub struct TrustPolicy {
     /// [`MAX_EVENTS`], never a superset. See [`Boundary`].
     allowed_events: BTreeSet<String>,
     /// Whether a public repo may be serviced at all. `false` — the default, and
-    /// faber's historical behaviour — refuses one outright, ahead of every other
-    /// security check.
+    /// faber's historical behaviour — refuses one outright, after the third-party
+    /// check and ahead of the event, fork and actor checks.
     allow_public_repos: bool,
     /// Whether a dispatch made with a job's own token may run here.
     /// `false` — the default — refuses one whatever the actor lists say.

@@ -5,9 +5,11 @@ import Darwin
 import Foundation
 import Virtualization
 
-/// Every writable disk is host-cached, and no option changes it (rejifald/faber#158): a guest
-/// attached `uncached` crashed after the Mac paged it out and it woke, the cause was never
-/// isolated, and faber ran no other mode. `configLine` reports it as `disk_cache=cached`.
+/// Every writable disk `faber-vm` attaches is host-cached, and no option changes it
+/// (rejifald/faber#158): a guest attached `uncached` crashed after the Mac paged it out and it
+/// woke, the cause was never isolated, and `faber-vm` ran no other mode. `configLine` reports it
+/// as `disk_cache=cached`. The golden preparation VM (`golden/prepare.swift`) is not built here
+/// and leaves the mode to the framework.
 let writableDiskCaching: VZDiskImageCachingMode = .cached
 
 // MARK: - Options

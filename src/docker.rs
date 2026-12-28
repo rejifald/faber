@@ -289,7 +289,9 @@ impl Default for RegistryAuth {
 /// request by anyone who isn't the repo's owner, an organization member or a
 /// collaborator. `[gate] allow_public_repos` lifts neither refusal, but a public
 /// repo is served at the operator's own risk (ADR-0059 §7): a runner can be handed
-/// a refused job, which only the check at job start then stops.
+/// a refused job. The check at job start then always stops third-party code; any
+/// other trust refusal, such as a collaborator's fork PR, still runs under the
+/// default `on_bypass = "record"` and can write this volume.
 ///
 /// It is marked [`KIND_CACHE`], which is not one of [`crate::sweep`]'s per-job
 /// kinds, so the janitor's volume listing excludes it outright and its orphan
