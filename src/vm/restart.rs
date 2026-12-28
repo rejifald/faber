@@ -61,7 +61,7 @@ pub enum RestartError {
 pub trait SupervisorRestart: Send + Sync {
     /// The version of the supervisor listening now, asked with a fresh handshake
     /// and nothing else. [`ClientError::VersionMismatch`] when it speaks another
-    /// protocol; any other error means no supervisor of faber's answered.
+    /// protocol; [`ClientError::NoAnswer`] when one may be there, too slow to say.
     fn running_version(
         &self,
     ) -> impl Future<Output = Result<SupervisorVersion, ClientError>> + Send;
