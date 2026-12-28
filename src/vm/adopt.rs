@@ -119,7 +119,9 @@ pub fn adoption_action(record: &VmRecord, this_instance: &str) -> AdoptAction {
         Ownership::Ours => {}
     }
     match record.state {
-        VmState::Unmanaged => AdoptAction::HoldNeverStop("unmanaged: an older launcher runs it"),
+        VmState::Unmanaged => {
+            AdoptAction::HoldNeverStop("unmanaged: another release's launcher runs it")
+        }
         VmState::Stopped => AdoptAction::Ignore,
         VmState::Stopping => AdoptAction::HoldUntilStopped,
         VmState::InService => AdoptAction::Watch,
