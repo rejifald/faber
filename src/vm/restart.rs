@@ -7,9 +7,13 @@
 //! supervisor adopts the running per-VM launcher children by their claim markers.
 //! `exit` stops no VM: the LaunchDaemon sets `AbandonProcessGroup`.
 //!
-//! [`SupervisorRestart`] is the seam slice 2's updater calls once the swap is in
-//! place and boot probation has settled (`update::restart_supervisor_after_proof`). [`ClientRestart`] is the real implementation over
-//! the process's [`SupervisorClient`].
+//! [`SupervisorRestart`] is the seam the updater calls at two moments: once the
+//! swap is in place and boot probation has settled
+//! (`update::restart_supervisor_after_proof`), and once per boot off probation,
+//! for a supervisor that runs another build than the daemon although the launcher
+//! on disk is the daemon's (`update::restart_skewed_supervisors`): a rollback
+//! leaves one behind. [`ClientRestart`] is the real implementation over the
+//! process's [`SupervisorClient`].
 //!
 //! It is deliberately conservative, since a release reaches hosts nobody is
 //! watching (AGENTS.md): it sends one `exit` per call, never a second to a
@@ -55,6 +59,13 @@ pub enum RestartError {
 /// The seam the updater calls after it has installed and checked a new
 /// launcher binary.
 pub trait SupervisorRestart: Send + Sync {
+    /// The version of the supervisor listening now, asked with a fresh handshake
+    /// and nothing else. [`ClientError::VersionMismatch`] when it speaks another
+    /// protocol; any other error means no supervisor of faber's answered.
+    fn running_version(
+        &self,
+    ) -> impl Future<Output = Result<SupervisorVersion, ClientError>> + Send;
+
     /// Ask the supervisor to exit, then wait for one reporting
     /// `expected_version`. Never stops a VM.
     fn restart_supervisor(
@@ -128,6 +139,10 @@ impl<'a> ClientRestart<'a> {
 }
 
 impl SupervisorRestart for ClientRestart<'_> {
+    async fn running_version(&self) -> Result<SupervisorVersion, ClientError> {
+        self.client.handshake().await
+    }
+
     async fn restart_supervisor(
         &self,
         expected_version: &str,
