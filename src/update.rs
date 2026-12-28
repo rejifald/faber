@@ -932,9 +932,10 @@ pub struct UpdateView {
     /// attempt is due, in ms since epoch. `None` when nothing is held.
     #[serde(default)]
     pub next_attempt_ms: Option<u64>,
-    /// How the last supervisor restart after a launcher swap ended, when it did
-    /// not end well (ADR-0026). Running VMs are unaffected; the launcher is not
-    /// rolled back. `None` when none ran or the last one succeeded.
+    /// How the last supervisor restart ended, after a launcher swap or at a boot
+    /// off probation, when it did not end well or could not be asked for
+    /// (ADR-0026). Running VMs are unaffected; the launcher is not rolled back.
+    /// `None` when none was needed or the last one succeeded.
     #[serde(default)]
     pub supervisor_restart: Option<SupervisorRestartView>,
 }
@@ -3488,22 +3489,8 @@ async fn launcher_probation_with(
     validate_timeout: Duration,
 ) -> LauncherProbation {
     use LauncherProbation::{Failed, Passed, Unproven};
-    if !launcher.is_file() {
-        return Failed(format!(
-            "this release ships a launcher, but {} is missing",
-            launcher.display()
-        ));
-    }
-    let reported = match run_version(LAUNCHER_PROGRAM, launcher, version_timeout).await {
-        Ok(out) => out,
-        Err(e) => return Failed(e),
-    };
-    let want = format!("{LAUNCHER_PROGRAM} {daemon_version}");
-    if reported.trim() != want {
-        return Failed(format!(
-            "the launcher reports {:?}, but it must be the daemon's own build: {want:?}",
-            reported.trim()
-        ));
+    if let Err(why) = check_launcher_build(launcher, daemon_version, version_timeout).await {
+        return Failed(why);
     }
 
     let (scratch, bundle) = match make_probe_bundle(scratch_parent) {
@@ -3552,10 +3539,36 @@ async fn launcher_probation_with(
     Passed
 }
 
+/// Whether the launcher on disk is this daemon's own build: its `--version` is
+/// exactly `faber-vm <daemon_version>`. `Err` says what it reported, or why it
+/// reported nothing.
+async fn check_launcher_build(
+    launcher: &Path,
+    daemon_version: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !launcher.is_file() {
+        return Err(format!(
+            "this release ships a launcher, but {} is missing",
+            launcher.display()
+        ));
+    }
+    let reported = run_version(LAUNCHER_PROGRAM, launcher, timeout).await?;
+    let want = format!("{LAUNCHER_PROGRAM} {daemon_version}");
+    if reported.trim() != want {
+        return Err(format!(
+            "the launcher reports {:?}, but it must be the daemon's own build: {want:?}",
+            reported.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Ask the VM supervisor to exit so launchd restarts it on the new launcher
-/// (running VMs are adopted), and wait for one reporting `version`. Called where
-/// probation's launcher check has passed. Whatever the outcome the launcher
-/// stays: running VMs are unaffected, so a failure is shown, not rolled back.
+/// (running VMs are adopted), and wait for one reporting `version`. Called only
+/// where the launcher on disk was found to be `version`'s. Whatever the outcome
+/// the launcher stays: running VMs are unaffected, so a failure is shown, not
+/// rolled back.
 async fn request_supervisor_restart<R: crate::vm::restart::SupervisorRestart>(
     restart: &R,
     version: &str,
@@ -3594,31 +3607,58 @@ async fn request_supervisor_restart<R: crate::vm::restart::SupervisorRestart>(
     }
 }
 
-/// The production hook: the process-wide supervisor client, when this host has a
-/// `_faber_vm` supervisor at all, then ADR-0051's session supervisor where the
-/// record names the session account. Each [`ClientRestart`](crate::vm::restart::ClientRestart)
-/// is process-wide too, so its `min_interval` really holds across calls.
+type ProcessRestart = crate::vm::restart::ClientRestart<'static>;
+
+/// The restart of `_faber_vm`'s supervisor, `None` on a host with no setup
+/// record. Process-wide, like [`session_restart`], so that its `min_interval`
+/// really holds across every caller.
+fn system_restart() -> Option<&'static ProcessRestart> {
+    static RESTART: std::sync::OnceLock<ProcessRestart> = std::sync::OnceLock::new();
+    let client = crate::vm::job::process_client()?;
+    Some(
+        RESTART.get_or_init(|| {
+            ProcessRestart::new(client, crate::vm::restart::RestartPolicy::default())
+        }),
+    )
+}
+
+/// The restart of ADR-0051's session supervisor, `None` where the record names
+/// no session account.
+fn session_restart() -> Option<&'static ProcessRestart> {
+    static RESTART: std::sync::OnceLock<ProcessRestart> = std::sync::OnceLock::new();
+    let client = crate::vm::job::session_client()?;
+    Some(
+        RESTART.get_or_init(|| {
+            ProcessRestart::new(client, crate::vm::restart::RestartPolicy::default())
+        }),
+    )
+}
+
+/// The production hook: `_faber_vm`'s supervisor, when this host has one at all,
+/// then ADR-0051's session supervisor where the record names the session account.
 async fn request_production_supervisor_restart(version: &str, handle: &UpdateHandle) {
-    static RESTART: std::sync::OnceLock<crate::vm::restart::ClientRestart<'static>> =
-        std::sync::OnceLock::new();
-    static SESSION: std::sync::OnceLock<crate::vm::restart::ClientRestart<'static>> =
-        std::sync::OnceLock::new();
-    let Some(client) = crate::vm::job::process_client() else {
+    let Some(restart) = system_restart() else {
         info!("no VM supervisor on this host; nothing to restart onto launcher {version}");
         return;
     };
-    let restart = RESTART.get_or_init(|| {
-        crate::vm::restart::ClientRestart::new(client, crate::vm::restart::RestartPolicy::default())
-    });
     request_supervisor_restart(restart, version, handle).await;
-    if let Some(session) = crate::vm::job::session_client() {
-        let restart = SESSION.get_or_init(|| {
-            crate::vm::restart::ClientRestart::new(
-                session,
-                crate::vm::restart::RestartPolicy::default(),
-            )
-        });
+    if let (Some(session), Some(restart)) = (crate::vm::job::session_client(), session_restart()) {
         request_session_supervisor_restart(session, restart, version, handle).await;
+    }
+}
+
+/// [`request_supervisor_restart`], but its success does not clear a failure that
+/// is already shown: one view serves both supervisors, and the other one's
+/// failure still stands.
+async fn request_restart_keeping_failure<R: crate::vm::restart::SupervisorRestart>(
+    restart: &R,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    let before = handle.view().supervisor_restart;
+    request_supervisor_restart(restart, version, handle).await;
+    if handle.view().supervisor_restart.is_none() {
+        handle.set_supervisor_restart(before);
     }
 }
 
@@ -3638,15 +3678,7 @@ async fn request_session_supervisor_restart<C, R>(
     R: crate::vm::restart::SupervisorRestart,
 {
     match target.reach().await {
-        Ok(()) => {
-            // One view for both supervisors: the session's success must not
-            // clear a failure `_faber_vm`'s restart just reported.
-            let before = handle.view().supervisor_restart;
-            request_supervisor_restart(restart, version, handle).await;
-            if handle.view().supervisor_restart.is_none() {
-                handle.set_supervisor_restart(before);
-            }
-        }
+        Ok(()) => request_restart_keeping_failure(restart, version, handle).await,
         Err(why) => info!(
             "no macOS VM session to restart onto launcher {version} (its supervisor: {}): it \
              starts on it at the next login",
@@ -3736,6 +3768,102 @@ async fn restart_after_proof_with(
     if proof == LauncherProof::Passed {
         restart.await;
     }
+}
+
+/// One check per boot off probation (ADR-0026): bring a supervisor that runs
+/// another build than this daemon onto the launcher on disk.
+///
+/// faber starts a VM only through a supervisor of its own version, and
+/// [`restart_supervisor_after_proof`] covers only an update that passed
+/// probation. A supervisor relaunched while an update was on probation keeps
+/// running that update's launcher after the rollback, and nothing else would ever
+/// ask it to exit. Neither would anything after a probation whose launcher check
+/// could not finish or whose restart failed.
+///
+/// Each supervisor gets at most one `exit`, and only when the launcher launchd
+/// would start next is this very build; otherwise the reason is shown and nothing
+/// is sent. Running VMs are adopted, as after an update. Nothing here arms a
+/// rollback or tries twice. On probation it does nothing: a restart then waits
+/// until probation has settled.
+///
+/// May take as long as two restarts, so the caller gives it a task of its own.
+pub async fn restart_skewed_supervisors(
+    on_probation: bool,
+    paths: &UpdatePaths,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    // Nothing is sent to the session supervisor while the recorded uid is not
+    // known to be `_faber_mac`'s; no job runs through it then either.
+    let session = session_restart().filter(|_| crate::vm::session::account_trusted());
+    restart_skewed_with(
+        on_probation,
+        LAUNCHER_ASSET_NAME.is_some(),
+        [
+            ("_faber_vm's", system_restart()),
+            ("the session's", session),
+        ],
+        &paths.launcher(),
+        version,
+        handle,
+    )
+    .await;
+}
+
+/// `supervisors` pairs each supervisor's owner, for messages, with its restart:
+/// `None` where this host has no such supervisor.
+async fn restart_skewed_with<R: crate::vm::restart::SupervisorRestart>(
+    on_probation: bool,
+    ships_launcher: bool,
+    supervisors: [(&str, Option<&R>); 2],
+    launcher: &Path,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    if on_probation || !ships_launcher {
+        return;
+    }
+    for (owner, restart) in supervisors {
+        if let Some(restart) = restart {
+            restart_if_skewed(owner, restart, launcher, version, handle).await;
+        }
+    }
+}
+
+async fn restart_if_skewed<R: crate::vm::restart::SupervisorRestart>(
+    owner: &str,
+    restart: &R,
+    launcher: &Path,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    use crate::vm::client::ClientError;
+    let running = match restart.running_version().await {
+        Ok(running) if running.as_str() == version => return,
+        Ok(running) => format!("version {}", running.as_str()),
+        Err(ClientError::VersionMismatch { theirs }) => format!("protocol {theirs}"),
+        // One that is down starts on the launcher on disk by itself.
+        Err(e) => {
+            info!("{owner} VM supervisor was not checked against faber {version}: {e}");
+            return;
+        }
+    };
+    // Asked last, just before the `exit`: launchd starts whatever is on disk.
+    if let Err(why) = check_launcher_build(launcher, version, VERSION_PROBE_TIMEOUT).await {
+        let detail = format!(
+            "{owner} VM supervisor runs {running}, and a restart would not bring it to \
+             {version}: {why}"
+        );
+        warn!("VM supervisor restart onto launcher {version}: not_asked: {detail}");
+        handle.set_supervisor_restart(Some(SupervisorRestartView {
+            status: "not_asked".to_string(),
+            detail,
+            at_ms: now_ms(),
+        }));
+        return;
+    }
+    info!("{owner} VM supervisor runs {running}; restarting it onto launcher {version}");
+    request_restart_keeping_failure(restart, version, handle).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -6749,33 +6877,53 @@ mod tests {
         assert_eq!(fake.calls(), 1);
     }
 
+    use crate::vm::client::ClientError;
     use crate::vm::proto::SupervisorVersion;
     use crate::vm::restart::{RestartError, RestartOutcome, SupervisorRestart};
 
-    /// A [`SupervisorRestart`] that answers a canned result and counts calls.
+    /// A [`SupervisorRestart`] that answers canned results and records the
+    /// version of each restart asked of it.
     struct FakeRestart {
+        running: Result<SupervisorVersion, ClientError>,
         result: Result<RestartOutcome, RestartError>,
-        calls: AtomicU64,
+        asked: Mutex<Vec<String>>,
     }
 
     impl FakeRestart {
         fn new(result: Result<RestartOutcome, RestartError>) -> Self {
             Self {
+                running: Err(ClientError::Unreachable("no socket".into())),
                 result,
-                calls: AtomicU64::new(0),
+                asked: Mutex::new(Vec::new()),
             }
         }
-        fn calls(&self) -> u64 {
-            self.calls.load(Ordering::SeqCst)
+        /// A supervisor now running `version`, whose restart works.
+        fn running(version: &str) -> Self {
+            Self {
+                running: Ok(SupervisorVersion::try_from(version).unwrap()),
+                ..Self::new(Ok(RestartOutcome::Restarted {
+                    version: SupervisorVersion::try_from(DAEMON_VERSION).unwrap(),
+                }))
+            }
+        }
+        fn calls(&self) -> usize {
+            self.asked().len()
+        }
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
         }
     }
 
     impl SupervisorRestart for FakeRestart {
+        async fn running_version(&self) -> Result<SupervisorVersion, ClientError> {
+            self.running.clone()
+        }
+
         async fn restart_supervisor(
             &self,
-            _expected_version: &str,
+            expected_version: &str,
         ) -> Result<RestartOutcome, RestartError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.asked.lock().unwrap().push(expected_version.into());
             self.result.clone()
         }
     }
@@ -6844,9 +6992,7 @@ mod tests {
         request_supervisor_restart(&fake, "1.2.3", &h).await;
         assert_eq!(h.view().supervisor_restart.unwrap().status, "too_soon");
 
-        let fake = FakeRestart::new(Err(RestartError::NotAsked(
-            crate::vm::client::ClientError::NoReply,
-        )));
+        let fake = FakeRestart::new(Err(RestartError::NotAsked(ClientError::NoReply)));
         request_supervisor_restart(&fake, "1.2.3", &h).await;
         assert_eq!(h.view().supervisor_restart.unwrap().status, "not_asked");
 
@@ -6856,5 +7002,343 @@ mod tests {
         assert!(h.view().supervisor_restart.is_none());
         // Nothing here touched the boot marker: no rollback is armed.
         assert!(!paths.marker().exists());
+    }
+
+    // -- a supervisor of another build, off probation ----------------------
+
+    /// The check as a boot off probation runs it, on a platform that ships a
+    /// launcher, for a daemon at [`DAEMON_VERSION`].
+    #[cfg(unix)]
+    async fn check_skew(
+        paths: &UpdatePaths,
+        handle: &UpdateHandle,
+        system: Option<&FakeRestart>,
+        session: Option<&FakeRestart>,
+    ) {
+        restart_skewed_with(
+            false,
+            true,
+            [("_faber_vm's", system), ("the session's", session)],
+            &paths.launcher(),
+            DAEMON_VERSION,
+            handle,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    fn launcher_of_this_build(paths: &UpdatePaths) {
+        fake_launcher(paths, &format!("faber-vm {DAEMON_VERSION}"), "exit 1");
+    }
+
+    /// A supervisor of another version, older or newer, of another build of this
+    /// very version, or speaking another protocol, is asked once to restart, and
+    /// for this version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skewed_supervisor_is_restarted_once_onto_this_builds_launcher() {
+        let tmp = TempRoot::new("skew-restart");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        for version in ["1.3.0+gddddddd", "1.2.2+gddddddd", "1.2.3+gddddddd"] {
+            let fake = FakeRestart::running(version);
+            check_skew(&paths, &h, Some(&fake), None).await;
+            assert_eq!(fake.asked(), [DAEMON_VERSION], "{version}");
+        }
+        let other_protocol = FakeRestart {
+            running: Err(ClientError::VersionMismatch { theirs: 1 }),
+            ..FakeRestart::running(DAEMON_VERSION)
+        };
+        check_skew(&paths, &h, Some(&other_protocol), None).await;
+        assert_eq!(other_protocol.asked(), [DAEMON_VERSION]);
+        assert!(h.view().supervisor_restart.is_none());
+    }
+
+    /// Nothing is asked of a supervisor of this build, nor of a socket where no
+    /// supervisor of faber's answers, and neither is a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_matching_or_silent_supervisor_is_left_alone() {
+        let tmp = TempRoot::new("skew-none");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        for running in [
+            Ok(SupervisorVersion::try_from(DAEMON_VERSION).unwrap()),
+            Err(ClientError::Unreachable("no socket".into())),
+            Err(ClientError::WrongPeer { uid: 501 }),
+            Err(ClientError::NoReply),
+            Err(ClientError::Lost),
+        ] {
+            let fake = FakeRestart {
+                running,
+                ..FakeRestart::running(DAEMON_VERSION)
+            };
+            check_skew(&paths, &h, Some(&fake), Some(&fake)).await;
+            assert_eq!(fake.calls(), 0, "{:?}", fake.running);
+            assert!(h.view().supervisor_restart.is_none(), "{:?}", fake.running);
+        }
+    }
+
+    /// launchd would start whatever launcher is on disk, so one that is not this
+    /// build means no `exit`, and the row says what was found.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launcher_that_is_not_this_build_means_no_exit_and_says_why() {
+        let tmp = TempRoot::new("skew-launcher");
+        let paths = tmp.paths();
+        let refused = |why: &'static str| {
+            let paths = paths.clone();
+            async move {
+                let h = test_handle(paths.clone(), DAEMON_VERSION);
+                let fake = FakeRestart::running("1.3.0+gddddddd");
+                check_skew(&paths, &h, Some(&fake), None).await;
+                assert_eq!(fake.calls(), 0, "{why}");
+                let view = h.view().supervisor_restart.expect(why);
+                assert_eq!(view.status, "not_asked");
+                assert!(view.detail.contains(why), "{}", view.detail);
+                assert!(view.detail.contains("1.3.0+gddddddd"), "{}", view.detail);
+                assert!(!paths.marker().exists(), "no rollback is armed");
+            }
+        };
+        refused("is missing").await;
+        fake_launcher(&paths, "faber-vm 1.3.0+gddddddd", "exit 1");
+        refused("faber-vm 1.3.0+gddddddd").await;
+        // The same version of another commit is another build.
+        fake_launcher(&paths, "faber-vm 1.2.3+gddddddd", "exit 1");
+        refused("faber-vm 1.2.3+gddddddd").await;
+        write_file(&paths.launcher(), "#!/bin/sh\nexit 3\n");
+        refused("exited with").await;
+        std::fs::set_permissions(
+            paths.launcher(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        refused("running faber-vm --version").await;
+    }
+
+    /// A probation boot asks nothing: a restart waits until probation has
+    /// settled. Neither does a platform that ships no launcher, nor a host with
+    /// no setup record and so no supervisor, whatever the launcher on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_probation_or_without_a_launcher_or_a_supervisor_nothing_is_checked() {
+        let tmp = TempRoot::new("skew-gate");
+        let paths = tmp.paths();
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        let fake = FakeRestart::running("1.3.0+gddddddd");
+        for has_launcher in [false, true] {
+            if has_launcher {
+                launcher_of_this_build(&paths);
+            }
+            for (on_probation, ships_launcher, restart) in [
+                (true, true, Some(&fake)),
+                (false, false, Some(&fake)),
+                (false, true, None),
+            ] {
+                restart_skewed_with(
+                    on_probation,
+                    ships_launcher,
+                    [("_faber_vm's", restart), ("the session's", restart)],
+                    &paths.launcher(),
+                    DAEMON_VERSION,
+                    &h,
+                )
+                .await;
+                assert_eq!(fake.calls(), 0);
+                assert!(h.view().supervisor_restart.is_none());
+            }
+        }
+    }
+
+    /// Skew in one supervisor does not restart the other, a session that is down
+    /// is no failure, and one's success leaves the other's failure shown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_two_supervisors_are_checked_separately() {
+        let tmp = TempRoot::new("skew-two");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let skewed = || FakeRestart::running("1.3.0+gddddddd");
+        let current = || FakeRestart::running(DAEMON_VERSION);
+        let down = || FakeRestart::new(Ok(RestartOutcome::TimedOut));
+        for (system, session, asked) in [
+            (skewed(), current(), (1, 0)),
+            (current(), skewed(), (0, 1)),
+            (skewed(), down(), (1, 0)),
+            (down(), skewed(), (0, 1)),
+            (skewed(), skewed(), (1, 1)),
+        ] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            check_skew(&paths, &h, Some(&system), Some(&session)).await;
+            assert_eq!((system.calls(), session.calls()), asked);
+            assert!(h.view().supervisor_restart.is_none());
+        }
+
+        let failing = || FakeRestart {
+            result: Ok(RestartOutcome::TimedOut),
+            ..skewed()
+        };
+        for (system, session) in [(failing(), skewed()), (skewed(), failing())] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            check_skew(&paths, &h, Some(&system), Some(&session)).await;
+            assert_eq!((system.calls(), session.calls()), (1, 1));
+            assert_eq!(h.view().supervisor_restart.unwrap().status, "timed_out");
+        }
+    }
+
+    /// A restart that fails is shown and asked once; it arms no rollback, and
+    /// the check returns, so the daemon goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restart_off_probation_is_shown_and_arms_no_rollback() {
+        let tmp = TempRoot::new("skew-failed");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let seen = SupervisorVersion::try_from("1.3.0+gddddddd").unwrap();
+        for (result, status) in [
+            (Ok(RestartOutcome::TimedOut), "timed_out"),
+            (Ok(RestartOutcome::WrongVersion { seen }), "wrong_version"),
+            (
+                Err(RestartError::NotAsked(ClientError::NoReply)),
+                "not_asked",
+            ),
+        ] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            let fake = FakeRestart {
+                result,
+                ..FakeRestart::running("1.3.0+gddddddd")
+            };
+            check_skew(&paths, &h, Some(&fake), None).await;
+            assert_eq!(fake.calls(), 1, "{status}");
+            assert_eq!(h.view().supervisor_restart.unwrap().status, status);
+            assert!(!paths.marker().exists());
+        }
+    }
+
+    /// The class (#263): the state an update's restart repairs also arises from a
+    /// rollback. The supervisor launchd started from the failed release's launcher
+    /// outlives the files, and the restored daemon's boot moves it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_a_rollback_the_failed_releases_supervisor_is_restarted() {
+        let tmp = TempRoot::new("skew-rollback");
+        let paths = tmp.paths();
+        let live_config = paths.root.join("config.toml");
+        let marker = crash_looped_marker();
+        new_release_installed(&paths, &live_config);
+        fake_launcher(&paths, &format!("faber-vm {}", marker.from), "exit 1");
+        std::fs::rename(paths.launcher(), paths.prev_launcher()).unwrap();
+        fake_launcher(&paths, &format!("faber-vm {}", marker.to), "exit 1");
+        write_marker(&paths, &marker).unwrap();
+
+        // The failed release's third boot puts the old files back and exits.
+        let report = rollback_if_needed(&paths, &marker.to, &live_config).expect("a marker");
+        assert!(report.restored, "{report:?}");
+
+        // The restored release's boot is off probation.
+        assert_eq!(
+            rollback_if_needed(&paths, &marker.from, &live_config),
+            None,
+            "no marker is left"
+        );
+        let supervisor = FakeRestart::running(&marker.to);
+        let h = test_handle(paths.clone(), &marker.from);
+        restart_skewed_with(
+            false,
+            true,
+            [("_faber_vm's", Some(&supervisor)), ("the session's", None)],
+            &paths.launcher(),
+            &marker.from,
+            &h,
+        )
+        .await;
+        assert_eq!(supervisor.asked(), [marker.from]);
+    }
+
+    /// Over a real socket: whatever protocol the skewed supervisor speaks, it is
+    /// sent one `exit` and nothing that touches a VM, and none at all while the
+    /// launcher on disk is another build.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skewed_supervisor_receives_one_exit_and_nothing_that_touches_a_vm() {
+        use crate::vm::client::{fake, Endpoint, SupervisorClient, Timeouts};
+        use crate::vm::proto::{Empty, Reply, Request};
+        use crate::vm::restart::{ClientRestart, RestartPolicy};
+
+        const SECOND: Duration = Duration::from_secs(1);
+        let old_protocol: fake::Handler = Arc::new(|_, req| match req {
+            Request::Hello(_) => fake::Act::Reply(fake::mismatch(1)),
+            Request::Exit(_) => fake::Act::ReplyThenExit(Reply::Done(Empty {})),
+            _ => fake::Act::Hang,
+        });
+        let old_version = fake::plain("1.3.0+gddddddd", |_| fake::Act::Hang);
+        for handler in [old_version, old_protocol] {
+            for (launcher, exits) in [
+                ("faber-vm 1.3.0+gddddddd", 0),
+                ("faber-vm 1.2.3+g1a2b3c4", 1),
+            ] {
+                let tmp = TempRoot::new("skew-socket");
+                let paths = tmp.paths();
+                fake_launcher(&paths, launcher, "exit 1");
+                let dir = fake::SockDir::new();
+                let old = fake::serve(&dir.sock(), handler.clone());
+                // launchd's part: once the old one has gone, one of this build.
+                let relaunch = tokio::spawn({
+                    let (sock, exited) = (dir.sock(), old.exited.clone());
+                    async move {
+                        exited.notified().await;
+                        fake::serve(&sock, fake::plain(DAEMON_VERSION, |_| fake::Act::Hang))
+                    }
+                });
+                let client = SupervisorClient::with(
+                    Endpoint {
+                        path: dir.sock(),
+                        peer_uid: dir.euid(),
+                    },
+                    Timeouts {
+                        connect: SECOND,
+                        request: SECOND,
+                        start: SECOND,
+                        idle_reuse: 20 * SECOND,
+                    },
+                    DAEMON_VERSION,
+                );
+                let restart = ClientRestart::new(
+                    &client,
+                    RestartPolicy {
+                        deadline: 10 * SECOND,
+                        first_backoff: Duration::from_millis(20),
+                        max_backoff: Duration::from_millis(100),
+                        min_interval: 600 * SECOND,
+                    },
+                );
+                let h = test_handle(paths.clone(), DAEMON_VERSION);
+                restart_skewed_with(
+                    false,
+                    true,
+                    [("_faber_vm's", Some(&restart)), ("the session's", None)],
+                    &paths.launcher(),
+                    DAEMON_VERSION,
+                    &h,
+                )
+                .await;
+
+                let ops = old.stats.ops();
+                assert_eq!(ops.iter().filter(|op| *op == "exit").count(), exits);
+                assert!(
+                    ops.iter().all(|op| op == "hello" || op == "exit"),
+                    "{ops:?}"
+                );
+                let shown = h.view().supervisor_restart;
+                assert_eq!(shown.is_none(), exits == 1, "{shown:?}");
+                if exits == 1 {
+                    let new = client.handshake().await.unwrap();
+                    assert_eq!(new.as_str(), DAEMON_VERSION);
+                }
+                relaunch.abort();
+            }
+        }
     }
 }

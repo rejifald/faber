@@ -178,6 +178,24 @@ framework.
 
     New VMs start on the new launcher at once. Running ones finish on the old
     one.
+
+    *Amended 2026-12-28* ([#263](https://github.com/rejifald/faber/issues/263)).
+    Step 3 also runs at a boot that is not on probation. A rollback puts files
+    back and stops no process, so a supervisor that launchd started while the
+    update was on probation keeps running the update's launcher, and faber
+    refuses to start a VM through it. So such a boot checks each supervisor once,
+    `_faber_vm`'s and the session account's (ADR-0051):
+    - It answers with another version or another protocol, and the launcher on
+      disk reports exactly the daemon's build: faber asks it to exit, once, as in
+      step 3.
+    - The launcher on disk is another build, is missing or cannot run: faber
+      sends nothing, because launchd would start the same wrong binary, and shows
+      why.
+    - The versions agree, or no supervisor answers: faber does nothing.
+
+    A restart that fails is shown, is not tried again until the next boot, and
+    arms no rollback. A boot on probation still asks nothing until probation has
+    settled.
 - **Why Swift.** The framework's API is Swift and Objective-C first, and the
   helper must be a separate process under its own account in any case.
 - **It ships as a release asset,** built, attested and verified like every
