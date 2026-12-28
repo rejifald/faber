@@ -397,9 +397,10 @@ async fn look_up(
 }
 
 /// The runs (with their jobs) GitHub last changed at or after `since_ms`, newest
-/// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct [`look_up`]. A
-/// job starting or finishing updates its run, so a run untouched since the runner
-/// was admitted cannot hold its job.
+/// first and at most [`EXECUTED_LOOKUP_RUNS`] of them, for a direct [`look_up`].
+/// GitHub normally updates a run when one of its jobs starts or finishes, so older
+/// ones are left out to bound the job reads. A run whose record froze at creation is
+/// missed here; the scan and the job-start search do find it.
 ///
 /// The listings by status can leave a run out, so the unfiltered one is read as
 /// well, back to [`WIDE_SEARCH_WINDOW`] before the floor: it goes by
