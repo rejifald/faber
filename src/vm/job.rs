@@ -87,8 +87,8 @@ use super::wall_proof::CounterWall;
 use crate::audit::now_ms;
 use crate::backend::MacosVmConfig;
 use crate::docker::{
-    claim_id, withdraw_minted, MintFailed, MintedRunner, RunReport, Withdrawal, RECLAIM_WITHDRAWAL,
-    UNSTARTED_WITHDRAWAL, UNUSED_WITHDRAWAL,
+    claim_id, withdraw_lost_mint, withdraw_minted, MintFailed, MintedRunner, RunReport, Withdrawal,
+    RECLAIM_WITHDRAWAL, UNSTARTED_WITHDRAWAL, UNUSED_WITHDRAWAL,
 };
 use crate::github::Github;
 use crate::limiter::VmRun;
@@ -305,9 +305,15 @@ pub struct GithubMint<'a> {
     owner_repo: &'a str,
 }
 
+impl<'a> GithubMint<'a> {
+    pub(crate) fn new(gh: &'a Github, owner_repo: &'a str) -> Self {
+        Self { gh, owner_repo }
+    }
+}
+
 impl JitMint for GithubMint<'_> {
     async fn mint(&self, runner_name: &str, labels: &[String]) -> anyhow::Result<Minted> {
-        let jit = self
+        let jit = match self
             .gh
             .generate_jitconfig(
                 self.owner_repo,
@@ -317,7 +323,13 @@ impl JitMint for GithubMint<'_> {
                 "provision a job this host claimed, in a macOS VM",
             )
             .await
-            .map_err(|e| anyhow::Error::new(e).context(MintFailed))?;
+        {
+            Ok(jit) => jit,
+            Err(e) => {
+                withdraw_lost_mint(self.gh, self.owner_repo, runner_name, &e).await;
+                return Err(anyhow::Error::new(e).context(MintFailed));
+            }
+        };
         // The protocol's own grammar and bound; a config outside it never leaves
         // faber, and the error never quotes it.
         let config = JitConfig::try_from(jit.encoded).map_err(|e| UnfitJitConfig {
@@ -641,7 +653,7 @@ pub fn production_env<'a>(
     VmEnv {
         supervisor: ProductionSupervisor::for_macos_jobs(),
         wall: CounterWall::for_this_host(),
-        mint: GithubMint { gh, owner_repo },
+        mint: GithubMint::new(gh, owner_repo),
         jobs: global(),
     }
 }

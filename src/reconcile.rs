@@ -17358,7 +17358,7 @@ pub(crate) mod tests {
     async fn a_provisioned_run_leaves_a_labelled_mint_and_names_the_job_that_ran() {
         fn route(request: &str) -> (&'static str, &'static str) {
             if request.contains("/generate-jitconfig") {
-                return ("503 Service Unavailable", r#"{"message":"stand-in"}"#);
+                return ("422 Unprocessable Entity", r#"{"message":"stand-in"}"#);
             }
             sibling_ran(request)
         }
