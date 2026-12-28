@@ -186,10 +186,12 @@ const IDLE_RECLAIM_GRACE: Duration = Duration::from_secs(120);
 /// until launchd's `ExitTimeOut` turned a graceful stop into a SIGKILL.
 const DRAIN_RECHECK: Duration = Duration::from_secs(15);
 
-/// How far back the job-start search's wide listing reads runs by creation
-/// time (ADR-0059 §2). A job can wait hours for a runner; a run older than
-/// this that is in neither active listing is not found.
-const WIDE_SEARCH_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// How far back the unfiltered run listing is read by creation time, by the scan
+/// (ADR-0004), the job-start search (ADR-0059 §2), the executed-job lookup and
+/// the retry sweep. A job can wait hours for a runner, and GitHub cancels one
+/// still queued after a day; a run older than this that is in no status listing
+/// is not found.
+pub(crate) const WIDE_SEARCH_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a class stays in a repo's sizing cohort after it was last seen queued.
 ///
@@ -5436,7 +5438,7 @@ async fn reconcile_once(orch: &Arc<Orchestrator>) -> Result<Vec<JoinHandle<()>>,
     Ok(spawned)
 }
 
-/// Fold the runs of the created-since listing into `runs`: unfinished ones only
+/// Fold the runs of the unfiltered listing into `runs`: unfinished ones only
 /// (a `completed` run holds no job waiting for a runner, so it costs no jobs
 /// fetch), and none already there, by run id.
 fn merge_backstop_runs(runs: &mut Vec<WorkflowRun>, listed: Vec<WorkflowRun>) {
@@ -5554,16 +5556,15 @@ async fn reconcile_repo(
     // A run can surface under both statuses across the two calls; de-dup by id.
     let mut seen_runs = HashSet::new();
     runs.retain(|r| seen_runs.insert(r.id));
-    // Backstop: GitHub can list a run whose jobs are `queued` under a run-level
-    // status that is neither of the two above (`pending`, `waiting`, `requested`),
-    // and the two listings never show it: the job then waits for its 24 h
-    // cancellation with no decision and no fault. Also list the runs created in the
-    // last day, whatever their status, and judge the unfinished ones through the
-    // same path. The listing is cut to the hour, so ETag caching answers the
-    // repeats with a `304` that is not billed. A failure here is its own fault and
-    // never costs the primary listings' scan.
+    // Backstop: a run whose jobs are `queued` can be missing from both listings
+    // above, because its run-level status is another one (`pending`, `waiting`,
+    // `requested`) or because GitHub's filtered listings leave it out whatever its
+    // status. Its job then waits for its 24 h cancellation with no decision
+    // and no fault. So also read the listing with no filter, back a day, and judge
+    // the unfinished runs in it through the same path. A failure here is its own
+    // fault and never costs the primary listings' scan.
     let since = now_ms().saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
-    let (listed, backstop_err) = match orch.gh.runs_created_since(repo, since).await {
+    let (listed, backstop_err) = match orch.gh.runs_since(repo, since).await {
         Ok(listed) => (listed, None),
         Err(e) => {
             warn!("{repo}: backstop run listing failed ({e}); scanning the status listings only");
@@ -9140,11 +9141,43 @@ async fn reconcile_permissions(orch: &Arc<Orchestrator>, repos: &[String]) {
     orch.gh.set_mismatches(found);
 }
 
+/// The failed runs of `repo` the retry sweep looks through, each once: GitHub's
+/// `failure` listing, and the failed ones of the unfiltered listing, which shows
+/// runs the filtered one leaves out.
+///
+/// `updated_since` is the oldest update the sweep still acts on. The unfiltered
+/// listing goes by creation, so it is read back [`WIDE_SEARCH_WINDOW`] before that:
+/// a run can wait and work for hours before it fails. A failure to read it is
+/// logged and costs only the runs it alone would have shown; the scan reads the
+/// same listing every cycle and records the fault (`backstop_scan`).
+async fn failed_runs(
+    gh: &Github,
+    repo: &str,
+    updated_since: u64,
+) -> Result<Vec<WorkflowRun>, GithubError> {
+    let mut runs = gh.runs_with_status(repo, "failure").await?;
+    let created_since = updated_since.saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
+    match gh.runs_since(repo, created_since).await {
+        Ok(listed) => runs.extend(
+            listed
+                .into_iter()
+                .filter(|r| r.conclusion.as_deref() == Some("failure")),
+        ),
+        Err(e) => warn!(
+            "retry: the unfiltered run listing for {repo} failed ({e}); using the `failure` \
+             listing only"
+        ),
+    }
+    let mut ids = HashSet::new();
+    runs.retain(|r| ids.insert(r.id));
+    Ok(runs)
+}
+
 /// Auto-retry sweep (ADR-0003): re-run jobs that failed because faber's *own*
 /// runner was ended under them (OOM-killed at faber's cap, killed at its lifetime
 /// cap, reclaimed, frozen for good, or lost with the daemon or VM under it).
 ///
-/// Once per cycle, per repo: scan recently-failed runs; for each whose
+/// Once per cycle, per repo: scan recently-failed runs ([`failed_runs`]); for each whose
 /// `run_attempt` is under the cap and whose last update is inside the lookback
 /// window, take the jobs run by a `faber-*` runner and ask [`EndLedger::verdict`]
 /// whether faber's own audit record shows that runner ended abnormally while the
@@ -9172,7 +9205,7 @@ async fn reconcile_retries(orch: &Arc<Orchestrator>, repos: &[String]) {
         if orch.gh.blocked(repo, Permission::ActionsWrite) {
             continue;
         }
-        let runs = match orch.gh.runs_with_status(repo, "failure").await {
+        let runs = match failed_runs(&orch.gh, repo, now.saturating_sub(lookback_ms)).await {
             Ok(runs) => runs,
             Err(e) => {
                 warn!("retry: list failed runs for {repo}: {e}");
@@ -10768,8 +10801,8 @@ impl Orchestrator {
 
     /// Find the job GitHub gave `w`'s runner, by its `runner_name`, and judge it
     /// among the repository's in-progress and queued runs, every listing read
-    /// to its last page; `wide` also reads the recent runs GitHub lists under
-    /// neither. The [`Miss`](crate::job_start::Miss) says what stood in the way
+    /// to its last page; `wide` also reads the recent runs those listings leave
+    /// out. The [`Miss`](crate::job_start::Miss) says what stood in the way
     /// while there is no verdict: the job is not listed, GitHub defers saying
     /// whose code it runs, or GitHub did not answer.
     async fn judge_started_job(
@@ -10822,15 +10855,12 @@ impl Orchestrator {
     /// The run and job whose `runner_name` is `w`'s runner, if GitHub has it yet.
     ///
     /// The run the runner was minted for is read first, then every run GitHub
-    /// lists as in progress or queued. A `wide` search goes on to the runs
-    /// created in the last [`WIDE_SEARCH_WINDOW`] that GitHub has not completed,
-    /// whatever status it gives them. Jobs of an ordinary pull request have
-    /// been refused for want of a verdict after a search of the two active
-    /// listings found nothing for its whole deadline, each in a run whose
-    /// jobs had waited the better part of an hour; which status GitHub gave
-    /// those runs was not recorded, so the wide search does not depend on
-    /// one, and it logs the status of a run it finds. A completed run is left
-    /// out because its job cannot be the one waiting in the hook.
+    /// lists as in progress or queued. A `wide` search goes on to the unfiltered
+    /// listing: the runs created in the last [`WIDE_SEARCH_WINDOW`] that GitHub
+    /// has not completed, whatever status it gives them. The active listings can
+    /// leave out a run whose status is one of theirs, so the wide search
+    /// depends on no filter, and it logs the status of a run it finds. A completed
+    /// run is left out because its job cannot be the one waiting in the hook.
     async fn find_started_job(
         &self,
         w: &crate::job_start::Watch,
@@ -10862,14 +10892,14 @@ impl Orchestrator {
             return Ok(None);
         }
         let since = now_ms().saturating_sub(WIDE_SEARCH_WINDOW.as_millis() as u64);
-        for run in self.gh.runs_created_since(&w.repo, since).await? {
+        for run in self.gh.runs_since(&w.repo, since).await? {
             if run.status.as_deref() == Some("completed") || !read.insert(run.id) {
                 continue;
             }
             if let Some(job) = mine(self.gh.run_jobs(&w.repo, run.id).await?) {
                 info!(
-                    "{}: runner {}'s job {} is in run {}, which GitHub lists as {} and \
-                     under neither queued nor in_progress",
+                    "{}: runner {}'s job {} is in run {}, which only GitHub's unfiltered \
+                     listing shows, as {}",
                     w.repo,
                     w.runner,
                     job.id,
@@ -12138,6 +12168,7 @@ pub(crate) mod tests {
             workflow_id: 900,
             name: None,
             status: Some("in_progress".to_string()),
+            conclusion: None,
             actor: Some(Actor {
                 login: "owner".to_string(),
             }),
@@ -13802,6 +13833,36 @@ pub(crate) mod tests {
         assert_eq!(
             m.provision_gate(job, PROVISION_BACKOFF_BASE_MS),
             ProvisionGate::Ready
+        );
+    }
+
+    /// A provision that fails after its mint withdraws the registration at once
+    /// (rejifald/faber#163), so no connecting runner hides the job and the
+    /// throttle alone paces the next mint: every cycle finds the job unserved.
+    #[test]
+    fn provisions_that_keep_failing_mint_at_the_throttles_waits() {
+        const CYCLE_MS: u64 = 5_000;
+        let mut m = Metrics::default();
+        let job = 11;
+        let mut minted_at = Vec::new();
+        for cycle in 0..400 {
+            let now = cycle * CYCLE_MS;
+            if m.provision_gate(job, now) != ProvisionGate::BackingOff {
+                m.note_provision_attempt(job, now);
+                minted_at.push(now);
+            }
+        }
+        let waits: Vec<u64> = minted_at.windows(2).map(|w| w[1] - w[0]).collect();
+        // The second grace attempt comes on the very next cycle.
+        assert_eq!(
+            waits[..6],
+            [CYCLE_MS, 30_000, 60_000, 120_000, 240_000, 300_000]
+        );
+        assert!(
+            waits[5..]
+                .iter()
+                .all(|w| *w == PROVISION_BACKOFF_CEILING_MS),
+            "never faster than the ceiling once there: {waits:?}"
         );
     }
 
@@ -20926,7 +20987,7 @@ pub(crate) mod tests {
 
     /// `profiles()` with its gate's bypass response set to `on_bypass`.
     /// The case the wide search is for: a job starts on a faber runner in a run
-    /// GitHub lists under neither `queued` nor `in_progress`. The ordinary
+    /// that is `queued`, and that GitHub's status listings leave out. The ordinary
     /// search misses such a run, and says why; the wide one reads the recent
     /// runs GitHub has not completed and judges the job. A completed run is
     /// never read.
@@ -20941,10 +21002,10 @@ pub(crate) mod tests {
             };
             let body = if request.contains("/actions/runs?status=") {
                 r#"{"workflow_runs":[]}"#.to_string()
-            } else if request.contains("/actions/runs?created=") {
+            } else if request.contains("/actions/runs?per_page=") {
                 format!(
                     r#"{{"workflow_runs":[{},{}]}}"#,
-                    run(70, "pending"),
+                    run(70, "queued"),
                     run(80, "completed")
                 )
             } else if request.contains("/actions/runs/70/jobs") {
@@ -20982,8 +21043,8 @@ pub(crate) mod tests {
         let seen = seen.lock().unwrap();
         assert!(
             seen.iter()
-                .any(|r| r.contains("/actions/runs?created=%3E%3D") && r.contains("per_page=100")),
-            "{seen:?}"
+                .any(|r| r.contains("/actions/runs?per_page=100 ")),
+            "the listing is read with no filter: {seen:?}"
         );
         assert!(
             !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
@@ -20993,7 +21054,7 @@ pub(crate) mod tests {
 
     /// The blind spot the backstop closes: a run GitHub lists as `pending`,
     /// under neither `queued` nor `in_progress`, holds a queued job. The scan
-    /// finds it through the created-since listing and judges it like any other,
+    /// finds it through the unfiltered listing and judges it like any other,
     /// and reads no jobs of a run that is completed.
     #[tokio::test]
     async fn a_queued_job_in_a_pending_run_is_decided_through_the_backstop_listing() {
@@ -21005,7 +21066,7 @@ pub(crate) mod tests {
             };
             let body = if request.contains("/actions/runs?status=") {
                 r#"{"workflow_runs":[]}"#.to_string()
-            } else if request.contains("/actions/runs?created=") {
+            } else if request.contains("/actions/runs?per_page=") {
                 format!(
                     r#"{{"workflow_runs":[{},{}]}}"#,
                     run(70, "pending"),
@@ -21043,6 +21104,200 @@ pub(crate) mod tests {
         assert!(
             !seen.iter().any(|r| r.contains("/actions/runs/80/jobs")),
             "a completed run's jobs are not fetched: {seen:?}"
+        );
+    }
+
+    /// Scan `owner/demo` once, start none of what it would provision, and return
+    /// how many jobs that was.
+    async fn scan_once(orch: &Arc<Orchestrator>) -> usize {
+        let mut spawned = Vec::new();
+        reconcile_repo(
+            orch,
+            "owner/demo",
+            &mut spawned,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the scan succeeds");
+        for h in &spawned {
+            h.abort();
+        }
+        spawned.len()
+    }
+
+    /// The faults recorded under `scope`, as `(action, cause)`.
+    async fn faults_of(orch: &Orchestrator, scope: &str) -> Vec<(String, String)> {
+        let m = orch.metrics.lock().await;
+        m.recent_faults
+            .iter()
+            .filter(|f| f.scope == scope)
+            .map(|f| (f.action.clone(), f.cause.clone()))
+            .collect()
+    }
+
+    /// GitHub's filtered listings leave out a run that is plainly `queued`,
+    /// and the unfiltered one shows it. Its job is decided and provisioned, and
+    /// no request narrows the listing by creation time, which hid such runs too.
+    #[tokio::test]
+    async fn a_queued_run_the_filtered_listings_leave_out_is_provisioned() {
+        let (base, seen) = spawn_routed_api(|request| {
+            let body = if request.contains("/actions/runs?per_page=") {
+                r#"{"workflow_runs":[
+                    {"id":70,"event":"push","name":"CI","status":"queued","head_branch":"main",
+                     "actor":{"login":"owner"},"triggering_actor":{"login":"owner"},
+                     "repository":{"full_name":"owner/demo","private":true}}]}"#
+            } else if request.contains("/actions/runs?") {
+                r#"{"workflow_runs":[]}"#
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued","labels":["self-hosted","docker"]}]}"#
+            } else {
+                r#"{"jobs":[]}"#
+            };
+            ("200 OK", body)
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+
+        assert_eq!(scan_once(&orch).await, 1);
+        let m = orch.metrics.lock().await;
+        assert!(m.has_decision(7), "the gate's decision is recorded");
+        assert_eq!(m.counts.provisioned, 1);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|r| r.contains("created=")), "{seen:?}");
+    }
+
+    /// A failed unfiltered read is a fault of its own, and the runs of the
+    /// status listings are judged all the same.
+    #[tokio::test]
+    async fn a_failed_unfiltered_read_is_a_fault_and_the_scan_goes_on() {
+        let (base, _seen) = spawn_routed_api(|request| {
+            if request.contains("/actions/runs?per_page=") {
+                return ("502 Bad Gateway", r#"{"message":"stand-in"}"#);
+            }
+            let body = if request.contains("/actions/runs?status=queued") {
+                r#"{"workflow_runs":[
+                    {"id":70,"event":"push","name":"CI","status":"queued","head_branch":"main",
+                     "actor":{"login":"owner"},"triggering_actor":{"login":"owner"},
+                     "repository":{"full_name":"owner/demo","private":true}}]}"#
+            } else if request.contains("/actions/runs?") {
+                r#"{"workflow_runs":[]}"#
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued","labels":["self-hosted","docker"]}]}"#
+            } else {
+                r#"{"jobs":[]}"#
+            };
+            ("200 OK", body)
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+
+        assert_eq!(
+            scan_once(&orch).await,
+            1,
+            "the listed run's job is provisioned"
+        );
+        let faults = faults_of(&orch, "backstop_scan").await;
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].0, "failed");
+        assert!(faults[0].1.contains("502"), "{faults:?}");
+    }
+
+    /// The alarm for a job nobody decided on sees a run only the unfiltered
+    /// listing shows. The job here has no decision because GitHub does not say
+    /// whose code its pull request carries, poll after poll.
+    #[tokio::test]
+    async fn stale_queued_fires_for_a_run_only_the_unfiltered_listing_shows() {
+        let (base, _seen) = spawn_routed_api(|request| {
+            let body = if request.contains("/actions/runs?per_page=") {
+                r#"{"workflow_runs":[
+                    {"id":70,"event":"pull_request","name":"CI","status":"queued",
+                     "head_branch":"feature","pull_requests":[{"number":5}],
+                     "actor":{"login":"owner"},"triggering_actor":{"login":"owner"},
+                     "head_repository":{"full_name":"owner/demo","private":true},
+                     "repository":{"full_name":"owner/demo","private":true}}]}"#
+            } else if request.contains("/actions/runs?") {
+                r#"{"workflow_runs":[]}"#
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued",
+                             "created_at":"2026-03-02T10:00:00Z",
+                             "labels":["self-hosted","docker"]}]}"#
+            } else if request.contains("/pulls") {
+                return ("502 Bad Gateway", r#"{"message":"stand-in"}"#);
+            } else {
+                r#"{"jobs":[]}"#
+            };
+            ("200 OK", body)
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+
+        assert_eq!(scan_once(&orch).await, 0, "the job waits for the next poll");
+        let faults = faults_of(&orch, "stale_queued").await;
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].1.contains("run 70 job 7"), "{faults:?}");
+    }
+
+    /// The retry sweep re-runs a job faber's own runner died under in a run
+    /// GitHub's `failure` listing leaves out, and passes over a run of the
+    /// unfiltered listing that did not fail.
+    #[tokio::test]
+    async fn the_retry_sweep_finds_a_failed_run_only_the_unfiltered_listing_shows() {
+        let (base, seen) = spawn_routed_api(|request| {
+            if request.starts_with("POST ") {
+                return ("201 Created", "{}");
+            }
+            let at = |ago_ms: u64| crate::config::rfc3339_utc(now_ms() - ago_ms);
+            let run = |id: u64, conclusion: &str| {
+                format!(
+                    r#"{{"id":{id},"event":"push","name":"CI","status":"completed","conclusion":"{conclusion}","created_at":"{}","updated_at":"{}","repository":{{"full_name":"owner/demo","private":true}}}}"#,
+                    at(3 * 3_600_000),
+                    at(60_000)
+                )
+            };
+            let body = if request.contains("/actions/runs?per_page=") {
+                format!(
+                    r#"{{"workflow_runs":[{},{}]}}"#,
+                    run(70, "failure"),
+                    run(80, "success")
+                )
+            } else if request.contains("/actions/runs?") {
+                r#"{"workflow_runs":[]}"#.to_string()
+            } else {
+                format!(
+                    r#"{{"jobs":[{{"id":7,"name":"build","status":"completed","conclusion":"failure","runner_name":"faber-7-1000","started_at":"{}","completed_at":"{}"}}]}}"#,
+                    at(600_000),
+                    at(60_000)
+                )
+            };
+            ("200 OK", Box::leak(body.into_boxed_str()))
+        })
+        .await;
+        let (mut orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+        Arc::get_mut(&mut orch)
+            .expect("the only handle")
+            .cfg
+            .retry
+            .enabled = true;
+        orch.ends.lock().await.record(Ending {
+            runner: "faber-7-1000".to_string(),
+            kind: EndKind::Oom,
+            at_ms: now_ms() - 120_000,
+            executed_job_id: Some(7),
+        });
+
+        reconcile_retries(&orch, &["owner/demo".to_string()]).await;
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|r| r.contains("/actions/runs/70/rerun-failed-jobs")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("/actions/runs/80/")),
+            "a run that did not fail is not read: {seen:?}"
         );
     }
 

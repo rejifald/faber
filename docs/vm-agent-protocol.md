@@ -465,7 +465,9 @@ The supervisor keeps the console of a job VM that stopped without finishing as
 `job-<image>-failed-latest.log` ([the supervisor
 protocol](vm-supervisor-protocol.md#the-kept-console-logs)), and faber's error
 for the job names its stop reason and the command to read it:
-`sudo cat -v /var/db/faber-mac/state/job-<image>-failed-latest.log`.
+`sudo cat -v <state>/job-<image>-failed-latest.log`. `<state>` belongs to the
+supervisor that ran the VM: `/var/db/faber-mac/state` on a host with the session
+account, `/var/db/faber-vm/state` (`_faber_vm`'s) on one without it.
 
 ### The runner's exit
 
