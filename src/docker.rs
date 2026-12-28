@@ -50,7 +50,7 @@ use tracing::{debug, info, warn};
 
 use crate::cpu::{CpuStat, CpuTally};
 use crate::footprint::IoBytes;
-use crate::github::{Deregistration, Github};
+use crate::github::{Deregistration, Github, GithubError};
 use crate::untrusted;
 
 /// How long to wait for the per-job dind daemon to accept connections.
@@ -289,7 +289,9 @@ impl Default for RegistryAuth {
 /// request by anyone who isn't the repo's owner, an organization member or a
 /// collaborator. `[gate] allow_public_repos` lifts neither refusal, but a public
 /// repo is served at the operator's own risk (ADR-0059 §7): a runner can be handed
-/// a refused job, which only the check at job start then stops.
+/// a refused job. The check at job start then always stops third-party code; any
+/// other trust refusal, such as a collaborator's fork PR, still runs under the
+/// default `on_bypass = "record"` and can write this volume.
 ///
 /// It is marked [`KIND_CACHE`], which is not one of [`crate::sweep`]'s per-job
 /// kinds, so the janitor's volume listing excludes it outright and its orphan
@@ -1301,7 +1303,7 @@ pub async fn run_one(
 
     // Mint the JIT config immediately before launch — it expires ~60 min out.
     // Marked, so the cause names the mint rather than the sandbox (#89).
-    let jit = gh
+    let jit = match gh
         .generate_jitconfig(
             owner_repo,
             runner_name,
@@ -1310,7 +1312,13 @@ pub async fn run_one(
             "provision a job this host claimed",
         )
         .await
-        .map_err(|e| anyhow::Error::new(e).context(MintFailed))?;
+    {
+        Ok(jit) => jit,
+        Err(e) => {
+            withdraw_lost_mint(gh, owner_repo, runner_name, &e).await;
+            return Err(anyhow::Error::new(e).context(MintFailed));
+        }
+    };
 
     // What a reclaim has to withdraw from GitHub before it may kill this runner,
     // or abandon the ramp that would launch it: the runner this process just
@@ -1442,6 +1450,69 @@ async fn settle_provision<T>(
         }
     }
     (result, torn_down)
+}
+
+/// Withdraw what a mint that ended in `error` may have registered as `runner_name`
+/// although its answer never arrived. Such a registration counts as connecting
+/// supply and hides its own queued job until the stale-runner sweep removes it.
+///
+/// Nothing is sent, not even a read, unless GitHub may have acted on the mint
+/// ([`GithubError::may_have_landed`]): after a refusal, a runner of that name would
+/// not be this mint's. With no id to go by, the runner is looked up by its exact
+/// name, and only one that is offline and idle is withdrawn. The configuration was
+/// lost, so nothing can have started this mint's runner: one that is online or busy
+/// is not it. Should a job reach it after the look, GitHub refuses the `DELETE`
+/// (ADR-0017).
+///
+/// Cleanup only: the mint's own error is what the caller returns. A registration
+/// that lands after the look is left to the sweep, like one that cannot be withdrawn.
+pub(crate) async fn withdraw_lost_mint(
+    gh: &Github,
+    owner_repo: &str,
+    runner_name: &str,
+    error: &GithubError,
+) {
+    if !error.may_have_landed() {
+        return;
+    }
+    let left = "the stale-runner sweep removes it if it is there";
+    let found = match gh.runner_named(owner_repo, runner_name).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(
+                "runner {runner_name}: its mint's answer was lost, and GitHub cannot be asked for \
+                 it ({e}) — {left}"
+            );
+            return;
+        }
+    };
+    if found.busy || found.status != "offline" {
+        warn!(
+            "runner {runner_name}: its mint's answer was lost, but GitHub lists it as {}{} — \
+             left alone",
+            found.status,
+            if found.busy { " and busy" } else { "" }
+        );
+        return;
+    }
+    let minted = MintedRunner::from_mint(owner_repo, runner_name, Some(found.id));
+    match withdraw_minted(gh, Some(minted), UNSTARTED_WITHDRAWAL).await {
+        Withdrawal::Withdrawn => {
+            info!(
+                "runner {runner_name}: its mint's answer was lost — its registration is \
+             withdrawn"
+            )
+        }
+        Withdrawal::JobAssigned => warn!(
+            "runner {runner_name}: its mint's answer was lost, and GitHub reports a job assigned \
+             to it — left alone"
+        ),
+        Withdrawal::Failed(e) => warn!(
+            "runner {runner_name}: its mint's answer was lost, and its registration could not be \
+             withdrawn ({e}) — {left}"
+        ),
+    }
 }
 
 /// The JIT mint failed: the context on a [`run_one`] error that started no
@@ -1580,11 +1651,15 @@ pub(crate) struct Registration<'a> {
 /// # The rule (#105)
 ///
 /// faber writes to GitHub about a runner only when the target comes from its own
-/// record of minting it. Today that write is a reclaim withdrawing the runner's
-/// registration (ADR-0017). The record is one of two things:
+/// record of minting it. That write withdraws the runner's registration, at a reclaim
+/// (ADR-0017) or after a provision that failed before its runner started. The
+/// stale-runner sweep is apart: it works from GitHub's own listing. The record is one
+/// of two things:
 ///
 /// - **This process minted it.** The name it registered and the id
-///   `generate-jitconfig` answered with ([`MintedRunner::from_mint`]).
+///   `generate-jitconfig` answered with ([`MintedRunner::from_mint`]). When that answer
+///   was lost, GitHub's runner list supplies the id for that exact name
+///   ([`withdraw_lost_mint`]).
 /// - **An earlier process did.** The `mint` line that process wrote to the audit
 ///   log when it chose the name ([`MintedRunner::recorded`]). The container that
 ///   claims to be the runner must match that line exactly, repo and name. GitHub's
@@ -10241,6 +10316,152 @@ pub(crate) mod tests {
                 line["reason"], UNUSED_WITHDRAWAL,
                 "{status}: audited as a registration no runner was launched for"
             );
+        }
+    }
+
+    // --- a mint whose answer is lost withdraws what it may have registered -----
+
+    const MINT: &str = "POST /repos/owner/demo/actions/runners/generate-jitconfig";
+    const LOOKUP: &str = "GET /repos/owner/demo/actions/runners?name=faber-7-1000";
+
+    /// GitHub's runner list for the name, holding one runner in the given state.
+    fn listed_runner(status: &str, busy: bool) -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"total_count":1,"runners":[{{"id":30543,"name":"faber-7-1000","os":"unknown","status":"{status}","busy":{busy},"labels":[]}}]}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// The macOS VM mint's error for the same runner, against a GitHub that does not
+    /// mint it.
+    async fn failed_vm_mint(gh: &Github) -> anyhow::Error {
+        use crate::vm::job::{GithubMint, JitMint};
+        let mint = GithubMint::new(gh, "owner/demo");
+        match mint.mint("faber-7-1000", &["faber".to_string()]).await {
+            Ok(_) => panic!("the mint failed"),
+            Err(e) => e,
+        }
+    }
+
+    /// The mint answers `mint` (`None`: the connection closes unanswered), and the
+    /// runner list holds `runners`. The requests `run_one` and the VM's mint each
+    /// send must be `expected`, and the error stays the mint's.
+    async fn assert_after_mint(
+        mint: Option<(u16, &'static str)>,
+        runners: &'static str,
+        expected: &[&str],
+    ) {
+        let answers = move |request: &str| {
+            if request == MINT {
+                return mint;
+            }
+            Some(if request.starts_with("GET ") {
+                (200, runners)
+            } else {
+                (204, "")
+            })
+        };
+        let (base, seen) = routed_api(answers).await;
+        let gh = Github::at(base);
+        let (_reclaim, cancel) = watch::channel(false);
+        let error = run_one(
+            &gh,
+            "owner/demo",
+            "faber-7-1000",
+            &["docker".to_string()],
+            &cfg(),
+            &Limits::default(),
+            &ClaimMarks::default(),
+            cancel,
+        )
+        .await
+        .expect_err("the mint failed");
+        assert!(error.downcast_ref::<MintFailed>().is_some(), "{mint:?}");
+        assert!(error.downcast_ref::<GithubError>().is_some(), "{mint:?}");
+        assert_eq!(*seen.lock().unwrap(), expected, "Docker, {mint:?}");
+
+        let (base, seen) = routed_api(answers).await;
+        let error = failed_vm_mint(&Github::at(base)).await;
+        assert!(error.downcast_ref::<MintFailed>().is_some(), "{mint:?}");
+        assert_eq!(*seen.lock().unwrap(), expected, "macOS VM, {mint:?}");
+    }
+
+    /// An unanswered mint, one whose answer cannot be read and a server error may
+    /// each have registered the runner. It is found by name and withdrawn once.
+    #[tokio::test]
+    async fn a_mint_whose_answer_is_lost_withdraws_the_idle_runner_of_its_name() {
+        for mint in [
+            None,
+            Some((201, "{\"runner\":")),
+            Some((502, r#"{"message":"Bad Gateway"}"#)),
+        ] {
+            let idle = listed_runner("offline", false);
+            assert_after_mint(mint, idle, &[MINT, LOOKUP, WITHDRAWN]).await;
+            // Nothing registered: nothing to withdraw.
+            let none = r#"{"total_count":0,"runners":[]}"#;
+            assert_after_mint(mint, none, &[MINT, LOOKUP]).await;
+        }
+    }
+
+    /// A refused mint registered nothing, so a runner of that name is not its own:
+    /// GitHub is neither asked about it nor told to remove it.
+    #[tokio::test]
+    async fn a_refused_mint_sends_nothing_more() {
+        for refusal in [401, 403, 404, 409, 422, 429] {
+            let mint = Some((refusal, r#"{"message":"no"}"#));
+            assert_after_mint(mint, listed_runner("offline", false), &[MINT]).await;
+        }
+        for error in [
+            GithubError::Token("none stored".into()),
+            GithubError::Refused("a name that is not faber's".into()),
+        ] {
+            assert!(!error.may_have_landed(), "{error}");
+        }
+    }
+
+    /// A refusal whose body is cut short is still a refusal, not a lost answer.
+    #[tokio::test]
+    async fn a_refusal_whose_body_is_cut_short_sends_nothing_more() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh = Github::at(format!("http://{}", listener.local_addr().unwrap()));
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request_complete(&buf) {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let cut = b"HTTP/1.1 403 X\r\nContent-Length: 500\r\n\r\n{";
+                let _ = sock.write_all(cut).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let error = failed_vm_mint(&gh).await;
+        assert!(
+            matches!(
+                error.downcast_ref::<GithubError>(),
+                Some(GithubError::Status { status: 403, .. })
+            ),
+            "{error:#}"
+        );
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A runner that is online or busy is never withdrawn, whatever became of the
+    /// mint's answer.
+    #[tokio::test]
+    async fn a_lost_mint_never_removes_a_runner_that_is_connected_or_working() {
+        for (status, busy) in [("online", true), ("online", false), ("offline", true)] {
+            assert_after_mint(None, listed_runner(status, busy), &[MINT, LOOKUP]).await;
         }
     }
 

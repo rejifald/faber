@@ -91,6 +91,20 @@ pub enum GithubError {
     Refused(String),
 }
 
+impl GithubError {
+    /// Whether GitHub may have acted on the write that ended in this error: it was
+    /// sent, and the answer was lost, could not be read, or was a server error. A
+    /// refusal (any other status) and a request that never left are definite.
+    pub(crate) fn may_have_landed(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_connect() && !e.is_builder(),
+            Self::Decode(_) | Self::Unexpected(_) => true,
+            Self::Status { status, .. } => (500..600).contains(status),
+            Self::Token(_) | Self::StaleCache(_) | Self::Refused(_) => false,
+        }
+    }
+}
+
 /// The body of `resp`, refused once it is over `max` bytes: at once when the
 /// declared length says so, and otherwise by counting the bytes as they arrive.
 /// Nothing decompresses on faber's client, and `chunk` yields what is kept in
@@ -3094,6 +3108,16 @@ impl Github {
         let exhausted = rate_limit_exhausted(&resp);
         let text = match resp.text().await {
             Ok(text) => text,
+            // A refusal is an answer even when its body is cut short: it must not
+            // read as one that was lost ([`GithubError::may_have_landed`]).
+            Err(e) if !status.is_success() => {
+                self.audit_write(write, status.as_str()).await;
+                return Err(GithubError::Status {
+                    status: status.as_u16(),
+                    url,
+                    body: format!("(body not read: {})", with_causes(&e)),
+                });
+            }
             Err(e) => {
                 let e = GithubError::from(e);
                 self.audit_write(write, &write_result(&e)).await;

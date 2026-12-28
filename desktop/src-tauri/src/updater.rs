@@ -488,6 +488,10 @@ impl FirstSeen {
     /// Take GitHub's answer about `version` and return when the app first saw it
     /// published, recording `now_ms` if that is now. A release GitHub does not serve
     /// as published loses its record, so it starts a new wait if it returns.
+    ///
+    /// A recorded release is not asked about again until it is fetched to be staged
+    /// ([`FirstSeen::due`]), so one withdrawn and published again before that keeps
+    /// its record (ADR-0034).
     pub fn note(&mut self, version: &str, served: Option<&Release>, now_ms: u64) -> Option<u64> {
         if !is_published(served, &format!("v{version}")) {
             self.hold_off(now_ms);

@@ -5579,18 +5579,34 @@ async fn reconcile_repo(
     };
     orch.observe_fault(repo, "backstop_scan", backstop_err)
         .await;
+    let from_status_listings = runs.len();
     merge_backstop_runs(&mut runs, listed);
     // A new push or pull_request run is the event that refreshes the repo's git
     // mirror (ADR-0035 §1): faber has no webhook. A no-op with mirrors off.
     crate::git_mirror::global().observe_runs(repo, runs.iter().map(|r| (r.id, r.event.as_str())));
 
     // Fetch each run's jobs (network), then hand the assembled set to the
-    // I/O-free decision seam.
+    // I/O-free decision seam. A run only the backstop found is one whose GitHub
+    // records already disagree, so its jobs not being readable is a fault of its own
+    // and costs that run alone, never the runs of the status listings.
     let mut run_jobs: Vec<(WorkflowRun, Vec<Job>)> = Vec::with_capacity(runs.len());
-    for run in runs {
-        let jobs = orch.gh.run_jobs(repo, run.id).await?;
-        run_jobs.push((run, jobs));
+    let mut backstop_jobs_err = None;
+    for (position, run) in runs.into_iter().enumerate() {
+        match orch.gh.run_jobs(repo, run.id).await {
+            Ok(jobs) => run_jobs.push((run, jobs)),
+            Err(e) if position < from_status_listings => return Err(e),
+            Err(e) => {
+                warn!(
+                    "{repo}: cannot read the jobs of run {}, which only the unfiltered listing \
+                     shows ({e}); skipping it this scan",
+                    run.id
+                );
+                backstop_jobs_err.get_or_insert_with(|| e.to_string());
+            }
+        }
     }
+    orch.observe_fault(repo, "backstop_jobs", backstop_jobs_err)
+        .await;
 
     // Which job GitHub actually gave each of our runners, and which jobs are still
     // live. Both read the scan we just did, before it's consumed by the decision
@@ -16187,7 +16203,7 @@ pub(crate) mod tests {
     /// A stand-in for api.github.com that records each request line and answers
     /// it with whatever `route` gives for that line: a status and a JSON body.
     pub(crate) async fn spawn_routed_api(
-        route: fn(&str) -> (&'static str, &'static str),
+        route: impl Fn(&str) -> (&'static str, &'static str) + Send + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -17193,7 +17209,7 @@ pub(crate) mod tests {
     /// An orchestrator whose log holds `mint`, the line faber wrote for
     /// `faber-7-1000`, against a GitHub that answers with `route`.
     async fn restarted_orch(
-        route: fn(&str) -> (&'static str, &'static str),
+        route: impl Fn(&str) -> (&'static str, &'static str) + Send + 'static,
         mint: Option<Record>,
     ) -> (
         Arc<Orchestrator>,
@@ -17342,7 +17358,7 @@ pub(crate) mod tests {
     async fn a_provisioned_run_leaves_a_labelled_mint_and_names_the_job_that_ran() {
         fn route(request: &str) -> (&'static str, &'static str) {
             if request.contains("/generate-jitconfig") {
-                return ("503 Service Unavailable", r#"{"message":"stand-in"}"#);
+                return ("422 Unprocessable Entity", r#"{"message":"stand-in"}"#);
             }
             sibling_ran(request)
         }
@@ -21246,6 +21262,74 @@ pub(crate) mod tests {
         assert_eq!(faults.len(), 1, "{faults:?}");
         assert_eq!(faults[0].0, "failed");
         assert!(faults[0].1.contains("502"), "{faults:?}");
+    }
+
+    /// A run only the unfiltered listing shows, whose jobs cannot be read, costs
+    /// itself alone: the listed run is judged, and the fault clears once the jobs
+    /// can be read again. A run of the status listings still fails the scan.
+    #[tokio::test]
+    async fn unreadable_jobs_of_a_backstop_run_are_a_fault_and_the_scan_goes_on() {
+        fn run(id: u64) -> String {
+            format!(
+                r#"{{"id":{id},"event":"push","name":"CI","status":"queued","head_branch":"main","actor":{{"login":"owner"}},"triggering_actor":{{"login":"owner"}},"repository":{{"full_name":"owner/demo","private":true}}}}"#
+            )
+        }
+        let unreadable = Arc::new(AtomicU64::new(71));
+        let route = unreadable.clone();
+        let (base, _seen) = spawn_routed_api(move |request| {
+            let failing = route.load(Ordering::SeqCst);
+            if request.contains(&format!("/actions/runs/{failing}/jobs")) {
+                return ("502 Bad Gateway", r#"{"message":"stand-in"}"#);
+            }
+            let body = if request.contains("/actions/runs?per_page=") {
+                format!(r#"{{"workflow_runs":[{},{}]}}"#, run(71), run(70))
+            } else if request.contains("/actions/runs?status=queued") {
+                format!(r#"{{"workflow_runs":[{}]}}"#, run(70))
+            } else if request.contains("/actions/runs?") {
+                r#"{"workflow_runs":[]}"#.to_string()
+            } else if request.contains("/actions/runs/70/jobs") {
+                r#"{"jobs":[{"id":7,"name":"build","status":"queued","labels":["self-hosted","docker"]}]}"#.to_string()
+            } else {
+                r#"{"jobs":[]}"#.to_string()
+            };
+            ("200 OK", Box::leak(body.into_boxed_str()))
+        })
+        .await;
+        let (orch, _tmp) = test_orch_on(profiles(), Github::at(base));
+
+        assert_eq!(
+            scan_once(&orch).await,
+            1,
+            "the listed run's job is provisioned"
+        );
+        let faults = faults_of(&orch, "backstop_jobs").await;
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].0, "failed");
+        assert!(faults[0].1.contains("502"), "{faults:?}");
+
+        unreadable.store(0, Ordering::SeqCst);
+        scan_once(&orch).await;
+        let actions: Vec<String> = faults_of(&orch, "backstop_jobs")
+            .await
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect();
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(actions.contains(&"recovered".to_string()), "{actions:?}");
+
+        unreadable.store(70, Ordering::SeqCst);
+        let (mut spawned, mut seen, mut live, mut started) =
+            (Vec::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        let scan = reconcile_repo(
+            &orch,
+            "owner/demo",
+            &mut spawned,
+            &mut seen,
+            &mut live,
+            &mut started,
+        )
+        .await;
+        assert!(scan.is_err(), "a listed run's jobs are not skipped");
     }
 
     /// The alarm for a job nobody decided on sees a run only the unfiltered

@@ -227,7 +227,15 @@ record and in the listing with no filter, and in none of the `status`, `created`
   ([ADR-0059](0059-the-gate-runs-again-when-a-job-starts.md) §2), the lookup of the job
   a runner ran, and the retry sweep
   ([ADR-0003](0003-auto-retry-faber-caused-failures.md)), the last two beside their
-  status listings.
+  status listings. One gap stays: the lookup of the job a runner ran keeps to runs
+  updated since the runner was admitted, so it misses a run whose record froze at
+  creation. The scan and the job-start search do find such a run.
+- **Unreadable jobs cost one run.** If GitHub does not serve the jobs of a run that only
+  this listing shows, the scan skips that run and goes on. That is a `backstop_jobs`
+  fault, recorded when it starts and again when it clears. A run from the status
+  listings still fails the repo's scan.
 - **Cost.** One request per repo per scan, and one more for each further 100 runs the
   repo created in the last 24 hours. Pages go through the ETag cache, so an unchanged
-  one is an unbilled `304`.
+  one is an unbilled `304`. With `[retry]` on, the sweep reads the listing again in the
+  same cycle, back its lookback plus 24 hours. A page that changed between the two reads
+  is billed twice; an unchanged one is a `304`.

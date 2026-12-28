@@ -69,8 +69,12 @@ clock, which its floor exists not to trust.
 - **It does not poll.** The app asks once per release for this record, and after a
   failure not again for one poll interval (30 minutes), whichever release is named.
 - **Where it is kept.** In `first_seen.json`, beside the app's preferences, which
-  `_faber` cannot write. A release that GitHub stops serving as published loses its
-  record. A time in the future counts as now, and so does an unreadable file.
+  `_faber` cannot write. A release that the app finds no longer published when it
+  fetches it loses its record. The app does not re-check a recorded release before that
+  fetch, so one withdrawn and published again in between keeps its record, and the app's
+  own wait may already be over. The daemon's wait covers that unless it is shorter than
+  the app's, or the daemon lies. A time in the future counts as now, and so does an
+  unreadable file.
 
 This replaces the "Its own maturity floor" text below where it names `published_at`
 alone, and the part of "The app polls GitHub on its own" that rejects a first-seen
