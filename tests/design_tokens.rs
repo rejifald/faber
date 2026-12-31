@@ -522,7 +522,22 @@ const ON_FILLS: &[(&str, &str, f64, &str)] = &[
         "accent-text",
         "accent-soft",
         TEXT,
-        "the panel's PR chip, pinned badge, and the selected dashboard nav row with its count",
+        "the panel's PR chip and pinned badge, and an accent status badge",
+    ),
+    // The neutral fill under a selected nav row and an on filter row
+    // (docs/design/decisions/the-accent-is-a-mark-never-a-surface.md).
+    (
+        "fg-strong",
+        "border",
+        TEXT,
+        "the label of a selected nav row or an on filter row",
+    ),
+    ("fg", "border", TEXT, "a count on a selected or on row"),
+    (
+        "accent-text",
+        "border",
+        LARGE_OR_MARK,
+        "the selected nav row's icon",
     ),
     ("green", "green-soft", TEXT, "running pill"),
     ("red", "red-soft", TEXT, "offline and refused badges"),

@@ -13,10 +13,13 @@ end hold for any user interface (§ General rules); a faber rule that departs fr
 and gives the reason (§ Overrides of the general rules).
 
 A design review reads this file on every UI PR, and each heading below becomes a row of the
-review.
+review. It also reads every accepted [design decision record](decisions/README.md) (DDR) whose
+**applies-to** names a surface the PR touches.
 
 Each rule says **why** and how it is **enforced**: `test` or `review`. Its source is an ADR, a
-design doc, or an owner decision with its date.
+design doc, a DDR, or an owner decision with its date. A rule decided in a DDR is stated here in
+a line or two and links its record, which holds the reasoning, what was considered, and the
+sweep.
 
 faber has two surfaces:
 
@@ -76,6 +79,14 @@ faber has two surfaces:
   One exception: while a dismissed row's cause is still active, its "N dismissed" line stays,
   even with every other row gone ([ADR-0064](../adrs/0064-a-warning-that-does-not-stop-jobs-can-be-dismissed.md)
   § 2: nothing disappears silently). *Source:* owner, 2026-11-01 (#483 design review).
+- **Each fact appears once per surface**
+  ([DDR](decisions/each-fact-appears-once-per-surface.md)). A dashboard screen states a fact and
+  offers an action once: when the shell and the view inside it would both show it, the view
+  keeps it. So the sidebar's update card is not drawn on a view that offers the update itself,
+  Maintenance in its Updates tile and Overview in its alarm until that is dismissed. A nav count
+  is the way to a fact, not a second copy. *Why:* with an update ready, Maintenance and Overview
+  each drew Install now twice. *Source:* owner, 2026-12-25. *Enforced:* test
+  (`ui/scripts/dashboard.test.mjs`) for the update; review for anything new in the shell.
 
 ## Navigation
 
@@ -94,7 +105,8 @@ faber has two surfaces:
   and the front door's one list of view paths (`src/control.rs`).
 
 - **Left-click on the menu-bar icon opens the popover.** It closes on blur. Its **⋯** menu
-  holds the panel, the dashboard, Start at login, and Quit. *Source:* `popover.md`.
+  holds Limits, Settings, the panel, the dashboard in the browser, Start at login, the app's
+  update wait, and Quit. *Source:* `popover.md`.
 - **The ⋯ menu is HTML drawn as a macOS menu, not a native `NSMenu`,** because a native menu
   takes key focus and the popover closes on blur. Escape or a click outside closes it.
   ⌘⇧F and ⌘Q work with the menu closed. *Source:* `popover.md`, owner 2026-10-17.
@@ -116,7 +128,7 @@ faber has two surfaces:
 - **Contrast meets WCAG AA:** 4.5:1 for text, 3:1 for large text and UI marks (focus rings,
   tab underlines, checkboxes, status dots, note markers), in both themes and on every page
   surface. Accent-coloured text, focus rings, tab underlines and checkboxes use
-  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the gauge arc, the budget
+  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the budget
   bar, the primary behind `--accent-ink`, the logo); it is too light for text.
   *Why:* the dashboard's light mode put amber links on the page at 2.69:1. *Source:* owner,
   2026-10-18. *Enforced:* test (`tests/design_tokens.rs`, over the token pairs in
@@ -135,9 +147,26 @@ faber has two surfaces:
 - **A genuine one-off** (a mask stop, a fully transparent fade stop) carries
   `/* design-tokens: allow (<reason>) */` on the same line. The test rejects a marker without
   a reason.
-- **The binding ring takes the accent, or amber while something waits.** Attention rows are
-  coloured by severity: red, then amber, then neutral. *Source:* `popover.md`. *Enforced:*
-  review.
+- **Colour on a gauge means a job waits**
+  ([DDR](decisions/colour-on-a-gauge-means-a-job-waits.md)). The binding gate's caption and
+  bar are strong ink, and amber only while a claim is parked there. No gauge takes the accent,
+  and the fit mark is cut out of a fill that passes it. *Why:* the accent is amber, so "binds"
+  and "something waits" were one hue, and an idle card's one coloured mark read as a warning.
+  *Source:* owner, 2026-12-25 (was: the accent, or amber while something waits). *Enforced:*
+  test (`ui/scripts/popover.test.mjs`).
+- **The accent is a mark, never a surface**
+  ([DDR](decisions/the-accent-is-a-mark-never-a-surface.md)). It colours a word, an icon, a
+  link, a ring, an underline, a bar's fill and the one filled primary, and never fills a row, a
+  card or a region. A row that is selected, on, or changed and unsaved rests on a neutral fill
+  (`--border` for the nav's selected row and an on filter row, `--surface-2` for an unsaved row
+  in Settings) and may carry the accent on a mark inside it. A count on such a fill takes the
+  ink. Severity washes, the filled primary and an accent `StatusBadge` are not bound. *Why:* the
+  accent is amber, so a row washed in it read as a row that warns. *Source:* owner, 2026-12-25
+  (was: the accent wash on the selected nav row, dashboard O11, and on unsaved rows).
+  *Enforced:* test (`ui/scripts/design-rules.test.mjs`; `tests/design_tokens.rs` for the
+  contrast on the fills).
+- **Attention rows are coloured by severity:** red, then amber, then neutral. *Source:*
+  `popover.md`. *Enforced:* review.
 
 ## Scales
 
@@ -194,6 +223,11 @@ faber has two surfaces:
 
 - **Pause/Resume is the popover's one button.** Reconcile is a small secondary control,
   because the daemon reconciles on its own. *Source:* `popover.md`. *Enforced:* review.
+- **A menu's items are regular weight**
+  ([DDR](decisions/menu-items-are-regular-weight.md)). Weight never marks one item among the
+  others: the danger tone, the check and the faint shortcut do. *Why:* every item was semibold,
+  the weight the card keeps for what it wants read first. *Source:* owner, 2026-12-25.
+  *Enforced:* test (`ui/scripts/popover-app.test.mjs`, over the kit's `Menu`).
 - **Every control sizes from one ladder, the kit's `size` prop** ([ADR-0039](../adrs/0039-every-control-sizes-from-one-ladder.md), ADR-0042,
   owner 2026-10-18). `sm` is 20 px, for inline row actions and chips. `md` is 26 px, for menu
   items, the ⋯ button, tabs and inputs. `lg` is 32 px, for a surface's own actions. Each step
@@ -244,6 +278,12 @@ faber has two surfaces:
   whole row that is one button and sits on the ladder (a settings profile row). *Source:*
   owner 2026-10-31 (popover/fold.md, #450 design review). *Enforced:* review; the catalogue
   states it in RowButton's use line.
+- **A row of buttons wraps and never shares equal widths**
+  ([DDR](decisions/a-row-of-buttons-wraps-and-never-shares-equal-widths.md)). When two or more
+  buttons do not fit on one line, the last ones move to the next line inside the row's own box,
+  keeping the row's alignment; each button keeps the width of its own label. *Why:* a
+  confirmation's label longer than today's ran past the popover card's edge. *Source:* owner,
+  2026-12-25. *Enforced:* test (`ui/scripts/design-rules.test.mjs`).
 
 ## Icons
 
@@ -285,6 +325,19 @@ faber has two surfaces:
   row, owner, 2026-11-28. *Enforced:* test (`ui/scripts/dashboard.test.mjs`) and review: a new
   hint is asked "is the figure this host's, does the row name what the fix accepts, and does
   its cause already have a row?".
+- **Every screen ships four states** ([DDR](decisions/every-screen-ships-four-states.md)): a
+  view that reads data draws loading, ready, empty and failed. Loading is a line that says what
+  is being read, never a skeleton. Failed says what could not be read, in the daemon's words,
+  with Retry beside it. A view drawn from the polled state takes the shell's connecting and
+  stale states as its own, and the next poll as its retry. *Why:* a failed Jobs read was a red
+  line with nothing to press. *Source:* owner, 2026-12-25. *Enforced:* test
+  (`ui/scripts/design-rules.test.mjs`, `ui/scripts/reads.test.mjs`) and the catalogue check.
+- **An empty view says whether it is off, new or quiet**
+  ([DDR](decisions/an-empty-view-says-whether-it-is-off-new-or-quiet.md)), in a sentence with a
+  verb: what is turned off and where to turn it on, what will show here and when, or which range
+  or filter matched nothing and what to try. A filter that matches nothing says it is the
+  filter. *Source:* owner, 2026-12-25. *Enforced:* test (`ui/scripts/jobs.test.mjs`) for the
+  Jobs tables; review for a new table's line.
 - **Every state has a story.** The React kit's stories run in Storybook (`npm run storybook`
   in `ui/`, [ADR-0043](../adrs/0043-stories-run-in-storybook.md)), with Theme and Text size
   switches in the toolbar. Each state in a part's `@states` docstring has its own story, and

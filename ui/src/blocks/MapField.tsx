@@ -59,7 +59,7 @@ export function MapField({ field, entries, loaded, onChange, profile, empty = 'N
             const removed = !(name in entries);
             const at = Object.keys(entries).indexOf(name);
             return (
-              <li key={name} className={`flex items-center gap-sm border-b border-border-soft px-md py-2xs last:border-b-0 ${removed ? 'bg-accent-soft' : ''}`}>
+              <li key={name} className={`flex items-center gap-sm border-b border-border-soft px-md py-2xs last:border-b-0 ${removed ? 'bg-surface-2' : ''}`}>
                 <span className={`w-1/3 shrink-0 font-mono text-small font-medium wrap-anywhere ${removed ? 'text-muted line-through' : 'text-fg-strong'}`}>{name}</span>
                 {removed ? (
                   <>

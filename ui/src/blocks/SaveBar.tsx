@@ -57,7 +57,7 @@ export function SaveBar({ changes, saving = false, summary, onDiscard, onSave }:
     <div
       role="region"
       aria-label="Unsaved changes"
-      className="flex items-center gap-lg rounded-md border border-border bg-elevate px-lg py-sm shadow-floating"
+      className="flex flex-wrap items-center gap-lg rounded-md border border-border bg-elevate px-lg py-sm shadow-floating"
     >
       <p aria-live="polite" className="min-w-0 flex-1 text-small text-fg">
         {summary ?? saveBarText(changes)}

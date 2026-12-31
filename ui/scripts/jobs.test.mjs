@@ -112,3 +112,11 @@ test('a repo with no named gate says "no wait" only when it did not wait, and "n
   assert.equal(j.noGateText({ median: 60_000, p90: 420_000, runs: 31 }), NM, 'a wait with no gate named is not "no wait"');
   assert.equal(j.noGateText({ median: null, p90: null, runs: 0 }), NM);
 });
+
+// decisions/an-empty-view-says-whether-it-is-off-new-or-quiet.md
+test('an empty Jobs table says where to look next, and at the longest window when rows arrive', () => {
+  assert.match(j.emptyRuns(7), /^No run finished in the last 7 days\. A longer window/);
+  assert.match(j.emptyRuns(30), /last 30 days\. A longer window/);
+  assert.doesNotMatch(j.emptyRuns(90), /longer window/);
+  assert.match(j.emptyRuns(90), /Runs show here as they finish\.$/);
+});

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { fmtBytes, fmtCores, fmtMs, NOT_MEASURED, runSegments, type RunFootprint } from '../dashboard/jobs';
-import { PhaseBar } from '../kit';
+import { Button, PhaseBar } from '../kit';
 import { KeyValueList } from './KeyValueList';
 
 export interface RunPhasesProps {
@@ -21,6 +21,8 @@ type Read = { status: 'loading' } | { status: 'ready'; run: RunFootprint | null 
  */
 export function RunPhases({ runner, load }: RunPhasesProps) {
   const [read, setRead] = useState<Read>({ status: 'loading' });
+  // Bumped by Retry: a failed read is read again.
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     load(runner).then(
@@ -30,7 +32,7 @@ export function RunPhases({ runner, load }: RunPhasesProps) {
     return () => {
       live = false;
     };
-  }, [runner, load]);
+  }, [runner, load, attempt]);
 
   if (read.status === 'loading')
     return (
@@ -40,8 +42,20 @@ export function RunPhases({ runner, load }: RunPhasesProps) {
     );
   if (read.status === 'failed')
     return (
-      <p role="alert" className="text-small text-red">Could not read this run’s phases: {read.error}
-      </p>
+      <div className="flex flex-wrap items-center gap-md">
+        <p role="alert" className="text-small text-red">
+          Could not read this run’s phases: {read.error}
+        </p>
+        <Button
+          size="sm"
+          onClick={() => {
+            setRead({ status: 'loading' });
+            setAttempt((n) => n + 1);
+          }}
+        >
+          Retry
+        </Button>
+      </div>
     );
   const run = read.run;
   if (!run) return <p className="text-small text-faint">No phases recorded for this run: it finished before faber recorded them.</p>;

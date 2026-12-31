@@ -175,7 +175,7 @@ export function ClassDetail({ cls, onClose, onPin, onUnpin, pending = false, err
             {invalid ? 'Enter the runner cap above zero and the dind cap, in GiB.' : error}
           </p>
         )}
-        <div className="flex items-center gap-sm">
+        <div className="flex flex-wrap items-center gap-sm">
           <Button variant="primary" loading={pending} onClick={save}>
             Save pin
           </Button>

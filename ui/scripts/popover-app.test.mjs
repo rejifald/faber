@@ -251,6 +251,19 @@ test('a failed update-wait save clears the override and leaves an error note in 
   assert.match(text(), /the app refused the wait/);
 });
 
+// decisions/menu-items-are-regular-weight.md. The kit's Menu draws every item, a SplitButton's too.
+test('menu items are regular weight', async () => {
+  await mount();
+  await openMenu();
+  const items = [...document.querySelectorAll('[role^="menuitem"]')];
+  assert.ok(items.length >= 5, 'the menu is open');
+  for (const item of items) {
+    assert.doesNotMatch(item.className, /font-(medium|semibold|bold)/, item.textContent);
+    assert.equal(item.querySelector('[class*="font-semibold"], [class*="font-bold"]'), null, item.textContent);
+  }
+  assert.ok(menuItem('Open dashboard in browser'), 'the dashboard item says where it opens');
+});
+
 test('a login item that will not register says so in the menu, and the note clears on the next press', async () => {
   app.replies.autostart_enabled = false;
   app.replies.set_autostart = new Error('login item refused');

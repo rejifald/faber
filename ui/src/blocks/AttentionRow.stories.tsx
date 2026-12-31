@@ -102,6 +102,27 @@ export const Confirming: Story = {
   render: (args) => onCard(<AttentionRow {...args} />),
   play: (context) => click(context, 'button', '[role="alertdialog"]'),
 };
+/** A confirm label too long for the row's width drops under Cancel and stays inside the card. */
+export const ConfirmingLongLabel: Story = {
+  args: {
+    row: {
+      ...hold,
+      actions: [
+        {
+          label: 'Clear the hold',
+          cmd: 'clear_repo_hold',
+          confirm: {
+            question: 'Clear the hold on owner/demo?',
+            consequence: 'Its queued jobs are claimed again on the next cycle.',
+            label: 'Clear the hold and claim its queued jobs',
+          },
+        },
+      ],
+    },
+  },
+  render: (args) => onCard(<AttentionRow {...args} />),
+  play: (context) => click(context, 'button', '[role="alertdialog"]'),
+};
 /** A row that does not stop jobs carries a quiet Dismiss (×) at its end (ADR-0064). */
 export const Dismissable: Story = { args: { row: refused, onDismiss: () => {} }, render: (args) => onCard(<AttentionRow {...args} />) };
 /** Dismissing: the × spins until the daemon answers. */

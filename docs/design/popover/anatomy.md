@@ -343,17 +343,21 @@ builder plus its `.po-*` class.
   aligned; 4 px under it, the bar, the full width of the row. Rows 6 px top and bottom.
 - **Caption:** the gate's name in `small`, `--muted` ("Slots", "Memory", "Memory p75", "CPU",
   "Disk"). On the binding gate the name stays and "binds" follows it as one phrase
-  ("Memory binds", no separator), the whole caption semibold, `--accent-text`, or `--amber`
-  while something waits (owner 2026-10-26: the open gate must still say which gate it is).
+  ("Memory binds", no separator), the whole caption semibold, `--fg-strong`, or `--amber`
+  while something waits (owner 2026-10-26: the open gate must still say which gate it is;
+  owner 2026-12-25: strong ink, not the accent,
+  [DDR](../decisions/colour-on-a-gauge-means-a-job-waits.md)).
   When the column is tight the name truncates and "binds" never does ("Memory … binds",
   `GaugeBar`'s `BindingLongCaption` story).
 - **Figure:** mono `caption`, `--fg`: `3 / 6`, `5.5 / 8.0 GiB`, `3.0 / 8.0 cores`,
   `120 GiB spare` (disk floor on) or `400 GiB free` (off). A CPU gate not in `auto` reads
   `3.0 / 8.0 cores, not gated` in `--faint`.
-- **Bar:** 6 px tall (`h-gauge`), radius 1.5 px, track `--border`. Fill `--accent` on the
+- **Bar:** 6 px tall (`h-gauge`), radius 1.5 px, track `--border`. Fill `--fg` on the
   binding gate, `--amber` while something waits there, `--faint` when not gated, `--muted`
-  otherwise. Slots draw one segment per slot, 2 px apart, a running slot filled. The **fit
-  mark** is a 2 px `--fg-strong` tick across the bar's full height and no further.
+  otherwise; no gauge takes the accent. Slots draw one segment per slot, 2 px apart, a running
+  slot filled. The **fit mark** is a 2 px tick across the bar's full height and no further:
+  `--fg-strong` over the track, and cut out of the fill in `--bg` once the fill passes it, so
+  it holds 3:1 on every fill.
 - **States:** default, binding, binding while something waits, not gated, slots, slots
   binding, no fit mark, loading (an empty track, the caption, and a `--surface-2` stub where
   the figure goes).
@@ -460,7 +464,9 @@ builder plus its `.po-*` class.
    - **jobs column**, the rest, 6 px top and bottom, no side padding (rows are full bleed to
      the column): group rows with a 1 px gap; when they fold, a hairline, the compact lines,
      and the `FoldToggle` "Show N more" ([`fold.md`](fold.md)).
-4. Actions row: 6 px × 8 px.
+4. Actions row: 6 px top and bottom, 8 px on the right. On the left the ghost Pause is inset
+   4 px, so its icon sits on the card's 16 px text column; the filled Resume is inset 16 px, so
+   its box starts on that column (2026-12-25; was 8 px a side, which put neither on it).
 
 **One column** (308 px, `w-popover`; no job group): header, attention band, the same gate
 rows, a hairline inset 16 px, "Other hosts" and peer rows, the VMs line, the
