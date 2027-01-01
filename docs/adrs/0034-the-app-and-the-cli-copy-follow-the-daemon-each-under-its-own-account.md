@@ -52,6 +52,34 @@ source-build recipe builds that archive into the directory setup runs from. The
 rest is unchanged: unpacked as the operator, never downgraded below a newer
 version, and updates between setup runs stay the app's own.
 
+**Amended 2026-12-26** (owner's decision, 2026-12-23). The app's maturity floor counts
+from the later of GitHub's `published_at` and the time the app itself first saw the
+release as published, as ADR-0031 already does for the daemon. With `published_at`
+alone, a release could be published as a pre-release, sit out the wait unseen, and be
+made visible with the wait already over. Against that the app had only the daemon's
+clock, which its floor exists not to trust.
+
+- **What starts the clock.** The daemon names a release: as `available` while it waits on
+  it, or as installed if the app never saw it earlier. The app then asks GitHub for that
+  tag. Only an answer that it is published, neither a draft nor a pre-release, records
+  the time. The daemon's word alone starts nothing, and reaches the URL only as an
+  `X.Y.Z` rebuilt from parsed numbers. The app sees a release within seconds of the
+  daemon, so an ordinary one installs as soon after the daemon as before. An app that
+  was not running then starts its wait when it next runs.
+- **It does not poll.** The app asks once per release for this record, and after a
+  failure not again for one poll interval (30 minutes), whichever release is named.
+- **Where it is kept.** In `first_seen.json`, beside the app's preferences, which
+  `_faber` cannot write. A release that the app finds no longer published when it
+  fetches it loses its record. The app does not re-check a recorded release before that
+  fetch, so one withdrawn and published again in between keeps its record, and the app's
+  own wait may already be over. The daemon's wait covers that unless it is shorter than
+  the app's, or the daemon lies. A time in the future counts as now, and so does an
+  unreadable file.
+
+This replaces the "Its own maturity floor" text below where it names `published_at`
+alone, and the part of "The app polls GitHub on its own" that rejects a first-seen
+clock. The app still does not poll, and still installs only what the daemon runs.
+
 ## Context
 
 Until the cut, the daemon runs as the operator, and its updater refreshes the
@@ -121,7 +149,8 @@ trusts one: what `_faber` writes is only ever data that they check.
 - **Its own maturity floor.** A compromised `_faber` could report a release it
   never installed, to pull the app forward onto a genuine release that has not
   matured. So the app also requires GitHub's `published_at` to be at least its own
-  floor old. The floor is the app's own setting, stored in the operator's
+  floor old, and since the 2026-12-26 amendment (above) its own first sight of the
+  release too. The floor is the app's own setting, stored in the operator's
   preferences, which `_faber` cannot write:
   - The default is 24 hours, and anything under one hour (`MIN_MATURITY_SECS`) is
     refused.
@@ -226,7 +255,8 @@ a root process that runs all the time and parses network data.
 
 **The app polls GitHub on its own**, with its own first-seen clock. That doubles
 the polling and adds a second clock that can disagree with the daemon's. It also
-lets the app run ahead of the daemon.
+lets the app run ahead of the daemon. (Amended 2026-12-26, above: the app now keeps a
+first-seen clock, without polling.)
 
 **The app reads the daemon's `maturity_secs`.** `_faber` writes that file, so the
 floor would protect nothing. **A compiled-in one-hour floor** is out of reach of

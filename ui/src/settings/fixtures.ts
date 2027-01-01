@@ -24,7 +24,7 @@ export const GRANT_ITEM = {
 const MARGIN = 'margin';
 
 export const fields = {
-  topic: f('topic', 'Topic', 'text', { hint: 'The GitHub repo topic that opts a repo into faber.' }),
+  topic: f('topic', 'Topic', 'text', { sudo: 'sudo faber config set topic <topic>', hint: 'The GitHub repo topic that opts a repo into faber.' }),
   poll: f('poll_interval_secs', 'Poll interval', 'int', { unit: 's', min: 1 }),
   timeout: f('runner_timeout_secs', 'Runner timeout', 'int', { unit: 's', min: 0, optional: true, hint: 'Lifetime cap on a runner container. Blank = 3h; 0 = uncapped.' }),
   provisioning: f('provisioning', 'Provisioning', 'enum', { options: ['per-job', 'demand'] }),

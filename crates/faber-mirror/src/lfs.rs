@@ -26,13 +26,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::rejection::ExtensionRejection;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,11 +43,13 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::control::{Control, Grant};
 use crate::egress::Egress;
-use crate::store::{valid_oid, NotStored, Store};
-use crate::Fill;
+use crate::limits::{forwarded, owned, Budget, PIECE};
+use crate::store::{valid_oid, NotStored, Reservation, Store, TempFill};
+use crate::{Fill, Peer};
 
 /// The media type of every LFS API request and response.
 pub const LFS_JSON: &str = "application/vnd.git-lfs+json";
@@ -71,8 +75,15 @@ const HREF_EXPIRES_IN: u64 = PENDING_TTL.as_secs();
 /// and every download, kept or not, is cut off at the size GitHub stated.
 pub const MAX_OBJECT_BYTES: u64 = 5 << 30;
 
-/// The read size for a stored object.
-const CHUNK: usize = 64 * 1024;
+/// The largest batch request read. git-lfs names at most 100 objects in one, and
+/// [`BATCH_MAX`] of them are under 100 KiB.
+const BATCH_BODY_MAX: usize = 256 << 10;
+
+/// How long a batch request may take to arrive.
+const BATCH_READ: Duration = Duration::from_secs(30);
+
+/// What one batch in flight holds: its request, parsed, and its answer.
+const BATCH_COST: usize = 2 << 20;
 
 // --- upstream -----------------------------------------------------------------------
 
@@ -374,6 +385,8 @@ pub struct Lfs<U> {
     fills: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Which download links are followed at all ([`crate::egress`]).
     egress: Egress,
+    /// The memory batches in flight may hold.
+    batches: Budget,
 }
 
 impl<U: Upstream> Lfs<U> {
@@ -395,6 +408,7 @@ impl<U: Upstream> Lfs<U> {
             pending: Mutex::new(HashMap::new()),
             fills: Mutex::new(HashMap::new()),
             egress,
+            batches: Budget::batches(),
         })
     }
 
@@ -550,15 +564,52 @@ struct OutObject {
     error: Option<WireError>,
 }
 
+/// The request body, at most `cap` bytes, in one buffer, all of it within
+/// `within`. The error is the status to answer with.
+async fn read_small(body: Body, cap: usize, within: Duration) -> Result<Vec<u8>, StatusCode> {
+    let read = async {
+        let mut data = body.into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = data.next().await {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if out.len() + chunk.len() > cap {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    };
+    tokio::time::timeout(within, read)
+        .await
+        .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
+}
+
+/// The service's address a request came to: its job network.
+fn network_of(peer: Result<ConnectInfo<Peer>, ExtensionRejection>) -> Option<IpAddr> {
+    peer.ok().and_then(|ConnectInfo(p)| p.local).map(|a| a.ip())
+}
+
 async fn batch<U: Upstream>(
     State(lfs): State<Arc<Lfs<U>>>,
     Path((token, owner, repo)): Path<(String, String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    peer: Result<ConnectInfo<Peer>, ExtensionRejection>,
+    // Read below, once the request is known to be one to serve.
+    body: Body,
 ) -> Response {
     let grant = match authorize(&lfs, &token, &owner, &repo) {
         Ok(g) => g,
         Err(r) => return *r,
+    };
+    let Some(mut held) = lfs.batches.take(network_of(peer), BATCH_COST).await else {
+        return lfs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the mirror is serving as many batches as it can; try again",
+        );
+    };
+    let body = match read_small(body, BATCH_BODY_MAX, BATCH_READ).await {
+        Ok(b) => b,
+        Err(status) => return lfs_error(status, "the batch request was not read"),
     };
     let Ok(req) = serde_json::from_slice::<BatchRequest>(&body) else {
         return lfs_error(StatusCode::UNPROCESSABLE_ENTITY, "not an LFS batch request");
@@ -667,10 +718,12 @@ async fn batch<U: Upstream>(
     let objects: Vec<OutObject> = out.into_iter().flatten().collect();
     let body =
         serde_json::json!({ "transfer": "basic", "objects": objects, "hash_algo": "sha256" });
+    let body = body.to_string().into_bytes();
+    held.shrink(body.len());
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, LFS_JSON)],
-        body.to_string(),
+        owned(body, held),
     )
         .into_response()
 }
@@ -680,7 +733,7 @@ async fn batch<U: Upstream>(
 pub(crate) fn serve_file(f: tokio::fs::File, size: u64) -> Response {
     let stream = futures_util::stream::unfold(f, |mut f| async move {
         use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; CHUNK];
+        let mut buf = vec![0u8; PIECE];
         match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
@@ -749,7 +802,9 @@ async fn from_store<U: Upstream>(
 async fn object<U: Upstream>(
     State(lfs): State<Arc<Lfs<U>>>,
     Path((token, owner, repo, oid)): Path<(String, String, String, String)>,
+    peer: Result<ConnectInfo<Peer>, ExtensionRejection>,
 ) -> Response {
+    let network = network_of(peer);
     let grant = match authorize(&lfs, &token, &owner, &repo) {
         Ok(g) => g,
         Err(r) => return *r,
@@ -820,12 +875,16 @@ async fn object<U: Upstream>(
         }
     }
     if lfs.passing_through().is_some() || size > MAX_OBJECT_BYTES {
-        return pass_through(&lfs, &grant, &action, size).await;
+        let slot = lfs.control.streams.take(network).await;
+        return pass_through(&lfs, &grant, &action, size, slot).await;
     }
 
+    // The download's slot is taken before the fill lock, which other networks
+    // wait on: its holder never waits for one.
+    let slot = lfs.control.streams.take(network).await;
     // Fill: one per oid at a time; a second request waits and finds it stored.
     let lock = lfs.fill_lock(&oid);
-    let _held = lock.lock().await;
+    let held = lock.lock().await;
     if lfs.store.has(&oid).is_some() {
         if let Err(e) = lfs.store.grant(&grant.repo, &oid) {
             tracing::warn!("lfs: {e}");
@@ -837,14 +896,18 @@ async fn object<U: Upstream>(
     // The fill's temp file counts toward the cap from the start: room is made
     // for it, or it is not written at all.
     let Some(room) = lfs.store.reserve(size) else {
-        return pass_through(&lfs, &grant, &action, size).await;
+        drop(held);
+        return pass_through(&lfs, &grant, &action, size, slot).await;
     };
-    let filled = fill(&lfs, &grant, &oid, size, &action).await;
-    drop(room);
+    let filled = fill(&lfs, &grant, &oid, size, &action, room, slot).await;
     match filled {
         Filled::Stored => match from_store(&lfs, &grant, &oid, false).await {
             Some(r) => r,
-            None => pass_through(&lfs, &grant, &action, size).await,
+            None => {
+                drop(held);
+                let slot = lfs.control.streams.take(network).await;
+                pass_through(&lfs, &grant, &action, size, slot).await
+            }
         },
         Filled::Kept(path, f, n) => {
             // Verified but not storable (larger than the cap, or a store
@@ -855,7 +918,11 @@ async fn object<U: Upstream>(
         }
         Filled::Mismatch(why) => lfs_error(StatusCode::BAD_GATEWAY, &why),
         Filled::Upstream(status, why) => lfs_error(status, &why),
-        Filled::LocalFault => pass_through(&lfs, &grant, &action, size).await,
+        Filled::LocalFault => {
+            drop(held);
+            let slot = lfs.control.streams.take(network).await;
+            pass_through(&lfs, &grant, &action, size, slot).await
+        }
     }
 }
 
@@ -880,19 +947,23 @@ async fn fill<U: Upstream>(
     oid: &str,
     size: u64,
     action: &Action,
+    room: Reservation,
+    slot: OwnedSemaphorePermit,
 ) -> Filled {
-    let tmp = lfs.store.tmp_path(oid);
-    let mut file = match tokio::fs::File::create(&tmp).await {
-        Ok(f) => f,
+    // Removes the temp file unless it is disarmed, also when the job closes the
+    // connection and this future is dropped. Created without an await, so no
+    // drop can fall between the guard and the file.
+    let temp = TempFill::new(lfs.store.tmp_path(oid), room);
+    let mut file = match std::fs::File::create(temp.path()) {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             tracing::warn!("lfs: creating a temp file: {e}");
             return Filled::LocalFault;
         }
     };
     let mut body = match lfs.download(action).await {
-        Ok(b) => b,
+        Ok(b) => forwarded(b, slot),
         Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return match e {
                 UpstreamError::Upstream { status, message } => Filled::Upstream(
                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -942,7 +1013,6 @@ async fn fill<U: Upstream>(
     }
     drop(file);
     if let Some(f) = fault {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return f;
     }
     let got: String = hasher
@@ -951,7 +1021,6 @@ async fn fill<U: Upstream>(
         .map(|b| format!("{b:02x}"))
         .collect();
     if got != oid || n != size {
-        let _ = tokio::fs::remove_file(&tmp).await;
         tracing::warn!(
             "lfs: {}: upstream bytes do not hash to the oid; not stored",
             grant.repo
@@ -965,18 +1034,26 @@ async fn fill<U: Upstream>(
         c.bytes_from_upstream += n;
     });
     let store = lfs.store.clone();
-    let (t, o, r) = (tmp.clone(), oid.to_string(), grant.repo.clone());
+    let (t, o, r) = (
+        temp.path().to_path_buf(),
+        oid.to_string(),
+        grant.repo.clone(),
+    );
     let stored = tokio::task::spawn_blocking(move || store.commit(&t, &o, n, &r))
         .await
         .unwrap_or_else(|e| Err(NotStored::Io(e.to_string())));
     match stored {
-        Ok(()) => Filled::Stored,
+        Ok(()) => {
+            temp.disarm();
+            Filled::Stored
+        }
         Err(why) => {
             if let NotStored::Io(e) = &why {
                 tracing::warn!("lfs: storing {oid}: {e}");
             }
-            match tokio::fs::File::open(&tmp).await {
-                Ok(f) => Filled::Kept(tmp, f, n),
+            let opened = tokio::fs::File::open(temp.path()).await;
+            match opened {
+                Ok(f) => Filled::Kept(temp.disarm(), f, n),
                 Err(_) => Filled::LocalFault,
             }
         }
@@ -990,9 +1067,10 @@ async fn pass_through<U: Upstream>(
     grant: &Grant,
     action: &Action,
     size: u64,
+    slot: OwnedSemaphorePermit,
 ) -> Response {
     let body = match lfs.download(action).await {
-        Ok(b) => b,
+        Ok(b) => forwarded(b, slot),
         Err(UpstreamError::Upstream { status, message }) => {
             return lfs_error(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),

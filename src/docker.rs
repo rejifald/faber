@@ -50,7 +50,7 @@ use tracing::{debug, info, warn};
 
 use crate::cpu::{CpuStat, CpuTally};
 use crate::footprint::IoBytes;
-use crate::github::{Deregistration, Github};
+use crate::github::{Deregistration, Github, GithubError};
 use crate::untrusted;
 
 /// How long to wait for the per-job dind daemon to accept connections.
@@ -285,8 +285,13 @@ impl Default for RegistryAuth {
 ///
 /// Within a repo the volume is shared across refs — that is the entire point (a
 /// PR job must be able to read what a main job wrote), and it is only defensible
-/// because [`crate::gate`] refuses public repos and fork-PR provenance outright,
-/// so nothing that reaches this volume is untrusted code.
+/// because [`crate::gate`] refuses third-party code: every fork PR, and a pull
+/// request by anyone who isn't the repo's owner, an organization member or a
+/// collaborator. `[gate] allow_public_repos` lifts neither refusal, but a public
+/// repo is served at the operator's own risk (ADR-0059 §7): a runner can be handed
+/// a refused job. The check at job start then always stops third-party code; any
+/// other trust refusal, such as a collaborator's fork PR, still runs under the
+/// default `on_bypass = "record"` and can write this volume.
 ///
 /// It is marked [`KIND_CACHE`], which is not one of [`crate::sweep`]'s per-job
 /// kinds, so the janitor's volume listing excludes it outright and its orphan
@@ -1298,7 +1303,7 @@ pub async fn run_one(
 
     // Mint the JIT config immediately before launch — it expires ~60 min out.
     // Marked, so the cause names the mint rather than the sandbox (#89).
-    let jit = gh
+    let jit = match gh
         .generate_jitconfig(
             owner_repo,
             runner_name,
@@ -1307,7 +1312,13 @@ pub async fn run_one(
             "provision a job this host claimed",
         )
         .await
-        .map_err(|e| anyhow::Error::new(e).context(MintFailed))?;
+    {
+        Ok(jit) => jit,
+        Err(e) => {
+            withdraw_lost_mint(gh, owner_repo, runner_name, &e).await;
+            return Err(anyhow::Error::new(e).context(MintFailed));
+        }
+    };
 
     // What a reclaim has to withdraw from GitHub before it may kill this runner,
     // or abandon the ramp that would launch it: the runner this process just
@@ -1390,7 +1401,13 @@ pub async fn run_one(
     )
     .await;
     let services = cfg.services.names();
-    let mirror_incident = teardown(&names, cfg.dind.granted(), &services, owner_repo).await;
+    let (result, mirror_incident) = settle_provision(
+        result,
+        &registration,
+        &names.runner,
+        teardown(&names, cfg.dind.granted(), &services, owner_repo),
+    )
+    .await;
     drop(mirror);
     // ADR-0046 §9: the outcome names the services this runner had.
     result.map(|mut report| {
@@ -1398,6 +1415,104 @@ pub async fn run_one(
         note_mirror_incident(&mut report, &names.runner, mirror_incident);
         report
     })
+}
+
+/// Run `teardown`, then, when `result` is a provision that failed before its
+/// runner was started, withdraw the registration the mint created. Left alone it
+/// counts as connecting supply, hiding its own queued job, until the stale-runner
+/// sweep removes it (ADR-0018); the per-job provision throttle is what paces the
+/// next mint.
+///
+/// The order matters: a launch that overran its budget may have started the
+/// container, and only once teardown has removed it can no job start under the
+/// registration. A [`RunnerLost`] is not such a failure: its runner was launched
+/// and may hold a job. The withdrawal is cleanup, so `result` comes back as it
+/// was whatever GitHub answers.
+async fn settle_provision<T>(
+    result: anyhow::Result<RunReport>,
+    registration: &Registration<'_>,
+    runner: &str,
+    teardown: impl std::future::Future<Output = T>,
+) -> (anyhow::Result<RunReport>, T) {
+    let torn_down = teardown.await;
+    if matches!(&result, Err(e) if !runner_was_lost(e)) {
+        match withdraw_registration(registration, UNSTARTED_WITHDRAWAL).await {
+            Withdrawal::Withdrawn => {}
+            Withdrawal::JobAssigned => warn!(
+                "docker runner {runner}: provisioning failed, and GitHub reports a job assigned \
+                 to a runner that never started — its registration is left to the stale-runner \
+                 sweep"
+            ),
+            Withdrawal::Failed(e) => warn!(
+                "docker runner {runner}: provisioning failed, and its registration could not be \
+                 withdrawn ({e}) — it is left to the stale-runner sweep"
+            ),
+        }
+    }
+    (result, torn_down)
+}
+
+/// Withdraw what a mint that ended in `error` may have registered as `runner_name`
+/// although its answer never arrived. Such a registration counts as connecting
+/// supply and hides its own queued job until the stale-runner sweep removes it.
+///
+/// Nothing is sent, not even a read, unless GitHub may have acted on the mint
+/// ([`GithubError::may_have_landed`]): after a refusal, a runner of that name would
+/// not be this mint's. With no id to go by, the runner is looked up by its exact
+/// name, and only one that is offline and idle is withdrawn. The configuration was
+/// lost, so nothing can have started this mint's runner: one that is online or busy
+/// is not it. Should a job reach it after the look, GitHub refuses the `DELETE`
+/// (ADR-0017).
+///
+/// Cleanup only: the mint's own error is what the caller returns. A registration
+/// that lands after the look is left to the sweep, like one that cannot be withdrawn.
+pub(crate) async fn withdraw_lost_mint(
+    gh: &Github,
+    owner_repo: &str,
+    runner_name: &str,
+    error: &GithubError,
+) {
+    if !error.may_have_landed() {
+        return;
+    }
+    let left = "the stale-runner sweep removes it if it is there";
+    let found = match gh.runner_named(owner_repo, runner_name).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(
+                "runner {runner_name}: its mint's answer was lost, and GitHub cannot be asked for \
+                 it ({e}) — {left}"
+            );
+            return;
+        }
+    };
+    if found.busy || found.status != "offline" {
+        warn!(
+            "runner {runner_name}: its mint's answer was lost, but GitHub lists it as {}{} — \
+             left alone",
+            found.status,
+            if found.busy { " and busy" } else { "" }
+        );
+        return;
+    }
+    let minted = MintedRunner::from_mint(owner_repo, runner_name, Some(found.id));
+    match withdraw_minted(gh, Some(minted), UNSTARTED_WITHDRAWAL).await {
+        Withdrawal::Withdrawn => {
+            info!(
+                "runner {runner_name}: its mint's answer was lost — its registration is \
+             withdrawn"
+            )
+        }
+        Withdrawal::JobAssigned => warn!(
+            "runner {runner_name}: its mint's answer was lost, and GitHub reports a job assigned \
+             to it — left alone"
+        ),
+        Withdrawal::Failed(e) => warn!(
+            "runner {runner_name}: its mint's answer was lost, and its registration could not be \
+             withdrawn ({e}) — {left}"
+        ),
+    }
 }
 
 /// The JIT mint failed: the context on a [`run_one`] error that started no
@@ -1536,11 +1651,15 @@ pub(crate) struct Registration<'a> {
 /// # The rule (#105)
 ///
 /// faber writes to GitHub about a runner only when the target comes from its own
-/// record of minting it. Today that write is a reclaim withdrawing the runner's
-/// registration (ADR-0017). The record is one of two things:
+/// record of minting it. That write withdraws the runner's registration, at a reclaim
+/// (ADR-0017) or after a provision that failed before its runner started. The
+/// stale-runner sweep is apart: it works from GitHub's own listing. The record is one
+/// of two things:
 ///
 /// - **This process minted it.** The name it registered and the id
-///   `generate-jitconfig` answered with ([`MintedRunner::from_mint`]).
+///   `generate-jitconfig` answered with ([`MintedRunner::from_mint`]). When that answer
+///   was lost, GitHub's runner list supplies the id for that exact name
+///   ([`withdraw_lost_mint`]).
 /// - **An earlier process did.** The `mint` line that process wrote to the audit
 ///   log when it chose the name ([`MintedRunner::recorded`]). The container that
 ///   claims to be the runner must match that line exactly, repo and name. GitHub's
@@ -1777,8 +1896,14 @@ pub(crate) const RECLAIM_WITHDRAWAL: &str =
 pub(crate) const UNUSED_WITHDRAWAL: &str =
     "reclaim while provisioning: withdraw a registration no runner was launched for";
 
+/// The audit reason of a withdrawal after a provision that failed once the runner
+/// was registered and before it was started.
+pub(crate) const UNSTARTED_WITHDRAWAL: &str =
+    "provisioning failed: withdraw a registration whose runner never started";
+
 /// Ask GitHub to forget the runner, reading its answer as a [`Withdrawal`].
-/// `reason` is the write's audit line: [`RECLAIM_WITHDRAWAL`] or [`UNUSED_WITHDRAWAL`].
+/// `reason` is the write's audit line: [`RECLAIM_WITHDRAWAL`], [`UNUSED_WITHDRAWAL`] or
+/// [`UNSTARTED_WITHDRAWAL`].
 ///
 /// This is where [`MintedRunner`]'s rule is enforced: with no record of faber's own
 /// behind the registration, nothing is sent at all, and the reclaim is refused.
@@ -2047,7 +2172,9 @@ async fn create_job_network(
 /// design — the caller's [`teardown`] is what reaps it, on this path as on any
 /// other. No job can be running at any of them: the runner container does not
 /// exist yet. Each withdraws the registration from GitHub on its way out
-/// ([`reclaimed_after_mint`]), since no runner will ever connect under it.
+/// ([`reclaimed_after_mint`]), since no runner will ever connect under it. An
+/// error return leaves the withdrawal to the caller, after its teardown
+/// ([`settle_provision`]).
 #[allow(clippy::too_many_arguments)]
 async fn run_in_sandbox(
     names: &Names,
@@ -2356,6 +2483,7 @@ async fn watch_to_completion(
     let sampler = tokio::spawn(sample_usage(
         names.runner.clone(),
         dind.then(|| names.dind.clone()),
+        image.clone(),
         done_rx,
     ));
 
@@ -2377,6 +2505,13 @@ async fn watch_to_completion(
 
     done.send_replace(true);
     let mut usage = sampler.await.unwrap_or_default();
+    if std::mem::take(&mut usage.outside_checks.open) {
+        warn!(
+            "{}: the run ended while a host OOM its memory.events showed was being read again \
+             from outside: not counted",
+            names.runner
+        );
+    }
     // The runner runs *without* `--rm` (teardown force-removes it) so it survives
     // its own exit for this inspect — the definitive OOM signal, distinct from an
     // ordinary non-zero exit (a failed job) or a lifetime-cap kill.
@@ -2406,7 +2541,11 @@ async fn watch_to_completion(
             latch(&mut usage.dind_oom, tally);
         }
         if let Some(e) = events {
-            latch_events(&mut usage.dind_events, e);
+            let checks = &mut usage.outside_checks;
+            latch_checked(&names.dind, e, &mut usage.dind_events, checks, || {
+                outside_mem_events(&names.dind, image.as_deref())
+            })
+            .await;
         }
         // An unreadable counter and a dead dind are the same event (see
         // [`died_of_own_oom`]), so ask the daemon what killed it — while it still can
@@ -2576,6 +2715,7 @@ struct Usage {
     /// in the last poll interval is not seen.
     runner_events: Option<MemEvents>,
     dind_events: Option<MemEvents>,
+    outside_checks: OutsideChecks,
     /// CPU accumulators fed one [`CpuStat`] reading per poll (ADR-0019). Unlike
     /// the `_peak_mib` fields above, a rate cannot be latched from a single
     /// reading — it needs the reading before it too — so each container gets its
@@ -2669,8 +2809,20 @@ async fn read_cpu_stat(name: &str) -> Option<(u64, CpuStat)> {
 /// one whose dind it failed to measure.
 ///
 /// Returns as soon as `done` turns true — see [`sample_until`].
-async fn sample_usage(runner: String, dind: Option<String>, done: watch::Receiver<bool>) -> Usage {
-    sample_until(&DockerProbe { runner, dind }, done, STATS_POLL).await
+///
+/// `image` is the runner's own image, which [`outside_mem_events`] runs.
+async fn sample_usage(
+    runner: String,
+    dind: Option<String>,
+    image: Option<String>,
+    done: watch::Receiver<bool>,
+) -> Usage {
+    let probe = DockerProbe {
+        runner,
+        dind,
+        image,
+    };
+    sample_until(&probe, done, STATS_POLL).await
 }
 
 /// One round of the readings [`sample_usage`] takes, folded into `usage` as each
@@ -2684,6 +2836,54 @@ trait UsageProbe {
 struct DockerProbe {
     runner: String,
     dind: Option<String>,
+    image: Option<String>,
+}
+
+/// How often one run asked [`outside_mem_events`], at most [`MAX_OUTSIDE_CHECKS`].
+#[derive(Debug, Clone, Copy, Default)]
+struct OutsideChecks {
+    asked: u8,
+    /// An answer is being waited for: still true once the sampler has stopped, the
+    /// run ended first.
+    open: bool,
+}
+
+/// Latch what `name` said about its own memory events, once a claim of a host OOM
+/// has been read again from outside the job, by `outside`. Every reading of a job's
+/// container goes through here, the last one of its dind included.
+async fn latch_checked<F: std::future::Future<Output = Option<MemEvents>>>(
+    name: &str,
+    reading: MemEvents,
+    slot: &mut Option<MemEvents>,
+    checks: &mut OutsideChecks,
+    outside: impl FnOnce() -> F,
+) {
+    if !needs_outside_check(*slot, reading) {
+        return latch_events(slot, reading);
+    }
+    if checks.asked == MAX_OUTSIDE_CHECKS {
+        return;
+    }
+    checks.asked += 1;
+    checks.open = true;
+    let second = outside().await;
+    checks.open = false;
+    match second {
+        Some(e) => {
+            if !e.is_host_oom() {
+                warn!(
+                    "{name}: its own memory.events shows a host OOM (oom_kill={} oom={}), but \
+                     read from outside it is oom_kill={} oom={}: the outside reading counts",
+                    reading.oom_kill, reading.oom, e.oom_kill, e.oom
+                );
+            }
+            latch_events(slot, e);
+        }
+        None => warn!(
+            "{name}: its memory.events shows a host OOM, which could not be read from outside \
+             the container: not counted"
+        ),
+    }
 }
 
 impl UsageProbe for DockerProbe {
@@ -2698,7 +2898,11 @@ impl UsageProbe for DockerProbe {
             }
         }
         if let Some(e) = mem_events(runner).await {
-            latch_events(&mut usage.runner_events, e);
+            let checks = &mut usage.outside_checks;
+            latch_checked(runner, e, &mut usage.runner_events, checks, || {
+                outside_mem_events(runner, self.image.as_deref())
+            })
+            .await;
         }
         if let Some(m) = cgroup_peak(runner).await {
             latch(&mut usage.runner_cgroup_peak_mib, m);
@@ -2723,7 +2927,11 @@ impl UsageProbe for DockerProbe {
                 latch(&mut usage.dind_oom, tally);
             }
             if let Some(e) = events {
-                latch_events(&mut usage.dind_events, e);
+                let checks = &mut usage.outside_checks;
+                latch_checked(dind, e, &mut usage.dind_events, checks, || {
+                    outside_mem_events(dind, self.image.as_deref())
+                })
+                .await;
             }
             if let Some(m) = cgroup_peak(dind).await {
                 latch(&mut usage.dind_cgroup_peak_mib, m);
@@ -2943,6 +3151,62 @@ async fn mem_events(name: &str) -> Option<MemEvents> {
         .ok()
         .filter(|o| o.status.success())?;
     parse_mem_events(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The most helper containers one run may start to check a claimed host OOM.
+const MAX_OUTSIDE_CHECKS: u8 = 5;
+
+/// Whether `reading` claims a host OOM the run has not shown yet. One job's host
+/// OOM can change how the whole host reserves memory (ADR-0033 §4), and `reading`
+/// comes from a program inside that job's container. So it needs a second reading.
+fn needs_outside_check(seen: Option<MemEvents>, reading: MemEvents) -> bool {
+    reading.is_host_oom() && seen.is_none_or(|s| s.latched(reading) != s)
+}
+
+/// Prints container `$1`'s `memory.events` from the VM's own cgroup tree, for
+/// Docker's systemd and cgroupfs drivers.
+const OUTSIDE_EVENTS_SCRIPT: &str = r#"for d in /sys/fs/cgroup/*/docker-"$1".scope /sys/fs/cgroup/docker/"$1"; do [ -r "$d/memory.events" ] && exec cat "$d/memory.events"; done; exit 1"#;
+
+/// `docker run` for the helper: the image the runner started from, already in the
+/// engine and not the job's to change, with no network and the VM's cgroup view.
+fn outside_events_args<'a>(image: &'a str, id: &'a str) -> [&'a str; 16] {
+    [
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--cgroupns",
+        "host",
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        OUTSIDE_EVENTS_SCRIPT,
+        "sh",
+        id,
+    ]
+}
+
+/// [`mem_events`] of container `name`, read by a container of faber's own. `None`
+/// when it cannot be read, or the container is gone.
+async fn outside_mem_events(name: &str, image: Option<&str>) -> Option<MemEvents> {
+    let image = image?;
+    let read = |out: std::process::Output| {
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(text)
+    };
+    let inspect = ["container", "inspect", "--format", "{{.Id}}", name];
+    let id = docker_output(&inspect, CLI_TIMEOUT).await.ok();
+    let id = id.and_then(read)?;
+    let id = id.trim();
+    if !untrusted::object_id(id) {
+        return None;
+    }
+    let out = docker_output(&outside_events_args(image, id), CLI_TIMEOUT).await;
+    parse_mem_events(&out.ok().and_then(read)?)
 }
 
 /// The container's own cgroup v2 high-water mark of `memory.current`.
@@ -3530,9 +3794,10 @@ pub(crate) enum CachePurge {
 /// Delete a repo's persistent cache volume (ADR-0005) after an enforced trust
 /// bypass (ADR-0030).
 ///
-/// The one path in faber that removes a [`KIND_CACHE`] volume. The janitor
-/// shields it from every sweep and that shield is unchanged: this is reached only
-/// from bypass enforcement, for one named repo. faber created the volume and any
+/// One of the two paths in faber that remove a whole [`KIND_CACHE`] volume; the
+/// other is [`remove_cache_volume`]. The janitor's orphan reap shields it and that
+/// shield is unchanged: this is reached only from bypass enforcement, for one named
+/// repo. faber created the volume and any
 /// job rebuilds it, which is what puts it within what faber may delete; it cannot
 /// tell a clean cache from one a hostile job wrote into, so it deletes it.
 ///
@@ -3605,6 +3870,108 @@ fn cache_volume_ls_args(owner_repo: &str) -> Vec<String> {
         "--format".into(),
         "{{ .Name }}".into(),
     ]
+}
+
+/// What [`remove_cache_volume`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRemoval {
+    /// The volume is gone.
+    Removed,
+    /// The daemon refused: a container, running or not, still refers to it.
+    InUse,
+    /// No volume of that name carries the cache label, so nothing was removed.
+    Unlabelled,
+}
+
+/// Delete one cache volume whole: one whose entries [`crate::cache`] repeatedly
+/// could not list or measure (ADR-0024's addendum), which any job rebuilds.
+///
+/// The label is read again here, right before the removal: a volume without
+/// `org.faber.kind=cache` is never removed, whatever its name. No `-f`, as in
+/// [`remove_repo_cache_volumes`].
+///
+/// The volume is made again at once, empty and with its labels. A job creates its
+/// cache volume early and mounts it only once its network, dind and services are up,
+/// so one can be between the two here; `docker run` would then make the volume
+/// itself, without labels, and faber could never find it by label again.
+pub(crate) async fn remove_cache_volume(name: &str) -> anyhow::Result<CacheRemoval> {
+    let labelled = volume_names(
+        docker_lines(&labelled_cache_ls_args(), CLI_TIMEOUT).await?,
+        "cache: labelled volume listing",
+    );
+    if !labelled.iter().any(|n| n == name) {
+        return Ok(CacheRemoval::Unlabelled);
+    }
+    let labels = docker_lines(
+        &["volume", "inspect", "-f", "{{json .Labels}}", name],
+        CLI_TIMEOUT,
+    )
+    .await?;
+    let marks = own_marks(&labels.concat());
+    match docker_rm(&["volume", "rm", name]).await {
+        Ok(_) => {
+            if let Err(e) = docker_ok(&volume_create_args(name, &marks), LAUNCH_TIMEOUT).await {
+                warn!("cache: {name}: removed, and not made again: {e} — the next job makes it");
+            }
+            Ok(CacheRemoval::Removed)
+        }
+        Err(e) if volume_in_use(&e.to_string()) => Ok(CacheRemoval::InUse),
+        Err(e) => Err(e),
+    }
+}
+
+/// faber's own labels among `labels`, a volume's as Docker prints them in JSON, as
+/// [`volume_create_args`] takes them. Pure.
+fn own_marks(labels: &str) -> Vec<String> {
+    let labels: BTreeMap<String, String> = serde_json::from_str(labels.trim()).unwrap_or_default();
+    labels
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("org.faber."))
+        .flat_map(|(key, value)| ["--label".to_string(), format!("{key}={value}")])
+        .collect()
+}
+
+/// Every cache volume faber labelled, of any repo.
+fn labelled_cache_ls_args() -> Vec<String> {
+    vec![
+        "volume".into(),
+        "ls".into(),
+        "--filter".into(),
+        format!("label={LABEL_KIND}={KIND_CACHE}"),
+        "--format".into(),
+        "{{ .Name }}".into(),
+    ]
+}
+
+/// Docker's own size of each volume labelled as a cache, in KiB.
+pub(crate) async fn cache_volume_sizes_kib(
+    limit: Duration,
+) -> anyhow::Result<HashMap<String, u64>> {
+    let text = docker_stdout(
+        &["system", "df", "-v", "--format", "{{json .Volumes}}"],
+        limit,
+        4 << 20,
+    )
+    .await?;
+    Ok(cache_sizes_from(&text))
+}
+
+/// [`cache_volume_sizes_kib`] past its read. A volume Docker could not size
+/// (`N/A`) is left out rather than read as empty.
+fn cache_sizes_from(volumes: &str) -> HashMap<String, u64> {
+    let kind = format!("{LABEL_KIND}={KIND_CACHE}");
+    let listed: Vec<serde_json::Value> = serde_json::from_str(volumes.trim()).unwrap_or_default();
+    let text = |v: &serde_json::Value, key: &str| -> Option<String> {
+        v.get(key).and_then(|s| s.as_str()).map(String::from)
+    };
+    listed
+        .iter()
+        .filter(|v| text(v, "Labels").is_some_and(|l| l.split(',').any(|kv| kv == kind)))
+        .filter_map(|v| {
+            let bytes = parse_docker_size(&text(v, "Size")?)?;
+            Some((text(v, "Name")?, (bytes / 1024.0) as u64))
+        })
+        .collect()
 }
 
 /// Whether a failed `volume rm` was refused because a container mounts it.
@@ -4625,6 +4992,11 @@ pub(crate) async fn deliver_verdict(runner_name: &str, archive: Vec<u8>) -> anyh
     }
     Ok(())
 }
+
+/// For a container of faber's own that sits on several job networks: it must not
+/// carry packets from one to another. A container inherits the VM's
+/// `ip_forward`, which Docker turns on, so it is turned off by name.
+pub(crate) const NO_FORWARDING: [&str; 2] = ["--sysctl", "net.ipv4.ip_forward=0"];
 
 /// Label key stamped on every resource faber creates. Its presence is the
 /// authoritative answer to "is this mine?".
@@ -6203,7 +6575,7 @@ fn epoch_ms_from_rfc3339(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_full_disk_error_is_classified_as_disk_full() {
         assert!(super::stderr_says_disk_full(
@@ -7338,6 +7710,40 @@ mod tests {
         assert!(args.contains(&format!("label={LABEL_KIND}={KIND_CACHE}")));
         assert!(args.contains(&"label=org.faber.repo=owner/demo".to_string()));
         assert!(!args.iter().any(|a| a.contains("faber-cache-")), "{args:?}");
+    }
+
+    #[test]
+    fn a_whole_cache_volume_is_found_and_sized_by_label_alone() {
+        let args = labelled_cache_ls_args();
+        assert!(args.contains(&format!("label={LABEL_KIND}={KIND_CACHE}")));
+        assert!(!args.iter().any(|a| a.contains("faber-cache-")), "{args:?}");
+
+        // Sized by the same label. A cache's name without it is not a cache, and a
+        // size Docker could not read is not a size.
+        let sizes = cache_sizes_from(
+            r#"[{"Name":"a","Labels":"org.faber.repo=owner/demo,org.faber.kind=cache","Size":"2.147483648GB"},{"Name":"faber-cache-owner-demo","Labels":"","Size":"9GB"},{"Name":"m","Labels":"org.faber.kind=git-mirror","Size":"9GB"},{"Name":"u","Labels":"org.faber.kind=cache","Size":"N/A"}]"#,
+        );
+        assert_eq!(sizes, HashMap::from([("a".to_string(), 2 * 1024 * 1024)]));
+        assert!(cache_sizes_from("not json").is_empty());
+    }
+
+    /// A cache volume made again after its removal carries the labels it had, and
+    /// only faber's.
+    #[test]
+    fn a_volume_made_again_keeps_fabers_labels() {
+        let made = marks(KIND_CACHE, "owner/demo", "42-1000");
+        let mut labels: BTreeMap<&str, &str> =
+            made.iter().filter_map(|m| m.split_once('=')).collect();
+        labels.insert("com.example.other", "x");
+        let again = own_marks(&serde_json::to_string(&labels).unwrap());
+        let sorted = |marks: &[String]| {
+            let mut kv: Vec<String> = marks.iter().filter(|m| *m != "--label").cloned().collect();
+            kv.sort();
+            kv
+        };
+        assert_eq!(sorted(&again), sorted(&made));
+        assert_eq!(again.len(), made.len());
+        assert!(own_marks("null").is_empty());
     }
 
     #[test]
@@ -9282,7 +9688,7 @@ mod tests {
     /// A stand-in for api.github.com that records every request line and answers
     /// each with the next scripted `(status, body)`, closing the connection once
     /// the script runs out.
-    async fn recording_api(
+    pub(crate) async fn recording_api(
         script: Vec<(u16, &'static str)>,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         let script = std::sync::Mutex::new(script.into_iter());
@@ -9589,6 +9995,68 @@ mod tests {
         );
     }
 
+    /// What a job's container says of itself is checked once, when it first claims
+    /// a host OOM. Everything else is latched as read.
+    #[test]
+    fn only_a_new_claim_of_a_host_oom_is_read_again_from_outside() {
+        let read = |t| parse_mem_events(t).unwrap();
+        assert!(needs_outside_check(None, read(HOST_KILL)));
+        assert!(needs_outside_check(Some(read(QUIET)), read(HOST_KILL)));
+        assert!(!needs_outside_check(Some(read(HOST_KILL)), read(HOST_KILL)));
+        // A breach already seen decides the run, whatever is claimed later.
+        assert!(!needs_outside_check(
+            Some(read(CAP_BREACH)),
+            read(HOST_KILL)
+        ));
+        for plain in [QUIET, CAP_BREACH, NESTED_OWN_LIMIT] {
+            assert!(!needs_outside_check(None, read(plain)), "{plain}");
+        }
+    }
+
+    /// The readings of one run, the last one of a dind included: a claim the outside
+    /// reading does not bear out never counts, however often it is made.
+    #[tokio::test]
+    async fn a_claimed_host_oom_counts_only_as_read_from_outside() {
+        use std::future::ready;
+        let read = |t| parse_mem_events(t).unwrap();
+        let (killed, quiet, breach) = (read(HOST_KILL), read(QUIET), read(CAP_BREACH));
+        let mut slot = None;
+        let mut checks = OutsideChecks::default();
+        for _ in 0..=MAX_OUTSIDE_CHECKS {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(quiet))).await;
+            assert_eq!(slot, Some(quiet));
+        }
+        assert_eq!(checks.asked, MAX_OUTSIDE_CHECKS);
+        assert!(!checks.open);
+
+        // One that cannot be read again leaves no reading at all.
+        let (mut slot, mut checks) = (None, OutsideChecks::default());
+        latch_checked("d", killed, &mut slot, &mut checks, || ready(None)).await;
+        assert_eq!((slot, checks.asked), (None, 1));
+        // One that is borne out counts, and is not checked a second time.
+        for _ in 0..2 {
+            latch_checked("d", killed, &mut slot, &mut checks, || ready(Some(killed))).await;
+            assert_eq!((slot, checks.asked), (Some(killed), 2));
+        }
+        // Any other reading is latched as it is.
+        let mut slot = None;
+        latch_checked("d", breach, &mut slot, &mut checks, || ready(Some(quiet))).await;
+        assert_eq!((slot, checks.asked), (Some(breach), 2));
+    }
+
+    #[test]
+    fn the_outside_reading_runs_in_a_container_of_its_own() {
+        let id = "a".repeat(64);
+        let a = outside_events_args("ghcr.io/owner/my-runner:1", &id);
+        let has = |pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+        assert_eq!(&a[..3], ["run", "--rm", "--pull=never"]);
+        assert!(has(["--network", "none"]) && has(["--cgroupns", "host"]));
+        assert!(has(["--entrypoint", "sh"]));
+        assert!(has(["-c", OUTSIDE_EVENTS_SCRIPT]));
+        // The id is the script's argument, never part of the script.
+        assert_eq!(&a[14..], ["sh", id.as_str()]);
+    }
+
     #[test]
     fn dinds_two_files_come_back_from_one_read() {
         let text = format!("{DIND_OWN_OOM}@@faber-split@@\n{HOST_KILL}");
@@ -9848,6 +10316,259 @@ mod tests {
                 line["reason"], UNUSED_WITHDRAWAL,
                 "{status}: audited as a registration no runner was launched for"
             );
+        }
+    }
+
+    // --- a mint whose answer is lost withdraws what it may have registered -----
+
+    const MINT: &str = "POST /repos/owner/demo/actions/runners/generate-jitconfig";
+    const LOOKUP: &str = "GET /repos/owner/demo/actions/runners?name=faber-7-1000";
+
+    /// GitHub's runner list for the name, holding one runner in the given state.
+    fn listed_runner(status: &str, busy: bool) -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"total_count":1,"runners":[{{"id":30543,"name":"faber-7-1000","os":"unknown","status":"{status}","busy":{busy},"labels":[]}}]}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// The macOS VM mint's error for the same runner, against a GitHub that does not
+    /// mint it.
+    async fn failed_vm_mint(gh: &Github) -> anyhow::Error {
+        use crate::vm::job::{GithubMint, JitMint};
+        let mint = GithubMint::new(gh, "owner/demo");
+        match mint.mint("faber-7-1000", &["faber".to_string()]).await {
+            Ok(_) => panic!("the mint failed"),
+            Err(e) => e,
+        }
+    }
+
+    /// The mint answers `mint` (`None`: the connection closes unanswered), and the
+    /// runner list holds `runners`. The requests `run_one` and the VM's mint each
+    /// send must be `expected`, and the error stays the mint's.
+    async fn assert_after_mint(
+        mint: Option<(u16, &'static str)>,
+        runners: &'static str,
+        expected: &[&str],
+    ) {
+        let answers = move |request: &str| {
+            if request == MINT {
+                return mint;
+            }
+            Some(if request.starts_with("GET ") {
+                (200, runners)
+            } else {
+                (204, "")
+            })
+        };
+        let (base, seen) = routed_api(answers).await;
+        let gh = Github::at(base);
+        let (_reclaim, cancel) = watch::channel(false);
+        let error = run_one(
+            &gh,
+            "owner/demo",
+            "faber-7-1000",
+            &["docker".to_string()],
+            &cfg(),
+            &Limits::default(),
+            &ClaimMarks::default(),
+            cancel,
+        )
+        .await
+        .expect_err("the mint failed");
+        assert!(error.downcast_ref::<MintFailed>().is_some(), "{mint:?}");
+        assert!(error.downcast_ref::<GithubError>().is_some(), "{mint:?}");
+        assert_eq!(*seen.lock().unwrap(), expected, "Docker, {mint:?}");
+
+        let (base, seen) = routed_api(answers).await;
+        let error = failed_vm_mint(&Github::at(base)).await;
+        assert!(error.downcast_ref::<MintFailed>().is_some(), "{mint:?}");
+        assert_eq!(*seen.lock().unwrap(), expected, "macOS VM, {mint:?}");
+    }
+
+    /// An unanswered mint, one whose answer cannot be read and a server error may
+    /// each have registered the runner. It is found by name and withdrawn once.
+    #[tokio::test]
+    async fn a_mint_whose_answer_is_lost_withdraws_the_idle_runner_of_its_name() {
+        for mint in [
+            None,
+            Some((201, "{\"runner\":")),
+            Some((502, r#"{"message":"Bad Gateway"}"#)),
+        ] {
+            let idle = listed_runner("offline", false);
+            assert_after_mint(mint, idle, &[MINT, LOOKUP, WITHDRAWN]).await;
+            // Nothing registered: nothing to withdraw.
+            let none = r#"{"total_count":0,"runners":[]}"#;
+            assert_after_mint(mint, none, &[MINT, LOOKUP]).await;
+        }
+    }
+
+    /// A refused mint registered nothing, so a runner of that name is not its own:
+    /// GitHub is neither asked about it nor told to remove it.
+    #[tokio::test]
+    async fn a_refused_mint_sends_nothing_more() {
+        for refusal in [401, 403, 404, 409, 422, 429] {
+            let mint = Some((refusal, r#"{"message":"no"}"#));
+            assert_after_mint(mint, listed_runner("offline", false), &[MINT]).await;
+        }
+        for error in [
+            GithubError::Token("none stored".into()),
+            GithubError::Refused("a name that is not faber's".into()),
+        ] {
+            assert!(!error.may_have_landed(), "{error}");
+        }
+    }
+
+    /// A refusal whose body is cut short is still a refusal, not a lost answer.
+    #[tokio::test]
+    async fn a_refusal_whose_body_is_cut_short_sends_nothing_more() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh = Github::at(format!("http://{}", listener.local_addr().unwrap()));
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request_complete(&buf) {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let cut = b"HTTP/1.1 403 X\r\nContent-Length: 500\r\n\r\n{";
+                let _ = sock.write_all(cut).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let error = failed_vm_mint(&gh).await;
+        assert!(
+            matches!(
+                error.downcast_ref::<GithubError>(),
+                Some(GithubError::Status { status: 403, .. })
+            ),
+            "{error:#}"
+        );
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A runner that is online or busy is never withdrawn, whatever became of the
+    /// mint's answer.
+    #[tokio::test]
+    async fn a_lost_mint_never_removes_a_runner_that_is_connected_or_working() {
+        for (status, busy) in [("online", true), ("online", false), ("offline", true)] {
+            assert_after_mint(None, listed_runner(status, busy), &[MINT, LOOKUP]).await;
+        }
+    }
+
+    // --- a provision that fails after the mint withdraws what it minted -------
+
+    /// The registration a failed provision holds, against the GitHub at `base`.
+    fn minted_registration(gh: &Github) -> Registration<'_> {
+        Registration {
+            gh,
+            minted: Some(MintedRunner::from_mint(
+                "owner/demo",
+                "faber-7-1000",
+                Some(30543),
+            )),
+        }
+    }
+
+    const WITHDRAWN: &str = "DELETE /repos/owner/demo/actions/runners/30543";
+
+    /// Every error `run_in_sandbox` returns after the mint and before a runner was
+    /// started is torn down first and then withdrawn by the mint's id, once.
+    #[tokio::test]
+    async fn a_failed_provision_withdraws_its_registration_after_teardown() {
+        for failure in [
+            "creating network n: refused",
+            "starting dind d: refused",
+            "dind d was not ready",
+            "starting services s for r: refused",
+            "installing the job-started hook for r: short read",
+            "starting runner r: refused",
+            "starting runner r: refused; removing what that launch left failed too",
+            "starting runner r: refused (and before that, with the git mirror: refused)",
+        ] {
+            let (base, seen) = recording_api(vec![(204, "")]).await;
+            let gh = Github::at(base);
+            let scratch = crate::setup::fsx::tests::Scratch::new("docker-unstarted-withdrawal");
+            let audit = scratch.path("audit.jsonl");
+            gh.set_audit(crate::audit::Audit::at(audit.clone()));
+            let torn = seen.clone();
+            let (result, ()) = settle_provision(
+                Err(anyhow::anyhow!(failure)),
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async move { torn.lock().unwrap().push("teardown".into()) },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), failure);
+            assert_eq!(*seen.lock().unwrap(), ["teardown", WITHDRAWN], "{failure}");
+            let line: serde_json::Value =
+                serde_json::from_str(std::fs::read_to_string(&audit).unwrap().trim()).unwrap();
+            assert_eq!(line["reason"], UNSTARTED_WITHDRAWAL, "{failure}");
+            assert!(UNSTARTED_WITHDRAWAL.contains("never started"));
+            assert!(!UNSTARTED_WITHDRAWAL.contains("reclaim"));
+        }
+    }
+
+    /// GitHub refusing, erroring or not answering leaves the provision's own
+    /// error, and so its `infra_error` outcome, as it was.
+    #[tokio::test]
+    async fn a_failed_provision_keeps_its_error_whatever_github_answers() {
+        for answer in [
+            Some((
+                422,
+                r#"{"message":"Runner is currently running a job and cannot be deleted"}"#,
+            )),
+            Some((500, r#"{"message":"Server Error"}"#)),
+            None,
+        ] {
+            let (base, seen) = routed_api(move |_| answer).await;
+            let gh = Github::at(base);
+            let (result, ()) = settle_provision(
+                Err(anyhow::anyhow!("starting dind d: refused")),
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async {},
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "starting dind d: refused", "{answer:?}");
+            assert!(!runner_was_lost(&error), "{answer:?}");
+            let seen = seen.lock().unwrap();
+            // An unanswered DELETE is idempotent, so it may be sent again.
+            assert!(!seen.is_empty(), "{answer:?}");
+            assert!(seen.iter().all(|r| r == WITHDRAWN), "{answer:?}: {seen:?}");
+        }
+    }
+
+    /// A lost runner was launched and may hold a job, and a run that reported is
+    /// not a failed provision: neither withdraws anything.
+    #[tokio::test]
+    async fn a_lost_runner_or_a_report_sends_no_delete() {
+        for result in [
+            Err(anyhow::Error::new(RunnerLost("gone".into())).context("running faber-7-1000")),
+            Ok(RunReport::default()),
+        ] {
+            let (base, seen) = recording_api(Vec::new()).await;
+            let gh = Github::at(base);
+            let failed = result.is_err();
+            let (after, ()) = settle_provision(
+                result,
+                &minted_registration(&gh),
+                "faber-runner-7-1000",
+                async {},
+            )
+            .await;
+            assert_eq!(after.is_err(), failed);
+            assert!(seen.lock().unwrap().is_empty(), "failed: {failed}");
         }
     }
 

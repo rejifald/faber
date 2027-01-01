@@ -12,7 +12,7 @@ owner: rejifald
 
 accepted (2026-12-25). Proposed on 2026-12-04, after the owner chose the direction: a repo
 declares the order of its own jobs, and faber follows it. The rest of this ADR is the design
-that direction needs. The owner accepted it as written. Nothing is built yet:
+that direction needs. The owner accepted it as written. The run label of decision 1 is built;
 [rejifald/faber#232](https://github.com/rejifald/faber/issues/232) holds the breakdown.
 
 Every statement below about faber's code was checked against `main` at

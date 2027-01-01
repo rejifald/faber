@@ -36,8 +36,9 @@
 //! 1. **Absent `[mirror]` is off.** [`Mirror::configure`] is never called and
 //!    no job is pointed at a mirror. The one Docker call left is a labelled
 //!    listing at boot ([`retire_lingering`]): a mirror container a previous
-//!    config left is disconnected as its jobs end and then removed. A host that
-//!    never ran one makes no other call for it.
+//!    config left is disconnected as its jobs end and then removed, or at once
+//!    when it holds faber's GitHub credential. A host that never ran one makes no
+//!    other call for it.
 //! 2. **Best-effort, like ADR-0035's git mirror** (ADR-0047 §7). A job is
 //!    pointed at the mirror only while its latest health reading succeeded and
 //!    is recent ([`plan`]). A failed probe, a foreign container under the name
@@ -53,6 +54,7 @@
 //!    runners' engine (`deploy/build-mirror-image.sh`) and run `--pull=never`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -111,9 +113,10 @@ pub const HEALTHY_WINDOW_MS: u64 = 60_000;
 
 /// The mirror container's memory cap. The LFS adapter and npm's tarballs stream
 /// through files, so their memory does not grow with object size; npm's
-/// packuments are held in memory, bounded (64 MiB of cache, 16 MiB per
-/// packument read whole).
-const MEMORY: &str = "256m";
+/// packuments are held in memory, bounded (64 MiB of cache, 80 MiB of answers in
+/// flight). What two jobs can make the service hold at all its caps is about
+/// 310 MiB (`crates/faber-mirror/src/limits.rs`).
+const MEMORY: &str = "384m";
 
 /// The most of a sync's answer faber reads.
 const SYNC_CAP: usize = faber_mirror::SYNC_CAP;
@@ -897,6 +900,7 @@ fn run_args(policy: &MirrorPolicy, image: &str, credential: Option<&Credential>)
         "--memory-swap".into(),
         MEMORY.into(),
     ];
+    a.extend(crate::docker::NO_FORWARDING.map(String::from));
     a.extend(mirror_marks());
     if let Some(c) = credential {
         a.extend([
@@ -1028,6 +1032,40 @@ fn labelled_ls_args() -> Vec<String> {
     ]
 }
 
+/// [`labelled_ls_args`], only the ones started with faber's GitHub credential
+/// ([`LABEL_CREDENTIAL`]).
+fn credentialed_ls_args() -> Vec<String> {
+    let mut a = labelled_ls_args();
+    a.extend(["--filter".into(), format!("label={LABEL_CREDENTIAL}")]);
+    a
+}
+
+/// [`credentialed_ls_args`], only the ones with a live process. The status
+/// filters are ORed. A stopped one holds nothing but its mount, and the volume is
+/// judged on its own.
+fn credentialed_running_args() -> Vec<String> {
+    let mut a = credentialed_ls_args();
+    for status in ["running", "paused", "restarting"] {
+        a.extend(["--filter".into(), format!("status={status}")]);
+    }
+    a
+}
+
+/// The mirror containers that run with faber's GitHub credential, which claims
+/// with dind wait out ([`crate::mirror_beside_dind::Hold`]).
+pub(crate) async fn running_with_credential() -> anyhow::Result<Vec<String>> {
+    let lines = docker::docker_lines(&credentialed_running_args(), CLI_TIMEOUT).await?;
+    Ok(lingering_names(&lines))
+}
+
+/// Remove every mirror container started with faber's GitHub credential, and the
+/// credential's volumes, whether or not the mirror's image is here: for
+/// `run --once` with the credential off, where no janitor pass follows that would
+/// replace one.
+pub(crate) async fn remove_with_credential() {
+    withdraw_credential(global(), false, &DockerContainers, false).await;
+}
+
 #[derive(serde::Deserialize)]
 struct Inspected {
     #[serde(rename = "Running")]
@@ -1155,6 +1193,9 @@ pub struct Mirror {
     /// With `[mirror]` absent: the faber-labelled mirror containers a boot
     /// found, still to be disconnected from job networks and retired.
     lingering: Mutex<Vec<String>>,
+    /// With `[mirror.lfs]` off: no container started with faber's credential is
+    /// left ([`withdraw_credential`]), so there is nothing more to look for.
+    credential_gone: AtomicBool,
     /// The runner containers it serves, by job network.
     jobs: Mutex<HashMap<String, Job>>,
     /// One sync at a time, each built from the table as it is then, so an older
@@ -1560,21 +1601,14 @@ impl Mirror {
 
     /// With `[mirror]` absent: list the containers carrying faber's mirror labels,
     /// and remember them for [`Mirror::release_network`] and [`retire_lingering`].
-    /// One Docker call, at boot. Returns how many it found.
-    pub async fn find_lingering(&self) -> usize {
+    /// An error is Docker not answering, never "none": the caller asks again.
+    async fn find_lingering(&self, docker: &impl Containers) -> anyhow::Result<Vec<String>> {
         if self.enabled() {
-            return 0;
+            return Ok(Vec::new());
         }
-        let names = match docker::docker_lines(&labelled_ls_args(), CLI_TIMEOUT).await {
-            Ok(lines) => lingering_names(&lines),
-            Err(e) => {
-                debug!("mirror: listing labelled mirror containers: {e}");
-                Vec::new()
-            }
-        };
-        let n = names.len();
-        *self.lingering.lock().unwrap() = names;
-        n
+        let names = docker.labelled(false).await?;
+        *self.lingering.lock().unwrap() = names.clone();
+        Ok(names)
     }
 }
 
@@ -1692,53 +1726,185 @@ pub async fn run_loop(orch: Arc<crate::reconcile::Orchestrator>) {
     }
 }
 
+/// The Docker calls that retire a mirror container: faber's Docker in production
+/// ([`DockerContainers`]), a fake in tests.
+trait Containers: Send + Sync {
+    /// Every container with faber's mirror labels, running or not; with
+    /// `credentialed`, only those started with faber's GitHub credential.
+    fn labelled(
+        &self,
+        credentialed: bool,
+    ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+
+    /// The job networks container `name` is on; none when it is gone.
+    fn job_networks(&self, name: &str) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+
+    /// Remove container `name`: `Ok(false)` when it was already gone.
+    fn remove(&self, name: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+
+    /// Remove the credential's volumes ([`remove_auth_volumes`]).
+    fn remove_auth_volumes(&self) -> impl Future<Output = ()> + Send;
+}
+
+/// faber's own Docker.
+struct DockerContainers;
+
+impl Containers for DockerContainers {
+    async fn labelled(&self, credentialed: bool) -> anyhow::Result<Vec<String>> {
+        let args = if credentialed {
+            credentialed_ls_args()
+        } else {
+            labelled_ls_args()
+        };
+        let lines = docker::docker_lines(&args, CLI_TIMEOUT).await?;
+        Ok(lingering_names(&lines))
+    }
+
+    async fn job_networks(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        match docker::docker_lines(&networks_args(name), CLI_TIMEOUT).await {
+            Ok(lines) => Ok(job_networks(&lines)),
+            Err(e) if no_such(&e.to_string()) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn remove(&self, name: &str) -> anyhow::Result<bool> {
+        docker::docker_rm(&["rm", "-f", name]).await
+    }
+
+    async fn remove_auth_volumes(&self) {
+        remove_auth_volumes().await;
+    }
+}
+
 /// With `[mirror]` absent, which is the feature off (ADR-0047 §6): retire the
 /// faber-labelled mirror containers a previous config left. Each is removed once
 /// no job network holds it; until then [`Mirror::release_network`] keeps
-/// disconnecting it as those jobs end. Its cache volume is kept: it is
-/// reclaimable, and a mirror turned back on starts warm. A container without the
-/// labels is never listed, so never touched. One Docker call on a host that
-/// never ran a mirror.
+/// disconnecting it as those jobs end. One started with faber's GitHub credential
+/// is removed at once: the jobs still on it lose a cache, and the token leaves
+/// the engine that runs jobs. The cache volume is kept: it is reclaimable, and a
+/// mirror turned back on starts warm. A container without the labels is never
+/// listed, so never touched. One Docker call on a host that never ran a mirror,
+/// repeated only until Docker answers it.
 pub async fn retire_lingering() {
     let m = global();
-    if m.find_lingering().await == 0 {
-        return;
-    }
-    info!("mirror: [mirror] is absent; retiring the mirror container once no job uses it");
+    let mut said = false;
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let names = m.lingering.lock().unwrap().clone();
-        if names.is_empty() {
+        if retire_once(m, &DockerContainers).await {
             return;
         }
-        for name in names {
-            let nets = match docker::docker_lines(&networks_args(&name), CLI_TIMEOUT).await {
-                Ok(lines) => job_networks(&lines),
-                Err(e) if no_such(&e.to_string()) => Vec::new(),
+        if !said && !m.lingering.lock().unwrap().is_empty() {
+            said = true;
+            info!("mirror: [mirror] is absent; retiring the mirror container once no job uses it");
+        }
+    }
+}
+
+/// One pass of [`retire_lingering`]. `true` when nothing is left to retire.
+async fn retire_once(m: &Mirror, docker: &impl Containers) -> bool {
+    let names = match m.find_lingering(docker).await {
+        Ok(names) if names.is_empty() => return true,
+        Ok(names) => names,
+        Err(e) => {
+            debug!("mirror: listing labelled mirror containers: {e}");
+            return false;
+        }
+    };
+    let credentialed = match docker.labelled(true).await {
+        Ok(names) => names,
+        Err(e) => {
+            debug!("mirror: listing mirror containers with a credential: {e}");
+            return false;
+        }
+    };
+    for name in names {
+        let holds_credential = credentialed.contains(&name);
+        if !holds_credential {
+            match docker.job_networks(&name).await {
+                Ok(nets) if nets.is_empty() => {}
+                Ok(_) => continue,
                 Err(e) => {
                     debug!("mirror: inspecting {name}: {e}");
                     continue;
                 }
-            };
-            if !nets.is_empty() {
-                continue;
             }
-            // Under the nets lock, so no release is mid-disconnect against it.
-            let _nets = m.nets.lock().await;
-            match docker::docker_rm(&["rm", "-f", name.as_str()]).await {
-                Ok(_) => {
+        }
+        // Under the nets lock, so no release is mid-disconnect against it.
+        let _nets = m.nets.lock().await;
+        match docker.remove(&name).await {
+            Ok(_) => {
+                if holds_credential {
+                    warn!(
+                        "mirror: removed {name}, which was started with faber's GitHub token \
+                         although [mirror] is absent"
+                    );
+                } else {
                     info!("mirror: removed {name}, left from a config with [mirror]");
-                    m.lingering.lock().unwrap().retain(|n| *n != name);
                 }
-                Err(e) => warn!("mirror: removing {name}: {e}"),
+                m.lingering.lock().unwrap().retain(|n| *n != name);
             }
+            Err(e) => warn!("mirror: removing {name}: {e}"),
         }
-        if m.lingering.lock().unwrap().is_empty() {
-            // The credential is not a cache: it goes with the container.
-            remove_auth_volumes().await;
+    }
+    let done = m.lingering.lock().unwrap().is_empty();
+    if done || !credentialed.is_empty() {
+        // The credential is not a cache: it goes with the container.
+        docker.remove_auth_volumes().await;
+    }
+    done
+}
+
+/// With `[mirror.lfs]` off: remove every mirror container started with faber's
+/// GitHub credential, found by its labels, and the credential's volumes.
+///
+/// With the mirror's image here (`image_here`), [`CONTAINER`] is left to the
+/// replace that follows in the same pass ([`decide`]), which gives the jobs on it
+/// a mirror without the credential. Without the image nothing would replace it,
+/// so it goes now, and the jobs on it lose the mirror. Docker is asked again
+/// every pass until it answers that none is left.
+async fn withdraw_credential(m: &Mirror, lfs_on: bool, docker: &impl Containers, image_here: bool) {
+    if lfs_on || m.credential_gone.load(Ordering::Relaxed) {
+        return;
+    }
+    let names = match docker.labelled(true).await {
+        Ok(names) => names,
+        Err(e) => {
+            debug!("mirror: listing mirror containers with a credential: {e}");
+            return;
         }
+    };
+    if names.is_empty() {
+        m.credential_gone.store(true, Ordering::Relaxed);
+        return;
+    }
+    let mut removed = false;
+    for name in names {
+        warn!(
+            "mirror: {name} was started with faber's GitHub token although [mirror.lfs] is off — \
+             removing it"
+        );
+        if image_here && name == CONTAINER {
+            continue;
+        }
+        // Under the nets lock, as a replace is.
+        let mut nets = m.nets.lock().await;
+        match docker.remove(&name).await {
+            Ok(_) => {
+                info!("mirror: removed {name}");
+                removed = true;
+                if name == CONTAINER {
+                    nets.attached.clear();
+                    m.attached_count.store(0, Ordering::Relaxed);
+                }
+            }
+            Err(e) => warn!("mirror: removing {name}: {e}"),
+        }
+    }
+    if removed {
+        docker.remove_auth_volumes().await;
     }
 }
 
@@ -1767,8 +1933,8 @@ fn auth_ls_args() -> Vec<String> {
 }
 
 /// Remove the mirror's credential volumes, found by their labels. Called only
-/// once no mirror container mounts them: before one is started, and when the
-/// last lingering one is retired.
+/// once no mirror container mounts them: before one is started, and after the
+/// ones an earlier config left are removed.
 async fn remove_auth_volumes() {
     let names = match docker::docker_lines(&auth_ls_args(), CLI_TIMEOUT).await {
         Ok(lines) => lingering_names(&lines),
@@ -1828,7 +1994,8 @@ struct Credential {
 async fn tend(m: &Mirror, policy: &MirrorPolicy) {
     let want = image();
     // faber's token, only while LFS is on: nothing else in the service needs it.
-    let token = match (policy.lfs.is_some(), m.gh.get()) {
+    let lfs_on = policy.lfs.is_some();
+    let token = match (lfs_on, m.gh.get()) {
         (true, Some(gh)) => Some(gh.token_for_git().await),
         _ => None,
     };
@@ -1842,20 +2009,27 @@ async fn tend(m: &Mirror, policy: &MirrorPolicy) {
             lines.into_iter().next().unwrap_or_default()
         }
         Err(e) if no_such(&e.to_string()) => {
-            let mut s = m.state.lock().unwrap();
-            if s.image_present != Some(false) {
-                s.image_missing_since_ms = Some(now_ms());
+            {
+                let mut s = m.state.lock().unwrap();
+                if s.image_present != Some(false) {
+                    s.image_missing_since_ms = Some(now_ms());
+                }
+                s.image_present = Some(false);
+                s.reading_ok = false;
             }
-            s.image_present = Some(false);
-            s.reading_ok = false;
+            withdraw_credential(m, lfs_on, &DockerContainers, false).await;
             return;
         }
         Err(e) => {
             m.state.lock().unwrap().image_present = None;
+            // Not "missing": the image may well be here, and then a later pass
+            // replaces a container with the credential and its jobs keep a
+            // mirror. Claims with dind wait for that pass.
             m.note_unhealthy(format!("checking the image: {e}"));
             return;
         }
     };
+    withdraw_credential(m, lfs_on, &DockerContainers, true).await;
 
     let found = match docker::docker_stdout(&inspect_args(), CLI_TIMEOUT, PROBE_CAP).await {
         Ok(text) => parse_inspect(&text),
@@ -2889,6 +3063,152 @@ mod tests {
         assert!(rt.block_on(m.nets.lock()).released.is_empty());
     }
 
+    // --- a credential an earlier config left ----------------------------------------
+
+    /// Docker as the retirement sees it: mirror containers by name, each with
+    /// whether it was started with the credential and the job networks it is on.
+    #[derive(Default)]
+    struct FakeContainers {
+        containers: Mutex<BTreeMap<String, (bool, Vec<String>)>>,
+        auth_volumes_removed: AtomicUsize,
+        down: AtomicBool,
+    }
+
+    impl FakeContainers {
+        fn with(containers: &[(&str, bool, &[&str])]) -> Self {
+            let docker = Self::default();
+            for (name, credentialed, nets) in containers {
+                let nets = nets.iter().map(|n| n.to_string()).collect();
+                docker
+                    .containers
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), (*credentialed, nets));
+            }
+            docker
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.containers.lock().unwrap().keys().cloned().collect()
+        }
+
+        fn auth_removals(&self) -> usize {
+            self.auth_volumes_removed.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Containers for FakeContainers {
+        async fn labelled(&self, credentialed: bool) -> anyhow::Result<Vec<String>> {
+            anyhow::ensure!(
+                !self.down.load(Ordering::Relaxed),
+                "Cannot connect to the Docker daemon"
+            );
+            let all = self.containers.lock().unwrap();
+            Ok(all
+                .iter()
+                .filter(|(_, (has, _))| *has || !credentialed)
+                .map(|(name, _)| name.clone())
+                .collect())
+        }
+
+        async fn job_networks(&self, name: &str) -> anyhow::Result<Vec<String>> {
+            let all = self.containers.lock().unwrap();
+            Ok(all.get(name).map(|(_, n)| n.clone()).unwrap_or_default())
+        }
+
+        async fn remove(&self, name: &str) -> anyhow::Result<bool> {
+            Ok(self.containers.lock().unwrap().remove(name).is_some())
+        }
+
+        async fn remove_auth_volumes(&self) {
+            self.auth_volumes_removed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_mirror_with_the_credential_does_not_wait_for_its_jobs() {
+        let docker = FakeContainers::with(&[(CONTAINER, true, &["faber-net-1-2"])]);
+        let m = Mirror::default();
+        assert!(retire_once(&m, &docker).await);
+        assert!(docker.names().is_empty());
+        assert_eq!(docker.auth_removals(), 1, "the volume goes with it");
+        assert!(m.lingering.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retired_mirror_without_a_credential_waits_for_its_jobs() {
+        let docker = FakeContainers::with(&[(CONTAINER, false, &["faber-net-1-2"])]);
+        let m = Mirror::default();
+        assert!(!retire_once(&m, &docker).await);
+        assert_eq!(docker.names(), [CONTAINER]);
+        assert_eq!(*m.lingering.lock().unwrap(), [CONTAINER]);
+
+        docker
+            .containers
+            .lock()
+            .unwrap()
+            .insert(CONTAINER.into(), (false, Vec::new()));
+        assert!(retire_once(&m, &docker).await);
+        assert!(docker.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_does_not_answer_is_not_a_host_without_a_mirror() {
+        let docker = FakeContainers::with(&[(CONTAINER, true, &[])]);
+        docker.down.store(true, Ordering::Relaxed);
+        let m = Mirror::default();
+        assert!(!retire_once(&m, &docker).await, "asked again next pass");
+        docker.down.store(false, Ordering::Relaxed);
+        assert!(retire_once(&m, &docker).await);
+        assert!(docker.names().is_empty());
+
+        // And a host that never ran one is done after its first answer.
+        let none = FakeContainers::default();
+        assert!(retire_once(&Mirror::default(), &none).await);
+        assert_eq!(none.auth_removals(), 0);
+    }
+
+    #[tokio::test]
+    async fn with_lfs_off_the_credential_goes_even_without_the_mirror_image() {
+        let old = || {
+            FakeContainers::with(&[(CONTAINER, true, &["faber-net-1-2"]), ("other", false, &[])])
+        };
+        let m = Mirror::default();
+        let docker = old();
+        docker.down.store(true, Ordering::Relaxed);
+        withdraw_credential(&m, false, &docker, false).await;
+        assert_eq!(docker.names().len(), 2);
+        docker.down.store(false, Ordering::Relaxed);
+        withdraw_credential(&m, false, &docker, false).await;
+        assert_eq!(docker.names(), ["other"], "only the one with the token");
+        assert_eq!(docker.auth_removals(), 1);
+        assert!(!m.credential_gone.load(Ordering::Relaxed));
+        withdraw_credential(&m, false, &docker, false).await;
+        assert!(m.credential_gone.load(Ordering::Relaxed), "and that is all");
+
+        // With the image here the replace takes it, and gives its jobs a mirror.
+        let docker = old();
+        withdraw_credential(&Mirror::default(), false, &docker, true).await;
+        assert_eq!(docker.names().len(), 2);
+        // And with LFS on the credential is the one that is asked for.
+        withdraw_credential(&Mirror::default(), true, &docker, false).await;
+        assert_eq!(docker.names().len(), 2);
+    }
+
+    #[test]
+    fn a_container_with_the_credential_is_found_by_its_labels() {
+        for args in [credentialed_ls_args(), credentialed_running_args()] {
+            assert!(has(&args, ["--filter", "label=org.faber.owned=true"]));
+            assert!(has(&args, ["--filter", "label=org.faber.kind=mirror"]));
+            assert!(has(&args, ["--filter", "label=org.faber.credential"]));
+            assert!(!args.iter().any(|a| a.contains("name=")), "{args:?}");
+        }
+        let running = credentialed_running_args();
+        for status in ["status=running", "status=paused", "status=restarting"] {
+            assert!(has(&running, ["--filter", status]));
+        }
+    }
+
     #[test]
     fn with_the_feature_off_a_lingering_container_is_still_released() {
         // ADR-0046's precedent: a labelled container left from a config with
@@ -3050,6 +3370,7 @@ mod tests {
         assert_eq!(&a[..3], &["run", "-d", "--pull=never"]);
         assert!(has(&a, ["--name", CONTAINER]));
         assert!(has(&a, ["--restart", "unless-stopped"]));
+        assert!(has(&a, ["--sysctl", "net.ipv4.ip_forward=0"]));
         assert!(has(&a, ["--label", "org.faber.owned=true"]));
         assert!(has(&a, ["--label", "org.faber.kind=mirror"]));
         assert!(has(&a, ["-v", "faber-mirror-cache:/cache"]));

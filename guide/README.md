@@ -30,12 +30,12 @@ faber's own code (decision records, design, the VM protocols) are in
 
 ## Scripts
 
-These sit at the root of the repository and need a checkout of it. Each shows what it
-will do and asks before it changes anything.
+These sit at the root of the repository; all but `install.sh` need a checkout of it.
+Each shows what it will do and asks before it changes anything.
 
 | Script | What it does |
 |---|---|
-| [`../install.sh`](../install.sh) | Builds faber from source and runs setup. For working on faber; [`install.md`](install.md) installs a verified release instead |
+| [`../install.sh`](../install.sh) | Installs the newest release that has been out for a day: downloads it, verifies it and runs setup. The automated form of [`install.md`](install.md#or-let-the-script-do-both-steps)'s steps 1 and 2, and it needs no checkout |
 | [`../update.sh`](../update.sh) | Updates a set-up Mac to a source build of `main` ([`manual-update.md`](manual-update.md)) |
 | [`../uninstall.sh`](../uninstall.sh) | Removes faber, keeping your runner image (`sudo faber uninstall` does the same without a checkout) |
 

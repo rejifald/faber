@@ -40,7 +40,10 @@
 //!    every directory it measured look freshly used, and the next scan would find
 //!    nothing old. The kernel skips atime updates on a read-only mount.
 //! 4. **An entry's age is the newest atime, mtime or ctime anywhere in it.** One
-//!    file read inside a directory keeps the whole directory ([`expired`]).
+//!    file read inside a directory keeps the whole directory ([`expired`]). Whoever
+//!    owns a file sets its atime and mtime freely, so one that is before 1970 or
+//!    later than the scan's own clock is no evidence of use and is ignored. The
+//!    kernel alone sets a ctime, so that one always counts.
 //! 5. **A listing that does not parse deletes nothing.** Output cut short is refused
 //!    whole, and a line that is not exactly what the scan prints keeps its entry
 //!    ([`parse_scan`]).
@@ -53,7 +56,13 @@
 //!    script as arguments, never as script text.
 //!
 //! Every failure is logged and none is fatal. Not ageing a cache is exactly what
-//! ADR-0005 shipped, so doubt always resolves to keeping.
+//! ADR-0005 shipped, so doubt about an entry always resolves to keeping it.
+//!
+//! Kept for ever, though, an entry no scan can name or measure would put its volume
+//! outside every limit. So a volume whose scans keep finding such entries, or keep
+//! failing by their size, is removed **whole** once it is over its size limit or the
+//! disk floor cannot be met without it ([`Unreached`], ADR-0024's addendum): only by
+//! its faber label, only unmounted, and never on one scan's word.
 //!
 //! ONE RACE REMAINS, and ADR-0024 accepts it: an entry unused for the whole window,
 //! looked up in the instant between the re-check and the rename, is a miss.
@@ -67,15 +76,16 @@
 //! that entry's rename disappears under it. The next batch's check sees the mount
 //! and stops the size and pressure deletes there.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::docker::{self, CLI_TIMEOUT, KIND_CACHE, LABEL_KIND};
+use crate::docker::{self, CacheRemoval, CLI_TIMEOUT, KIND_CACHE, LABEL_KIND};
 use crate::untrusted;
 
 /// The smallest `cache_max_age_days` that means what it says.
@@ -123,6 +133,9 @@ const SCAN_OUTPUT_CAP: usize = 32 * 1024 * 1024;
 /// timestamps being judged. But a VM clock that has jumped ahead makes everything
 /// look old at once, and that is the one error here that deletes. An hour is far
 /// beyond ordinary drift and far below the two-day minimum window.
+///
+/// The scripts use the same hour: an atime or mtime later than their own clock by
+/// more than this is ignored.
 const CLOCK_TOLERANCE_SECS: u64 = 3600;
 
 /// The age limit in force, in days, or `None` when ageing is off.
@@ -360,7 +373,8 @@ pub fn pressure_boot_line(age_days: Option<u64>, max_gib: Option<u64>) -> String
     }
     if Limits::from_config(age_days, max_gib).any() {
         "a cache key is set, so disk-pressure relief applies only the operator's limits and \
-         frees no other cache entry (ADR-0055)"
+         frees no other cache entry (ADR-0055), except a whole volume whose entries it \
+         repeatedly cannot list or measure (ADR-0024)"
             .to_string()
     } else {
         "a cache key is set but imposes no limit, so disk-pressure relief frees no cache entry \
@@ -586,6 +600,15 @@ fn parse_delete(text: &str) -> Deleted {
 /// is a line the checks reject, so a partial walk can never pass for a complete
 /// one with an older answer.
 ///
+/// An atime or mtime counts only from 1970 up to `latest`, the script's clock plus
+/// [`CLOCK_TOLERANCE_SECS`]: a file's owner can set either to anything, and `stat`
+/// prints one before 1970 with a leading `-`. The ctime always counts. It moves
+/// whenever the other two are set, so an entry with an unusable time is as old as
+/// that change.
+///
+/// Only what GNU coreutils and busybox share: `stat -c` with these six fields,
+/// `find … -exec … {} +`, `date +%s` and `awk -v`.
+///
 /// Size is the space allocated (`st_blocks`, 512-byte units), not the length of
 /// the files, and a file with hard links counts once: each of its `n` names
 /// carries `1/n` of its blocks (`%h`; a directory's link count is its
@@ -602,12 +625,16 @@ macro_rules! measure_sh {
         r#"tab=$(printf '\t')
 nl='
 '
+now=$(date +%s) || exit 1
+case "$now" in ''|*[!0-9]*) exit 1 ;; esac
+latest=$((now + 3600))
 measure() {
-  { find "$1" -exec stat -c '%X %Y %Z %b %h %f' {} + 2>/dev/null || echo fail; } | awk '
+  { find "$1" -exec stat -c '%X %Y %Z %b %h %f' {} + 2>/dev/null || echo fail; } | awk -v latest="$latest" '
     BEGIN { m = 0; k = 0; bad = 0 }
-    NF != 6 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ || $6 !~ /^[0-9a-f]+$/ { bad = 1; next }
+    NF != 6 || $1 !~ /^-?[0-9]+$/ || $2 !~ /^-?[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ || $6 !~ /^[0-9a-f]+$/ { bad = 1; next }
     {
-      for (i = 1; i <= 3; i++) if ($i + 0 > m) m = $i + 0
+      for (i = 1; i <= 2; i++) if ($i + 0 > m && $i + 0 <= latest + 0) m = $i + 0
+      if ($3 + 0 > m) m = $3 + 0
       n = $5 + 0
       if (n < 2 || $6 ~ /^4[0-9a-f][0-9a-f][0-9a-f]$/) n = 1
       k += $4 / n
@@ -623,16 +650,21 @@ measure() {
 
 /// The scan, run with the volume read-only at `/c`. Prints `now\t<epoch>`, one
 /// `<newest>\t<kib>\t<name>` line per top-level entry, dotfiles included, then
-/// `end`. A name holding a newline cannot be reported on one line, so it is never
-/// reported — and so never deleted.
+/// `end`. A name holding a newline cannot be reported on one line, so its line
+/// carries no name: [`parse_scan`] rejects it, which counts the entry without ever
+/// letting it be deleted by a wrong name.
+///
+/// It measures `/dev/null` first and fails if it cannot. An image whose tools do
+/// not work would otherwise make every entry of every volume look unmeasurable,
+/// which [`Unreached`] would take for the volumes' fault.
 const SCAN_SCRIPT: &str = concat!(
     measure_sh!(),
-    r#"now=$(date +%s) || exit 1
+    r#"case "$(measure /dev/null)" in [0-9]*) ;; *) exit 3 ;; esac
 printf 'now\t%s\n' "$now"
 for e in /c/* /c/.[!.]* /c/..?*; do
   [ -e "$e" ] || [ -L "$e" ] || continue
   name=${e#/c/}
-  case "$name" in *"$nl"*) continue ;; esac
+  case "$name" in *"$nl"*) printf '%s\t%s\t\n' - -; continue ;; esac
   printf '%s\t%s\n' "$(measure "$e")" "$name"
 done
 echo end
@@ -651,7 +683,7 @@ const DELETE_SCRIPT: &str = concat!(
     r#"cutoff=$1
 shift
 case "$cutoff" in ''|*[!0-9]*) exit 2 ;; esac
-ts=$(date +%s) || exit 1
+ts=$now
 n=0
 for name in "$@"; do
   case "$name" in
@@ -769,6 +801,274 @@ fn container_name(what: &str) -> String {
     )
 }
 
+// --- volumes the entry rules cannot reach ----------------------------------------
+
+/// How many scans in a row must find a volume out of reach before it may be
+/// removed whole. One failed scan can be a loaded daemon or a file that vanished
+/// mid-walk; three, [`UNREACHED_GAP`] apart, are the volume.
+pub const UNREACHED_PASSES: u32 = 3;
+
+/// The least time between two scans that count towards [`UNREACHED_PASSES`]. The
+/// pressure pass and the sweep can scan one volume within minutes of each other,
+/// and one passing cause must not count twice.
+const UNREACHED_GAP: Duration = Duration::from_secs(600);
+
+/// The cache volumes the entry rules cannot bound, and for how many scans in a row
+/// (ADR-0024's addendum). The janitor keeps one for as long as it runs, and a
+/// restart starts the count again.
+///
+/// A volume is out of reach when a scan of it, with no container mounting it, holds
+/// an entry that cannot be named or measured, or fails by its size
+/// ([`scan_overrun`]). No limit can ever choose such an entry. One complete scan
+/// that reads everything ends the count. A scan that failed for another reason, or
+/// of a mounted volume, whose files may change mid-walk, says nothing either way.
+/// The mount is asked about after a scan that found something, and from the second
+/// such scan on before it as well, so a job that ended while a scan ran does not
+/// count against its volume more than once ([`scan_noting`]).
+#[derive(Debug, Default)]
+pub struct Unreached {
+    volumes: BTreeMap<String, Strikes>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Strikes {
+    passes: u32,
+    /// When the last scan that counted ran.
+    counted: Instant,
+    /// What the entry rules can still choose from (KiB), by the latest scan.
+    reachable_kib: u64,
+    /// Whether this pass's own scan found it out of reach too.
+    current: bool,
+}
+
+impl Unreached {
+    fn count(&mut self, volume: &str, reachable_kib: u64, now: Instant) {
+        let s = self.volumes.entry(volume.to_string()).or_insert(Strikes {
+            passes: 0,
+            counted: now,
+            reachable_kib,
+            current: true,
+        });
+        s.reachable_kib = reachable_kib;
+        s.current = true;
+        if s.passes == 0 || now.saturating_duration_since(s.counted) >= UNREACHED_GAP {
+            s.passes = s.passes.saturating_add(1);
+            s.counted = now;
+        }
+    }
+
+    /// Start a pass: nothing is [`Self::due`] until a scan of this pass says so, so
+    /// a pass that scans nothing removes nothing on an old count.
+    pub fn begin_pass(&mut self) {
+        for s in self.volumes.values_mut() {
+            s.current = false;
+        }
+    }
+
+    /// Forget every volume a listing no longer returns, so a volume made again
+    /// under an old name starts from nothing.
+    fn keep_only(&mut self, listed: &[String]) {
+        self.volumes.retain(|v, _| listed.contains(v));
+    }
+
+    /// The volumes enough scans in a row found out of reach, this pass's included,
+    /// by name.
+    pub fn due(&self) -> Vec<String> {
+        self.volumes
+            .iter()
+            .filter(|(_, s)| s.current && s.passes >= UNREACHED_PASSES)
+            .map(|(v, _)| v.clone())
+            .collect()
+    }
+
+    /// Of [`Self::due`], the volumes Docker's own `sizes` (KiB) put over `cap_kib`
+    /// where the entries within reach are not what is over it: while they are, the
+    /// size rule has work to do and the volume keeps the rest. A volume Docker gave
+    /// no size for is not over anything.
+    fn over_limit(&self, sizes: &HashMap<String, u64>, cap_kib: u64) -> Vec<String> {
+        self.due()
+            .into_iter()
+            .filter(|v| self.volumes[v].reachable_kib <= cap_kib)
+            .filter(|v| sizes.get(v).is_some_and(|&kib| kib > cap_kib))
+            .collect()
+    }
+
+    /// What the disk fault adds while any volume is out of reach, the first scan
+    /// that found it included.
+    pub fn fault_note(&self) -> Option<String> {
+        if self.volumes.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = self.volumes.keys().map(String::as_str).collect();
+        Some(format!(
+            "cache volume(s) with entries faber cannot list or measure: {} — faber removes one \
+             whole after {UNREACHED_PASSES} such scans in a row, if it carries faber's cache \
+             label and no container mounts it; otherwise remove it by hand",
+            names.join(", ")
+        ))
+    }
+}
+
+/// Whether `scan` holds an entry no limit can ever choose: one it could not name,
+/// or could not measure.
+fn out_of_reach(scan: &Scan) -> bool {
+    scan.rejected > 0
+        || scan
+            .entries
+            .iter()
+            .any(|e| e.newest.is_none() || e.kib.is_none())
+}
+
+/// The space (KiB) of the entries the limits can choose from.
+fn reachable_kib(scan: &Scan) -> u64 {
+    scan.entries
+        .iter()
+        .filter(|e| e.newest.is_some())
+        .filter_map(|e| e.kib)
+        .sum()
+}
+
+/// Whether a scan failed because of what the volume holds: it ran past
+/// [`SCAN_TIMEOUT`] or [`SCAN_OUTPUT_CAP`], or was killed (137, out of memory).
+/// Any other failure, such as a daemon that is down or an image that cannot run
+/// the script, says nothing about the volume.
+fn scan_overrun(err: &str) -> bool {
+    err.contains("no answer in time")
+        || err.contains("refusing to read further")
+        || err.contains("exit status: 137")
+}
+
+/// Scan `volume`, and note in `unreached` what the scan says about whether the
+/// volume can be bounded by its entries.
+///
+/// A volume already in `unreached` is checked for a mount before the scan too: a job
+/// that ended mid-scan may have been changing files under it. A volume that reads
+/// clean costs no mount check at all.
+async fn scan_noting(
+    docker: &impl CacheDocker,
+    volume: &str,
+    unreached: &mut Unreached,
+) -> anyhow::Result<Scan> {
+    let mounted_before =
+        unreached.volumes.contains_key(volume) && volume_in_use(docker, volume).await;
+    let scanned = scan_volume(docker, volume).await;
+    note_reach(docker, volume, &scanned, mounted_before, unreached).await;
+    scanned
+}
+
+/// [`scan_noting`]'s judgement of one scan.
+async fn note_reach(
+    docker: &impl CacheDocker,
+    volume: &str,
+    scanned: &anyhow::Result<Scan>,
+    mounted_before: bool,
+    unreached: &mut Unreached,
+) {
+    let reachable = match scanned {
+        Ok(scan) if !out_of_reach(scan) => {
+            unreached.volumes.remove(volume);
+            return;
+        }
+        Ok(scan) => reachable_kib(scan),
+        Err(e) if scan_overrun(&e.to_string()) => 0,
+        Err(_) => return,
+    };
+    if !mounted_before && !volume_in_use(docker, volume).await {
+        unreached.count(volume, reachable, Instant::now());
+    }
+}
+
+/// The volumes to remove whole for the size limit: out of reach for long enough,
+/// over the limit by Docker's own volume size, and mounted by no running container.
+/// Read-only, so the caller can decide whether there is anything to pause admission
+/// for. None without a size limit.
+pub async fn unreached_over_limit(
+    unreached: &Unreached,
+    limits: Limits,
+    probe_image: &str,
+) -> Vec<String> {
+    unreached_over_limit_on(&Docker { probe_image }, unreached, limits).await
+}
+
+async fn unreached_over_limit_on(
+    docker: &impl CacheDocker,
+    unreached: &Unreached,
+    limits: Limits,
+) -> Vec<String> {
+    let Some(cap_kib) = limits.max_kib else {
+        return Vec::new();
+    };
+    if unreached.due().is_empty() {
+        return Vec::new();
+    }
+    let sizes = match docker.sizes().await {
+        Ok(sizes) => sizes,
+        Err(e) => {
+            warn!("cache: reading Docker's volume sizes: {e} — removing no volume this pass");
+            return Vec::new();
+        }
+    };
+    let mut over = Vec::new();
+    for volume in unreached.over_limit(&sizes, cap_kib) {
+        if !volume_in_use(docker, &volume).await {
+            over.push(volume);
+        }
+    }
+    over
+}
+
+/// Remove one volume of [`Unreached::due`] whole, `why` being the limit that asks
+/// for it. `true` once it is gone.
+///
+/// The caller holds the admission pause. The mount check runs again here, right
+/// before the removal, and Docker refuses the removal while any container, even a
+/// stopped one, still refers to the volume: both mean "not now", and the next pass
+/// asks again.
+pub async fn remove_unreached(
+    unreached: &mut Unreached,
+    volume: &str,
+    why: &str,
+    probe_image: &str,
+) -> bool {
+    remove_unreached_on(&Docker { probe_image }, unreached, volume, why).await
+}
+
+async fn remove_unreached_on(
+    docker: &impl CacheDocker,
+    unreached: &mut Unreached,
+    volume: &str,
+    why: &str,
+) -> bool {
+    if volume_in_use(docker, volume).await {
+        return false;
+    }
+    match docker.remove(volume).await {
+        Ok(CacheRemoval::Removed) => {
+            unreached.volumes.remove(volume);
+            warn!(
+                "cache: {volume}: removed whole — {UNREACHED_PASSES} scans in a row found entries \
+                 faber cannot list or measure, and {why}; the next job starts it empty (ADR-0024)"
+            );
+            true
+        }
+        Ok(CacheRemoval::InUse) => {
+            info!("cache: {volume}: a container still refers to it — not removing it this pass");
+            false
+        }
+        Ok(CacheRemoval::Unlabelled) => {
+            warn!(
+                "cache: {volume}: holds entries faber cannot list or measure, and {why}, but \
+                 carries no faber cache label, so faber does not remove it — remove it by hand"
+            );
+            false
+        }
+        Err(e) => {
+            warn!("cache: {volume}: removing it whole: {e}");
+            false
+        }
+    }
+}
+
 // --- the pass (I/O) ------------------------------------------------------------
 
 /// Why an entry was removed — what the log line and the summary say.
@@ -840,7 +1140,7 @@ impl Aged {
     }
 }
 
-/// The four Docker calls a pass makes. A trait only so the order of the checks
+/// The Docker calls a pass makes. A trait only so the order of the checks
 /// around a delete can be tested without a daemon; [`Docker`] is the one real
 /// implementation. Every decision stays outside it: an implementation only
 /// lists, runs a container, or answers a `docker ps`.
@@ -864,6 +1164,12 @@ trait CacheDocker: Sync {
         cutoff: u64,
         names: &[&str],
     ) -> impl Future<Output = anyhow::Result<String>> + Send;
+
+    /// Docker's own size (KiB) of each volume labelled as a cache.
+    fn sizes(&self) -> impl Future<Output = anyhow::Result<HashMap<String, u64>>> + Send;
+
+    /// Remove `volume` whole, if it is labelled as a cache.
+    fn remove(&self, volume: &str) -> impl Future<Output = anyhow::Result<CacheRemoval>> + Send;
 }
 
 /// faber's own Docker, with `probe_image` running the throwaway containers.
@@ -908,6 +1214,15 @@ impl CacheDocker for Docker<'_> {
         let args = delete_args(volume, self.probe_image, &deleter, cutoff, names);
         run_throwaway(&deleter, &args, DELETE_TIMEOUT).await
     }
+
+    async fn sizes(&self) -> anyhow::Result<HashMap<String, u64>> {
+        // The daemon walks every volume to answer, so it gets a scan's budget.
+        docker::cache_volume_sizes_kib(SCAN_TIMEOUT).await
+    }
+
+    async fn remove(&self, volume: &str) -> anyhow::Result<CacheRemoval> {
+        docker::remove_cache_volume(volume).await
+    }
 }
 
 /// Apply the operator's limits to every cache volume (ADR-0024 §4, ADR-0055 §1).
@@ -916,8 +1231,14 @@ impl CacheDocker for Docker<'_> {
 /// [`target_volumes`]); empty narrows the pass to labelled volumes. `probe_image`
 /// runs the throwaway containers. Every failure is logged here and costs only the
 /// volume it happened in. With no limit set it does nothing, before any Docker call.
-pub async fn trim(limits: Limits, probe_image: &str, served: &[String]) -> Aged {
-    let plans = trim_plan(limits, probe_image, served).await;
+/// `unreached` learns from every scan, as in [`trim_plan`].
+pub async fn trim(
+    limits: Limits,
+    probe_image: &str,
+    served: &[String],
+    unreached: &mut Unreached,
+) -> Aged {
+    let plans = trim_plan(limits, probe_image, served, unreached).await;
     trim_execute(plans, limits, probe_image).await
 }
 
@@ -955,21 +1276,31 @@ pub fn needs_pause(plans: &[VolumePlan]) -> bool {
 /// sweep the admission pause and the settle wait, and then delete nothing for size.
 /// [`trim_execute`] checks again before every delete batch, since a job may mount
 /// the volume in between.
-pub async fn trim_plan(limits: Limits, probe_image: &str, served: &[String]) -> Vec<VolumePlan> {
-    trim_plan_on(&Docker { probe_image }, limits, served).await
+///
+/// `unreached` learns from every scan which volumes the limits cannot bound.
+pub async fn trim_plan(
+    limits: Limits,
+    probe_image: &str,
+    served: &[String],
+    unreached: &mut Unreached,
+) -> Vec<VolumePlan> {
+    trim_plan_on(&Docker { probe_image }, limits, served, unreached).await
 }
 
 async fn trim_plan_on(
     docker: &impl CacheDocker,
     limits: Limits,
     served: &[String],
+    unreached: &mut Unreached,
 ) -> Vec<VolumePlan> {
     let mut plans = Vec::new();
     if !limits.any() {
         return plans;
     }
-    for volume in docker.targets(served).await {
-        let scan = match scan_volume(docker, &volume).await {
+    let targets = docker.targets(served).await;
+    unreached.keep_only(&targets);
+    for volume in targets {
+        let scan = match scan_noting(docker, &volume, unreached).await {
             Ok(scan) => scan,
             Err(e) => {
                 warn!("cache: {volume}: {e}");
@@ -1031,18 +1362,34 @@ async fn trim_execute_on(
 /// A volume found mounted right after its scan is left out of the pick, so the
 /// amount is sought in the others. [`delete_volume`] checks again before each of
 /// its batches, the first one included, since the scans took time.
-pub async fn relieve(needed_kib: u64, probe_image: &str, served: &[String]) -> Aged {
-    relieve_on(&Docker { probe_image }, needed_kib, served).await
+///
+/// Interrupted deletes go first, whatever is needed, and count towards it: nothing
+/// else would finish one on a host with no limit set, and the pick never takes one.
+/// `unreached` learns from every scan, as in [`trim_plan`].
+pub async fn relieve(
+    needed_kib: u64,
+    probe_image: &str,
+    served: &[String],
+    unreached: &mut Unreached,
+) -> Aged {
+    relieve_on(&Docker { probe_image }, needed_kib, served, unreached).await
 }
 
-async fn relieve_on(docker: &impl CacheDocker, needed_kib: u64, served: &[String]) -> Aged {
+async fn relieve_on(
+    docker: &impl CacheDocker,
+    needed_kib: u64,
+    served: &[String],
+    unreached: &mut Unreached,
+) -> Aged {
     let mut total = Aged::default();
     if needed_kib == 0 {
         return total;
     }
     let mut scans: Vec<(String, Scan)> = Vec::new();
-    for volume in docker.targets(served).await {
-        match scan_volume(docker, &volume).await {
+    let targets = docker.targets(served).await;
+    unreached.keep_only(&targets);
+    for volume in targets {
+        match scan_noting(docker, &volume, unreached).await {
             Ok(scan) => {
                 if volume_in_use(docker, &volume).await {
                     continue;
@@ -1052,17 +1399,29 @@ async fn relieve_on(docker: &impl CacheDocker, needed_kib: u64, served: &[String
             Err(e) => warn!("cache: {volume}: {e}"),
         }
     }
-    for (volume, pick) in pressure_pick(&scans, needed_kib) {
-        let Some((_, scan)) = scans.iter().find(|(v, _)| *v == volume) else {
-            continue;
-        };
-        let plan: Vec<(String, Reason)> = pick
-            .names
+    let interrupted = |e: &&Entry| e.name.starts_with(EXPIRED_PREFIX);
+    let finishing: u64 = scans
+        .iter()
+        .flat_map(|(_, scan)| scan.entries.iter().filter(interrupted))
+        .filter_map(|e| e.kib)
+        .sum();
+    let mut picks: HashMap<String, Pick> =
+        pressure_pick(&scans, needed_kib.saturating_sub(finishing))
             .into_iter()
-            .map(|n| (n, Reason::Pressure))
             .collect();
-        let done =
-            delete_volume(docker, &volume, scan, &plan, pick.cutoff, Limits::default()).await;
+    for (volume, scan) in &scans {
+        let pick = picks.remove(volume).unwrap_or_default();
+        let mut plan: Vec<(String, Reason)> = scan
+            .entries
+            .iter()
+            .filter(interrupted)
+            .map(|e| (e.name.clone(), Reason::Expired))
+            .collect();
+        plan.extend(pick.names.into_iter().map(|n| (n, Reason::Pressure)));
+        if plan.is_empty() {
+            continue;
+        }
+        let done = delete_volume(docker, volume, scan, &plan, pick.cutoff, Limits::default()).await;
         total.absorb(done);
     }
     total
@@ -2158,16 +2517,21 @@ mod tests {
         Scan(String),
         Mounted(String),
         Delete(String, u64, Vec<String>),
+        Remove(String),
     }
 
     type MountAnswer = Box<dyn Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync>;
 
     /// A Docker holding `volumes` as scanned, answering the `n`th mount check of a
     /// volume (from 0) with `mounted(volume, n)`, and reporting every name it is
-    /// asked to delete as renamed aside.
+    /// asked to delete as renamed aside. With `scan_error` set every scan fails with
+    /// it; `sizes` and `removal` are Docker's answers about whole volumes.
     struct FakeDocker {
         volumes: Vec<(String, Scan)>,
         mounted: MountAnswer,
+        scan_error: Option<String>,
+        sizes: HashMap<String, u64>,
+        removal: CacheRemoval,
         calls: std::sync::Mutex<Vec<Call>>,
     }
 
@@ -2182,6 +2546,9 @@ mod tests {
                     .map(|(v, s)| (v.to_string(), s))
                     .collect(),
                 mounted: Box::new(mounted),
+                scan_error: None,
+                sizes: HashMap::new(),
+                removal: CacheRemoval::Removed,
                 calls: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2218,6 +2585,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(Call::Scan(volume.to_string()));
+            if let Some(e) = &self.scan_error {
+                return Err(anyhow!("{e}"));
+            }
             let (_, scan) = self
                 .volumes
                 .iter()
@@ -2233,6 +2603,8 @@ mod tests {
                     e.name
                 ));
             }
+            // What the script prints for a name it cannot put on one line.
+            text.push_str(&"-\t-\t\n".repeat(scan.rejected));
             text.push_str("end\n");
             Ok(text)
         }
@@ -2264,6 +2636,18 @@ mod tests {
             let mut text: String = names.iter().map(|n| format!("moved\t{n}\n")).collect();
             text.push_str("end\n");
             Ok(text)
+        }
+
+        async fn sizes(&self) -> anyhow::Result<HashMap<String, u64>> {
+            Ok(self.sizes.clone())
+        }
+
+        async fn remove(&self, volume: &str) -> anyhow::Result<CacheRemoval> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Remove(volume.to_string()));
+            Ok(self.removal)
         }
     }
 
@@ -2312,7 +2696,7 @@ mod tests {
             vec![(VOL, scan_now(now, entries("e", 450, 10, now)))],
             |_, nth| Ok(nth >= 2),
         );
-        let plans = trim_plan_on(&docker, SIZE_ONLY, &[]).await;
+        let plans = trim_plan_on(&docker, SIZE_ONLY, &[], &mut Unreached::default()).await;
         assert!(needs_pause(&plans));
         let aged = trim_execute_on(&docker, plans, SIZE_ONLY).await;
         let deletes = docker.deletes();
@@ -2338,7 +2722,7 @@ mod tests {
         // Unmounted at the sweep's check; mounted by the first batch that holds a
         // size-driven entry, the second one.
         let docker = FakeDocker::new(vec![(VOL, scan_now(now, all))], |_, nth| Ok(nth >= 1));
-        let plans = trim_plan_on(&docker, limits, &[]).await;
+        let plans = trim_plan_on(&docker, limits, &[], &mut Unreached::default()).await;
         let aged = trim_execute_on(&docker, plans, limits).await;
         let deletes = docker.deletes();
         let age_cutoff = now - 14 * DAY_SECS;
@@ -2378,7 +2762,7 @@ mod tests {
                 }
             },
         );
-        let plans = trim_plan_on(&docker, SIZE_ONLY, &[]).await;
+        let plans = trim_plan_on(&docker, SIZE_ONLY, &[], &mut Unreached::default()).await;
         assert!(needs_pause(&plans));
         let aged = trim_execute_on(&docker, plans, SIZE_ONLY).await;
         assert!(aged.is_empty());
@@ -2389,10 +2773,14 @@ mod tests {
             vec![(VOL, scan_now(now, entries("e", 3, 10, now)))],
             |_, _| Err(anyhow!("docker ps timed out")),
         );
-        assert!(trim_plan_on(&docker, SIZE_ONLY, &[]).await.is_empty());
+        assert!(
+            trim_plan_on(&docker, SIZE_ONLY, &[], &mut Unreached::default())
+                .await
+                .is_empty()
+        );
 
         // And for pressure.
-        let aged = relieve_on(&docker, 1024, &[]).await;
+        let aged = relieve_on(&docker, 1024, &[], &mut Unreached::default()).await;
         assert!(aged.is_empty());
         assert_eq!(docker.deletes(), vec![]);
     }
@@ -2413,7 +2801,7 @@ mod tests {
             ],
             |_, _| Ok(false),
         );
-        let aged = relieve_on(&docker, 1_000_000, &[]).await;
+        let aged = relieve_on(&docker, 1_000_000, &[], &mut Unreached::default()).await;
         assert_eq!(aged.pressure, 253);
         let calls = docker.calls();
         assert_eq!(docker.deletes().len(), 3, "two batches in a, one in b");
@@ -2442,7 +2830,7 @@ mod tests {
             ],
             |v, nth| Ok(v == "faber-cache-owner-b" && nth >= 1),
         );
-        let aged = relieve_on(&docker, 1_000_000, &[]).await;
+        let aged = relieve_on(&docker, 1_000_000, &[], &mut Unreached::default()).await;
         assert_eq!(aged.pressure, 3);
         assert!(docker
             .deletes()
@@ -2461,7 +2849,7 @@ mod tests {
             vec![(VOL, scan_now(now, entries("stale", 3, 20, now)))],
             |_, _| Ok(true),
         );
-        let plans = trim_plan_on(&docker, limits, &[]).await;
+        let plans = trim_plan_on(&docker, limits, &[], &mut Unreached::default()).await;
         assert!(!needs_pause(&plans));
         let aged = trim_execute_on(&docker, plans, limits).await;
         assert_eq!(
@@ -2479,7 +2867,11 @@ mod tests {
             vec![(VOL, scan_now(now, entries("e", 3, 10, now)))],
             |_, _| Ok(true),
         );
-        assert!(trim_plan_on(&docker, SIZE_ONLY, &[]).await.is_empty());
+        assert!(
+            trim_plan_on(&docker, SIZE_ONLY, &[], &mut Unreached::default())
+                .await
+                .is_empty()
+        );
         assert_eq!(docker.deletes(), vec![]);
 
         // With an age limit too: the expired entries still go, with no pause and
@@ -2491,11 +2883,249 @@ mod tests {
         let mut all = entries("stale", 2, 20, now);
         all.extend(entries("used", 3, 10, now));
         let docker = FakeDocker::new(vec![(VOL, scan_now(now, all))], |_, _| Ok(true));
-        let plans = trim_plan_on(&docker, limits, &[]).await;
+        let plans = trim_plan_on(&docker, limits, &[], &mut Unreached::default()).await;
         assert!(!needs_pause(&plans));
         let aged = trim_execute_on(&docker, plans, limits).await;
         assert_eq!((aged.expired, aged.over_size), (2, 0));
         assert_eq!(docker.mount_checks(), 1, "the sweep's check only");
+    }
+
+    // --- volumes the entry rules cannot reach (ADR-0024's addendum) --------------
+
+    const CAP: Limits = Limits {
+        max_age_days: None,
+        max_kib: Some(100),
+    };
+
+    /// A volume holding 30 KiB within reach and one name no listing can carry.
+    fn odd_volume(now: u64) -> Scan {
+        Scan {
+            rejected: 1,
+            ..scan_now(now, entries("e", 3, 10, now))
+        }
+    }
+
+    /// `passes` trims of `docker`, far enough apart that each one counts.
+    async fn passes(docker: &FakeDocker, unreached: &mut Unreached, passes: u32) {
+        for _ in 0..passes {
+            unreached.begin_pass();
+            trim_plan_on(docker, CAP, &[], unreached).await;
+            tokio::time::advance(UNREACHED_GAP).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_volume_is_due_only_after_repeated_scans_in_a_row() {
+        let now = host_now();
+        let mut docker = FakeDocker::new(vec![(VOL, odd_volume(now))], |_, _| Ok(false));
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES - 1).await;
+        assert!(unreached.due().is_empty(), "one short is not enough");
+        assert!(
+            unreached.fault_note().is_some_and(|n| n.contains(VOL)),
+            "but the fault already names it"
+        );
+
+        // One scan that reads everything ends the count.
+        docker.volumes = vec![(VOL.to_string(), scan_now(now, entries("e", 3, 10, now)))];
+        passes(&docker, &mut unreached, 1).await;
+        assert!(unreached.fault_note().is_none());
+        docker.volumes = vec![(VOL.to_string(), odd_volume(now))];
+        passes(&docker, &mut unreached, UNREACHED_PASSES - 1).await;
+        assert!(unreached.due().is_empty(), "counted from nothing again");
+        passes(&docker, &mut unreached, 1).await;
+        assert_eq!(unreached.due(), vec![VOL]);
+
+        // A pass whose own scan did not say so has nothing due.
+        unreached.begin_pass();
+        assert!(unreached.due().is_empty());
+        // A volume the listing no longer returns is forgotten.
+        docker.volumes.clear();
+        passes(&docker, &mut unreached, 1).await;
+        assert!(unreached.fault_note().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scans_close_together_count_once() {
+        let docker = FakeDocker::new(vec![(VOL, odd_volume(host_now()))], |_, _| Ok(false));
+        let mut unreached = Unreached::default();
+        for _ in 0..UNREACHED_PASSES * 2 {
+            trim_plan_on(&docker, CAP, &[], &mut unreached).await;
+        }
+        assert!(unreached.due().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmeasured_entry_counts_and_a_mounted_volume_does_not() {
+        let now = host_now();
+        let scan = scan_now(now, vec![sized("deep", None, None)]);
+        let docker = FakeDocker::new(vec![(VOL, scan.clone())], |_, _| Ok(false));
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+        assert_eq!(unreached.due(), vec![VOL]);
+
+        // A job may be changing files under the walk, so its scans say nothing.
+        let docker = FakeDocker::new(vec![(VOL, scan)], |_, _| Ok(true));
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+        assert!(unreached.fault_note().is_none());
+    }
+
+    /// A job that was there when the scan began and gone when it ended was changing
+    /// files under the walk just the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_ends_during_the_scan_does_not_count_against_its_volume() {
+        // Checks alternate from the second pass on: before the scan, after it.
+        let docker = FakeDocker::new(vec![(VOL, odd_volume(host_now()))], |_, nth| {
+            Ok(nth % 2 == 1)
+        });
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES * 3).await;
+        assert!(unreached.due().is_empty(), "only the first scan counted");
+        assert!(unreached.fault_note().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_scan_that_failed_by_its_size_counts() {
+        let mut docker = FakeDocker::new(vec![(VOL, odd_volume(host_now()))], |_, _| Ok(false));
+        for (error, counts) in [
+            ("docker run --rm exceeded 300s — no answer in time", true),
+            ("docker exited exit status: 137: ", true),
+            // The daemon, the image or its tools: not the volume's doing.
+            ("docker exited exit status: 125: no such image", false),
+            ("docker exited exit status: 3: ", false),
+            ("Cannot connect to the Docker daemon", false),
+        ] {
+            docker.scan_error = Some(error.to_string());
+            let mut unreached = Unreached::default();
+            passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+            assert_eq!(!unreached.due().is_empty(), counts, "{error}");
+        }
+    }
+
+    /// [`scan_overrun`] reads the bounded reader's own words, so they are taken from
+    /// it here rather than copied.
+    #[tokio::test]
+    async fn the_bounded_readers_refusals_are_read_as_an_overrun() {
+        let sh = |script: &str| {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        };
+        let slow = untrusted::output_within(
+            sh("sleep 30"),
+            Duration::from_millis(50),
+            1024,
+            "docker run",
+        )
+        .await
+        .expect_err("past its time");
+        assert!(scan_overrun(&slow.to_string()), "{slow}");
+        let long = untrusted::output_within(
+            sh("echo too long"),
+            Duration::from_secs(30),
+            3,
+            "docker run",
+        )
+        .await
+        .expect_err("past its cap");
+        assert!(scan_overrun(&long.to_string()), "{long}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_volume_goes_for_size_only_when_what_is_out_of_reach_is_over_the_limit() {
+        let now = host_now();
+        let mut docker = FakeDocker::new(vec![(VOL, odd_volume(now))], |_, _| Ok(false));
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+
+        // Docker gave no size, or one within the limit.
+        assert!(unreached_over_limit_on(&docker, &unreached, CAP)
+            .await
+            .is_empty());
+        docker.sizes = HashMap::from([(VOL.to_string(), 100)]);
+        assert!(unreached_over_limit_on(&docker, &unreached, CAP)
+            .await
+            .is_empty());
+        docker.sizes = HashMap::from([(VOL.to_string(), 101)]);
+        assert_eq!(
+            unreached_over_limit_on(&docker, &unreached, CAP).await,
+            vec![VOL]
+        );
+        // No size limit in force: an age limit alone never removes a volume here.
+        let age_only = Limits {
+            max_age_days: Some(14),
+            max_kib: None,
+        };
+        assert!(unreached_over_limit_on(&docker, &unreached, age_only)
+            .await
+            .is_empty());
+
+        // 200 KiB within reach is the size rule's to trim first.
+        let mut big = odd_volume(now);
+        big.entries = entries("e", 20, 10, now);
+        docker.volumes = vec![(VOL.to_string(), big)];
+        passes(&docker, &mut unreached, 1).await;
+        assert_eq!(unreached.due(), vec![VOL]);
+        assert!(unreached_over_limit_on(&docker, &unreached, CAP)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_volume_goes_only_unmounted_and_a_refusal_means_not_now() {
+        let now = host_now();
+        // Unmounted for every scan (one check for the first, two for each after it),
+        // mounted by the check right before the removal.
+        let docker = FakeDocker::new(vec![(VOL, odd_volume(now))], |_, nth| {
+            Ok(nth >= 2 * UNREACHED_PASSES as usize - 1)
+        });
+        let mut unreached = Unreached::default();
+        passes(&docker, &mut unreached, UNREACHED_PASSES).await;
+        assert_eq!(unreached.due(), vec![VOL]);
+        assert!(!remove_unreached_on(&docker, &mut unreached, VOL, "why").await);
+        assert!(!docker.calls().contains(&Call::Remove(VOL.to_string())));
+
+        let mut docker = FakeDocker::new(vec![(VOL, odd_volume(now))], |_, _| Ok(false));
+        for refusal in [CacheRemoval::InUse, CacheRemoval::Unlabelled] {
+            docker.removal = refusal;
+            assert!(!remove_unreached_on(&docker, &mut unreached, VOL, "why").await);
+            assert_eq!(unreached.due(), vec![VOL], "{refusal:?}: asked again later");
+        }
+
+        docker.removal = CacheRemoval::Removed;
+        assert!(remove_unreached_on(&docker, &mut unreached, VOL, "why").await);
+        let calls = docker.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [
+                Call::Mounted(VOL.to_string()),
+                Call::Remove(VOL.to_string())
+            ],
+            "the mount is checked right before"
+        );
+        assert!(unreached.fault_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn pressure_relief_finishes_an_interrupted_delete_before_it_picks() {
+        let now = host_now();
+        let mut all = entries("e", 3, 10, now);
+        all.push(sized(".faber-expired-1-1", Some(now), Some(1000)));
+        let docker = FakeDocker::new(vec![(VOL, scan_now(now, all))], |_, _| Ok(false));
+        // It alone frees what is needed, so nothing else goes.
+        relieve_on(&docker, 1000, &[], &mut Unreached::default()).await;
+        assert_eq!(
+            docker.deletes(),
+            vec![(VOL.to_string(), 0, vec![".faber-expired-1-1".to_string()])]
+        );
+    }
+
+    #[test]
+    fn the_scripts_and_the_rust_share_one_clock_tolerance() {
+        for script in [SCAN_SCRIPT, DELETE_SCRIPT] {
+            assert!(script.contains(&format!("latest=$((now + {CLOCK_TOLERANCE_SECS}))")));
+        }
     }
 
     // --- the scripts, run (Linux: they need GNU or busybox `stat`) ----------------
@@ -2624,6 +3254,88 @@ mod tests {
             left.sort();
             assert_eq!(left, ["new", "sub", "unmeasurable"]);
             assert!(root.join("sub/inner").exists(), "a path is never a name");
+        }
+
+        /// Set `path`'s atime and mtime to `secs`, before 1970 when negative.
+        fn stamp(path: &Path, secs: i64) {
+            let at = if secs < 0 {
+                std::time::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+            } else {
+                std::time::UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs())
+            };
+            let times = std::fs::FileTimes::new().set_accessed(at).set_modified(at);
+            std::fs::File::open(path).unwrap().set_times(times).unwrap();
+        }
+
+        #[test]
+        fn a_time_its_owner_set_out_of_range_never_makes_an_entry_look_used() {
+            let tmp = crate::reconcile::tests::TempDir::new();
+            let root = &tmp.path;
+            let now = host_now();
+            for (name, secs) in [
+                ("future", now as i64 + 30 * DAY_SECS as i64),
+                ("ancient", -(DAY_SECS as i64)),
+                ("within", now as i64 + 600),
+            ] {
+                std::fs::write(root.join(name), "x").unwrap();
+                stamp(&root.join(name), secs);
+            }
+            let scan = parse_scan(&run(&rooted(SCAN_SCRIPT, root), &[])).expect("complete");
+            let of = |name: &str| scan.entries.iter().find(|e| e.name == name).unwrap();
+            for name in ["future", "ancient"] {
+                let e = of(name);
+                // As old as the change that set the times, and sized.
+                let ctime = std::fs::symlink_metadata(root.join(name)).unwrap().ctime();
+                assert_eq!(e.newest, Some(ctime as u64), "{name}");
+                assert!(e.kib.is_some(), "{name}");
+            }
+            // Within the tolerance a time still counts: two clocks may differ a little.
+            assert_eq!(of("within").newest, Some(now + 600));
+
+            // The delete's re-check reads the same measure, so it agrees.
+            let cutoff = (scan.now + 1).to_string();
+            let out = run(
+                &rooted(DELETE_SCRIPT, root),
+                &[&cutoff, "future", "ancient", "within"],
+            );
+            let done = parse_delete(&out);
+            assert_eq!(done.moved, ["future", "ancient"], "{out}");
+            assert_eq!(done.kept, ["within"], "{out}");
+        }
+
+        #[test]
+        fn a_name_no_line_can_carry_is_counted_and_never_listed() {
+            use std::os::unix::ffi::OsStrExt;
+            let tmp = crate::reconcile::tests::TempDir::new();
+            let root = &tmp.path;
+            std::fs::write(root.join("plain"), "x").unwrap();
+            std::fs::write(root.join("two\nlines"), "x").unwrap();
+            let script = rooted(SCAN_SCRIPT, root);
+            let scan = parse_scan(&run(&script, &[])).expect("complete");
+            assert_eq!(scan.entries.len(), 1, "{scan:?}");
+            assert_eq!((scan.entries[0].name.as_str(), scan.rejected), ("plain", 1));
+            assert!(out_of_reach(&scan));
+
+            // Bytes that are not UTF-8: decoded lossily, as the real reader does.
+            std::fs::remove_file(root.join("two\nlines")).unwrap();
+            std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), "x").unwrap();
+            let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+            let scan = parse_scan(&String::from_utf8_lossy(&out.stdout)).expect("complete");
+            assert_eq!((scan.entries.len(), scan.rejected), (1, 1), "{scan:?}");
+        }
+
+        #[test]
+        fn a_scan_whose_tools_do_not_work_fails_instead_of_blaming_the_volume() {
+            let tmp = crate::reconcile::tests::TempDir::new();
+            std::fs::write(tmp.path.join("a"), "x").unwrap();
+            // A shell function shadows the tool, as in the delete's test above.
+            let script = format!(
+                "awk() {{ return 127; }}\n{}",
+                rooted(SCAN_SCRIPT, &tmp.path)
+            );
+            let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+            assert_eq!(out.status.code(), Some(3));
+            assert!(out.stdout.is_empty());
         }
 
         #[test]

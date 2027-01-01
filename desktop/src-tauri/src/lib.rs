@@ -1204,6 +1204,8 @@ fn budget_summary(b: &BudgetView) -> String {
 fn retirement_summary(list: &[serde_json::Value]) -> String {
     let Some(days) = list
         .iter()
+        // One that only one of several repos reports is a row in the popover, not news here.
+        .filter(|r| r.get("unconfirmed").and_then(serde_json::Value::as_bool) != Some(true))
         .filter_map(|r| r.get("days_remaining").and_then(serde_json::Value::as_i64))
         .min()
     else {
@@ -1942,6 +1944,7 @@ impl updater::Host for TauriHost {
         };
         Some(updater::DaemonFacts {
             current: u.current,
+            available: u.available,
             rolled_back_from: u.rolled_back_from,
             self_check: text("version").zip(text("status")),
         })

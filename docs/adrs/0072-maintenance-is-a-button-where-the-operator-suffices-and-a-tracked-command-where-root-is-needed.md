@@ -1,7 +1,7 @@
 ---
 title: Maintenance is a button where the operator suffices, and a tracked command where root is needed
 type: adr
-status: proposed
+status: accepted
 date: 2026-12-14
 owner: rejifald
 ---
@@ -10,8 +10,9 @@ owner: rejifald
 
 ## Status
 
-proposed (2026-12-14). Owner decisions of 2026-12-14, recorded before any code. The build
-is specified in [`docs/specs/maintenance-actions.md`](../specs/maintenance-actions.md).
+accepted (2026-12-25). Proposed on 2026-12-14 from the owner's decisions of that day, recorded
+before any code; the owner accepted it on 2026-12-25. The build is specified in
+[`docs/specs/maintenance-actions.md`](../specs/maintenance-actions.md). Nothing is built yet.
 
 - **Amends [ADR-0028](0028-the-control-api-knows-its-caller.md).** Its phase 2, Touch ID or
   the password through the tray for trust-widening changes, is withdrawn. Those changes keep

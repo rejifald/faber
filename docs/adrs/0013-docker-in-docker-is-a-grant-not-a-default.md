@@ -232,3 +232,45 @@ Under demand provisioning (ADR-0004), a registered runner whose labels cover a
 queued job absorbs it, and nothing is minted. A runner carrying `dind` now covers
 only jobs that carry `dind`. GitHub may still hand it the others, but faber does
 not plan on that.
+
+## Amendment (2026-12-25): the operator names the repositories that may have a daemon
+
+A job with a daemon is root in the one Linux VM that every repository's Docker jobs
+share. A profile, though, serves any watched repository whose job carries its
+labels, and the `dind` label is written in the repository. So a profile that grants
+dind for one repository's image builds offers it to all of them. The grant had no
+way to say whose jobs it was for.
+
+`[host] dind_repos` says it: a list of `owner/repo`, matched without regard to case,
+with no wildcards.
+
+- **It only narrows.** With the list set, a daemon needs all of: a profile that grants
+  one, the `dind` label when `dind_requires_label` is on, and a repository on the list.
+  The rule is in `crate::dind::decide`, beside the other two.
+- **An unlisted repository's job gets no daemon.** With the label rule on, a job that
+  asks is refused, as on a profile with `dind = false`, and the reason names the list.
+  Any other job runs without one, with
+  `DOCKER_HOST=unix:///faber-no-dind/repo-is-not-in-dind_repos` unless its profile sets
+  `DOCKER_HOST`. It has its own path because adding `dind` to `runs-on` would not help.
+  A profile that denies dind itself still sends no `DOCKER_HOST` while the label rule is
+  off.
+- **Absent is unstated.** Every repository may, as before, so no release withdraws a
+  daemon a host relies on (AGENTS.md). While a profile grants dind, every boot warns and
+  the dashboard shows the `dind_repos_unstated` notice. Making the list required would be
+  a later, release-noted change.
+- **Empty is refused where a human is looking** (`faber check-config`, the settings
+  save), since `dind = false` on the profiles says the same and starts no daemon by any
+  path. A daemon that boots on an empty list starts, and gives no job a daemon.
+- **Adding a repository, or removing the key, widens trust** and needs `sudo` (ADR-0028).
+  Stating the list, or taking a repository out, is routine.
+
+**What it does not do.** It limits who gets a daemon, not what one reaches: a listed
+repository's job is still root in the VM every other repository's Docker jobs run in.
+Nor does it undo an earlier grant: what a past dind job left on the engine stays until
+the engine is replaced.
+
+**The alternative, still open: a VM per dind job**
+([#8](https://github.com/rejifald/faber/issues/8)). It would take the shared VM out of a
+dind job's reach, for a listed repository too, which a list cannot. It is also a much
+larger change, and each such job would pay for a VM of its own. The list is useful
+before it and after it, so it does not wait.

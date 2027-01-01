@@ -5,6 +5,13 @@ import Darwin
 import Foundation
 import Virtualization
 
+/// Every writable disk `faber-vm` attaches is host-cached, and no option changes it
+/// (rejifald/faber#158): a guest attached `uncached` crashed after the Mac paged it out and it
+/// woke, the cause was never isolated, and `faber-vm` ran no other mode. `configLine` reports it
+/// as `disk_cache=cached`. The golden preparation VM (`golden/prepare.swift`) is not built here
+/// and leaves the mode to the framework.
+let writableDiskCaching: VZDiskImageCachingMode = .cached
+
 // MARK: - Options
 
 struct RunOptions {
@@ -21,7 +28,6 @@ struct RunOptions {
     /// `--tools-owner`: the supervisor's peer, whose directory may hold the tools disk.
     var toolsOwner: uid_t?
     var consoleLogMaxMiB = defaultConsoleLogMaxMiB
-    var cachingMode: VZDiskImageCachingMode = .cached
     var wallOnly = false
     /// The supervisor's child: the claim this VM carries, the socket it serves the child
     /// protocol on (README.md), and the slot lock the supervisor took and handed down.
@@ -41,7 +47,7 @@ struct RunOptions {
 
     static let valued: Set<String> = ["--slot", "--state-dir", "--network", "--subnet", "--reserve-ip",
                                       "--cpus", "--memory-gib", "--memory-mib", "--console-log", "--console-log-max-mib",
-                                      "--disk-cache", "--tools-disk", "--tools-owner", "--claim", "--serve-socket", "--slot-lock-fd",
+                                      "--tools-disk", "--tools-owner", "--claim", "--serve-socket", "--slot-lock-fd",
                                       "--agent-ready-timeout",
                                       "--docker-socket", "--docker-peer-uid", "--docker-vsock-port", "--probe-vsock-port"]
 
@@ -106,12 +112,6 @@ struct RunOptions {
                 throw UsageError("--console-log-max-mib: expected 1...65536, got \(v)")
             }
             consoleLogMaxMiB = n
-        }
-        switch args.value("--disk-cache") ?? "cached" {
-        case "automatic": cachingMode = .automatic
-        case "cached": cachingMode = .cached
-        case "uncached": cachingMode = .uncached
-        case let other: throw UsageError("--disk-cache: expected automatic|cached|uncached, got \(other)")
         }
         wallOnly = args.switches.contains("--wall-only")
         if let text = args.value("--claim") {
@@ -183,15 +183,6 @@ struct RunOptions {
     var memoryBytes: UInt64 {
         if let memoryMiB { return UInt64(memoryMiB) << 20 }
         return UInt64((memoryGiB * 1024).rounded(.down)) << 20  // whole MiB
-    }
-
-    var cachingName: String {
-        switch cachingMode {
-        case .automatic: "automatic"
-        case .cached: "cached"
-        case .uncached: "uncached"
-        @unknown default: "unknown(\(cachingMode.rawValue))"
-        }
     }
 }
 
@@ -414,7 +405,7 @@ func macConfiguration(platform: VZMacPlatformConfiguration, disk: URL, aux: URL,
     config.bootLoader = VZMacOSBootLoader()
 
     let attachment = try VZDiskImageStorageDeviceAttachment(
-        url: disk, readOnly: false, cachingMode: options.cachingMode, synchronizationMode: .none)
+        url: disk, readOnly: false, cachingMode: writableDiskCaching, synchronizationMode: .none)
     var storage: [VZStorageDeviceConfiguration] = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
     if let tools {
         // The runner and guest agent, read-only: faber builds and caches it outside the bundle.
@@ -463,7 +454,7 @@ func linuxConfiguration(_ bundle: VMBundle, _ options: RunOptions, network: Netw
     config.bootLoader = bootLoader
 
     let disk = try VZDiskImageStorageDeviceAttachment(
-        url: bundle.rawDisk, readOnly: false, cachingMode: options.cachingMode, synchronizationMode: .full)
+        url: bundle.rawDisk, readOnly: false, cachingMode: writableDiskCaching, synchronizationMode: .full)
     var storage: [VZStorageDeviceConfiguration] = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
     if seedID != nil {
         let seed = try VZDiskImageStorageDeviceAttachment(url: bundle.seed, readOnly: true)
@@ -481,7 +472,7 @@ func linuxConfiguration(_ bundle: VMBundle, _ options: RunOptions, network: Netw
 
 func configLine(_ kind: BundleKind, _ options: RunOptions, _ config: VZVirtualMachineConfiguration) -> String {
     var line = "config kind=\(kind.rawValue) cpus=\(config.cpuCount) memory_mib=\(config.memorySize >> 20)"
-        + " disks=\(config.storageDevices.count) disk_cache=\(options.cachingName)"
+        + " disks=\(config.storageDevices.count) disk_cache=cached"
         + " disk_sync=\(kind == .linux ? "full" : "none")"
         + " nics=\(config.networkDevices.count) vsock=\(config.socketDevices.count)"
         + " entropy=\(config.entropyDevices.count) balloon=\(config.memoryBalloonDevices.count)"

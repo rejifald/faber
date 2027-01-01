@@ -106,6 +106,9 @@ pub async fn run_loop(
     // What the last fruitless reclamation pass left behind (ADR-0024 §3). Local to
     // this loop, like `since_sweep`: it only ever describes this process's passes.
     let mut backoff = Backoff::default();
+    // Which cache volumes the entry rules keep failing to bound (ADR-0024's
+    // addendum). Both passes scan, so both count into it.
+    let mut unreached = cache::Unreached::default();
     loop {
         // Disk first, every tick. It is the cheapest of the three checks and the
         // only one whose delay can cost the daemon itself, so it must never queue
@@ -117,13 +120,13 @@ pub async fn run_loop(
         // would let whichever finished first resume admission while the other was
         // still deleting — a bulk delete against a live pool, the precise hazard
         // ADR-0007 records having already cost a few jobs once.
-        relieve_disk_pressure(&orch, &mut backoff, interval).await;
+        relieve_disk_pressure(&orch, &mut backoff, &mut unreached, interval).await;
         if since_sweep >= interval {
             sweep(&orch).await;
             // After the reap, which is free: faber's own leavings go first, and
             // then whatever in the cache nothing has used for the window. It logs
             // what it removed itself; there is no reclamation line to add it to.
-            sweep_cache_volumes(&orch).await;
+            sweep_cache_volumes(&orch, &mut unreached).await;
             tend_git_mirrors(&orch).await;
             evict_cold_variants(&orch).await;
             if let Some(idle) = tools_disk_idle {
@@ -158,6 +161,7 @@ pub async fn run_loop(
 async fn relieve_disk_pressure(
     orch: &Arc<Orchestrator>,
     backoff: &mut Backoff,
+    unreached: &mut cache::Unreached,
     interval: Duration,
 ) {
     let policy = orch.host_policy();
@@ -291,6 +295,7 @@ async fn relieve_disk_pressure(
     let _pause = PauseForReclaim::take(orch);
     tokio::time::sleep(RAMP_SETTLE).await;
 
+    unreached.begin_pass();
     let mut reclaimed = host::reclaim_ci_disk().await;
     // ADR-0024 §4, ADR-0055: the operator's cache limits, or, when none is set,
     // the least recently used entries sized to what the floor still needs. After
@@ -302,25 +307,9 @@ async fn relieve_disk_pressure(
     let needed_mib = if cache::operator_set(policy.cache_max_age_days, policy.cache_max_gib) {
         0
     } else {
-        // A failed VM reading would leave `docker_disk_free` the cached one from
-        // before the prunes, so it deletes nothing rather than size from that.
-        let vm_fresh = !docker_up
-            || matches!(
-                host::read_linux_vm_disk(orch.probe_image()).await,
-                host::VmDisk::Read(_) | host::VmDisk::Absent
-            );
-        // Weighed on the disk the deletions can raise (#427): sized from the Mac
-        // volume, a pass would delete another `needed` worth every time and never
-        // see it come back.
-        let fresh = if vm_fresh {
-            judged_reading(host::docker_disk_free().await, host::latest_linux_vm_disk())
-                .map(|r| r.free_mib)
-        } else {
-            None
-        };
-        cache_needed_mib(policy.disk_floor_gib, fresh)
+        cache_needed_mib(policy.disk_floor_gib, fresh_free_mib(orch, docker_up).await)
     };
-    if let Some(aged) = relieve_cache_volumes(orch, needed_mib).await {
+    if let Some(aged) = relieve_cache_volumes(orch, needed_mib, unreached).await {
         reclaimed.freed.push(aged);
     }
     // ADR-0035 §5: every git mirror nothing mounts. Before variants: a mirror
@@ -355,6 +344,22 @@ async fn relieve_disk_pressure(
         reclaimed
             .freed
             .push(format!("runner-image variants: {}", evicted.join(", ")));
+    }
+    // ADR-0024's addendum: last, the cache volumes whose entries no rule can
+    // choose, while the floor is still unmet without them. One at a time and
+    // measured in between, so no more go than the floor needs, and an unreadable
+    // disk removes nothing.
+    if docker_up {
+        for volume in unreached.due() {
+            let free = fresh_free_mib(orch, docker_up).await;
+            if !host::below_disk_floor(policy.disk_floor_gib, free) {
+                break;
+            }
+            let why = "the disk is still below its floor";
+            if cache::remove_unreached(unreached, &volume, why, orch.probe_image()).await {
+                reclaimed.freed.push(format!("cache volume {volume}"));
+            }
+        }
     }
     // An unreadable `df` is not a recovery: it keeps the reading the pass began
     // with, which is below the floor.
@@ -438,6 +443,10 @@ async fn relieve_disk_pressure(
                     after.saturating_sub(before)
                 )
             };
+            let note = unreached.fault_note();
+            if let Some(note) = &note {
+                hint.push_str(&format!(" Also: {note}."));
+            }
             warn!(
                 "janitor: {what}, and {after} MiB free is still below the \
                  {} GiB floor — not trying again until it falls {RETRY_DROP_MIB} MiB further \
@@ -447,15 +456,41 @@ async fn relieve_disk_pressure(
             orch.observe_fault(
                 "host",
                 "disk",
-                Some(format!(
-                    "disk reclamation freed nothing; {after} MiB free on {on}, floor is {} GiB",
-                    policy.disk_floor_gib
-                )),
+                Some(fruitless_fault(after, on, policy.disk_floor_gib, note)),
             )
             .await;
             backoff.fruitless(after, Instant::now());
         }
     }
+}
+
+/// The disk fault a fruitless pass raises, naming the cache volumes faber cannot
+/// trim (`note`, from [`cache::Unreached::fault_note`]) when there are any: they are
+/// what the operator can look at first.
+fn fruitless_fault(after_mib: u64, on: &str, floor_gib: u64, note: Option<String>) -> String {
+    let note = note.map_or(String::new(), |n| format!("; {n}"));
+    format!(
+        "disk reclamation freed nothing; {after_mib} MiB free on {on}, floor is {floor_gib} \
+         GiB{note}"
+    )
+}
+
+/// Free space on the disk a pass can raise, read now. A failed VM reading would
+/// leave [`host::docker_disk_free`] the cached one from before this pass's deletes,
+/// so it is `None`: nothing more is deleted on a stale figure.
+///
+/// Weighed on the disk the deletions can raise (#427): sized from the Mac volume, a
+/// pass would delete another `needed` worth every time and never see it come back.
+async fn fresh_free_mib(orch: &Orchestrator, docker_up: bool) -> Option<u64> {
+    let vm_fresh = !docker_up
+        || matches!(
+            host::read_linux_vm_disk(orch.probe_image()).await,
+            host::VmDisk::Read(_) | host::VmDisk::Absent
+        );
+    if !vm_fresh {
+        return None;
+    }
+    judged_reading(host::docker_disk_free().await, host::latest_linux_vm_disk()).map(|r| r.free_mib)
 }
 
 /// How one reclamation pass ended — ADR-0024 §3.
@@ -617,57 +652,84 @@ fn cache_needed_mib(floor_gib: u64, free_mib: Option<u64>) -> u64 {
 /// [`cache::trim_execute`] asks again before every delete batch. This is the only
 /// entry point that pauses; the pressure pass already holds the pause and calls
 /// [`trim_cache_volumes`] directly, so the two never double-pause.
-async fn sweep_cache_volumes(orch: &Orchestrator) {
+///
+/// Last, a volume over its size limit whose entries the limits repeatedly could not
+/// choose from is removed whole, under the same pause and settle wait (ADR-0024's
+/// addendum). It is sized after the trim, so what the trim freed is already counted.
+async fn sweep_cache_volumes(orch: &Orchestrator, unreached: &mut cache::Unreached) {
     let policy = orch.host_policy();
     let limits = cache::Limits::from_config(policy.cache_max_age_days, policy.cache_max_gib);
     if !limits.any() {
         return;
     }
+    unreached.begin_pass();
     let served = served_for_cache(orch).await;
     // The scans can take minutes on a big volume and change nothing, so they run
     // with admission open, and so do the mount checks; only a plan that still
     // holds a size-driven delete after them pauses it.
-    let plans = cache::trim_plan(limits, orch.probe_image(), &served).await;
-    if plans.is_empty() {
-        return;
-    }
-    let _pause = cache::needs_pause(&plans).then(|| PauseForReclaim::take(orch));
-    if _pause.is_some() {
+    let plans = cache::trim_plan(limits, orch.probe_image(), &served, unreached).await;
+    let pause = cache::needs_pause(&plans).then(|| PauseForReclaim::take(orch));
+    if pause.is_some() {
         tokio::time::sleep(RAMP_SETTLE).await;
     }
     let aged = cache::trim_execute(plans, limits, orch.probe_image()).await;
     if !aged.is_empty() {
         info!("janitor: {}", aged.summary());
     }
+    let over = cache::unreached_over_limit(unreached, limits, orch.probe_image()).await;
+    if over.is_empty() {
+        return;
+    }
+    let _late_pause = pause.is_none().then(|| PauseForReclaim::take(orch));
+    if _late_pause.is_some() {
+        tokio::time::sleep(RAMP_SETTLE).await;
+    }
+    for volume in over {
+        let why = "it is over host.cache_max_gib";
+        cache::remove_unreached(unreached, &volume, why, orch.probe_image()).await;
+    }
 }
 
 /// Apply the operator's cache limits. `None` unless something was removed;
 /// otherwise the fragment for a reclamation line. What it removed, it has logged.
 /// Takes no pause itself: see [`sweep_cache_volumes`].
-async fn trim_cache_volumes(orch: &Orchestrator) -> Option<String> {
+async fn trim_cache_volumes(
+    orch: &Orchestrator,
+    unreached: &mut cache::Unreached,
+) -> Option<String> {
     let policy = orch.host_policy();
     let limits = cache::Limits::from_config(policy.cache_max_age_days, policy.cache_max_gib);
     if !limits.any() {
         return None;
     }
     let served = served_for_cache(orch).await;
-    let aged = cache::trim(limits, orch.probe_image(), &served).await;
+    let aged = cache::trim(limits, orch.probe_image(), &served, unreached).await;
     (!aged.is_empty()).then(|| aged.summary())
 }
 
 /// The disk-pressure pass's cache step (ADR-0055 §2): the operator's limits when
 /// either key is set, otherwise the least recently used entries sized to
 /// `needed_mib` (zero when the pass's own reading is already enough).
-async fn relieve_cache_volumes(orch: &Orchestrator, needed_mib: u64) -> Option<String> {
+async fn relieve_cache_volumes(
+    orch: &Orchestrator,
+    needed_mib: u64,
+    unreached: &mut cache::Unreached,
+) -> Option<String> {
     let policy = orch.host_policy();
     if cache::operator_set(policy.cache_max_age_days, policy.cache_max_gib) {
-        return trim_cache_volumes(orch).await;
+        return trim_cache_volumes(orch, unreached).await;
     }
     if needed_mib == 0 {
         return None;
     }
     let served = served_for_cache(orch).await;
-    let aged = cache::relieve(needed_mib.saturating_mul(1024), orch.probe_image(), &served).await;
+    let aged = cache::relieve(
+        needed_mib.saturating_mul(1024),
+        orch.probe_image(),
+        &served,
+        unreached,
+    )
+    .await;
     (!aged.is_empty()).then(|| aged.summary())
 }
 
@@ -2696,6 +2758,21 @@ mod tests {
         let limits = cache::Limits::from_config(None, None);
         assert!(!limits.any());
         assert!(!cache::operator_set(None, None));
-        assert!(cache::trim(limits, "busybox", &[]).await.is_empty());
+        let mut unreached = cache::Unreached::default();
+        assert!(cache::trim(limits, "busybox", &[], &mut unreached)
+            .await
+            .is_empty());
+        assert!(unreached.due().is_empty() && unreached.fault_note().is_none());
+    }
+
+    #[test]
+    fn the_disk_fault_names_the_cache_volumes_faber_cannot_trim() {
+        let plain = fruitless_fault(900, "the Docker volume", 25, None);
+        assert_eq!(
+            plain,
+            "disk reclamation freed nothing; 900 MiB free on the Docker volume, floor is 25 GiB"
+        );
+        let named = fruitless_fault(900, "the Docker volume", 25, Some("volume x".into()));
+        assert_eq!(named, format!("{plain}; volume x"));
     }
 }

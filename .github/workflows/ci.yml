@@ -197,6 +197,11 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: scripts/test-orphan-tags.sh
 
+      # What the text privacy gate reads of a pull request's commits.
+      - name: privacy history test
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: scripts/test-privacy-history.sh
+
       # Validation only: no credentials, no backend, never plan or apply.
       - name: terraform validate (infra/github)
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}

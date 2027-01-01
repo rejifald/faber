@@ -755,6 +755,22 @@ test('macOS refusals and golden images block only while jobs wait; a retired run
   assert.equal(retire(2).blocking, false);
 });
 
+test('a retirement only one repo reports is a "may" that never blocks', () => {
+  const r = { profile: 'linux', days_remaining: -1, urgent: false, unconfirmed: true, runner_version: '2.330.0', cutoff: '2026-12-01' };
+  const [row] = attention.daemonRows({ runner_retirements: [r] }, fx.NOW);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.equal(row.parts[0].strong, 'Runner may be retiring: linux');
+});
+
+test('a retirement that is confirmed has another identity than the unconfirmed one', () => {
+  const ident = (unconfirmed) => {
+    const r = { profile: 'linux', days_remaining: 10, urgent: false, unconfirmed, cutoff: '2026-12-01' };
+    return attention.rowIdent(attention.daemonRows({ runner_retirements: [r] }, fx.NOW)[0]);
+  };
+  assert.notEqual(ident(true), ident(false));
+});
+
 test('an expiring token is one dismissable warn row; no other credential state adds one', () => {
   const rows = (credential) => attention.daemonRows({ credential }, fx.NOW).filter((r) => r.key === 'credential-expiring');
   const reason = 'Expires in 5 days, on 2026-10-23.';
@@ -780,6 +796,16 @@ test('an expiring token is one dismissable warn row; no other credential state a
   assert.equal(attention.daemonRows(fx.tokenExpiring.state, fx.NOW).filter((r) => r.key === 'credential-expiring').length, 1);
 });
 
+test('public repos allowed is one dismissable warn row, exactly while the gate says so (ADR-0059 § 7)', () => {
+  const rows = (gate) => attention.daemonRows({ gate }, fx.NOW).filter((r) => r.key === 'gate-public');
+  const [row, ...rest] = rows({ allow_public_repos: true });
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.match(attention.plainText(row.parts), /^Public repos allowed — at your own risk\..*pull requests off, or limited to collaborators/);
+  for (const gate of [{ allow_public_repos: false }, { allow_public_repos: 'true' }, {}, null, undefined]) assert.deepEqual(rows(gate), [], JSON.stringify(gate));
+});
+
 test('a dismissal follows the row identity: moving figures keep it hidden, new words show it', () => {
   const row = (cores) => ({ key: 'warning:cpu:x', sev: 'warn', icon: 'alert', parts: [`x wants ${cores} cores, held at 4`] });
   assert.equal(attention.rowIdent(row('6')), 'x wants # cores, held at #');
@@ -790,12 +816,41 @@ test('a dismissal follows the row identity: moving figures keep it hidden, new w
   assert.equal(attention.splitDismissed([other], att).active.length, 1);
 });
 
+test('a CLI copy older than the daemon is one warn row with the line the CLI prints (ADR-0034)', () => {
+  const [row, ...rest] = attention.cliCopyRows(fx.cliBehind.state.cli_copy);
+  assert.deepEqual(rest, []);
+  assert.equal(row.sev, 'warn');
+  assert.ok(!row.blocking && attention.canDismiss(row));
+  assert.deepEqual(row.parts, [{ strong: 'CLI 0.3.12 < daemon 0.3.13' }, ': run ', { mono: 'sudo faber upgrade-cli' }]);
+  // A dismissal is for this gap: the next release shows the row again.
+  const next = attention.cliCopyRows({ version: '0.3.12', behind: true, line: 'CLI 0.3.12 < daemon 0.3.14: run `sudo faber upgrade-cli`' })[0];
+  assert.notEqual(attention.rowIdent(row), attention.rowIdent(next));
+  // Current, unread (no marker, LEGACY) and an older daemon: no row.
+  for (const c of [{ version: '0.3.13', behind: false, line: null }, null, undefined]) assert.deepEqual(attention.cliCopyRows(c), []);
+});
+
 test('update rows are identified by their version', () => {
   const [staged] = attention.updateRows({ available: '0.4.2', phase: { phase: 'waiting_idle', version: '0.4.2' } });
   assert.equal(attention.rowIdent(staged), '0.4.2');
   const [wait] = attention.updateRows({ available: '0.4.3', install_in_secs: 600 });
   assert.equal(attention.rowIdent(wait), '0.4.3');
   assert.equal(attention.appUpdateRows({ updated_to: '0.4.1' })[0].ident, '0.4.1');
+});
+
+test('a dismissed "Update waits differ" stays hidden until either wait changes (ADR-0034)', () => {
+  const rows = (app, daemon) =>
+    attention.appUpdateRows({
+      floor_warning: `App update wait is ${app} h but the daemon's is ${daemon} h`,
+      floor_secs: app * 3600,
+      daemon_maturity_secs: daemon * 3600,
+    });
+  const [row] = rows(24, 12);
+  const att = { dismissed: [{ key: row.key, ident: attention.rowIdent(row), at_ms: 0 }] };
+  const isDismissed = (app, daemon) => attention.splitDismissed(rows(app, daemon), att).dismissed.length === 1;
+  assert.ok(attention.canDismiss(row));
+  assert.equal(isDismissed(24, 12), true);
+  assert.equal(isDismissed(24, 1), false, 'the daemon’s wait dropped');
+  assert.equal(isDismissed(48, 12), false, 'the app’s wait changed');
 });
 
 test('acknowledged trust changes fold into one quiet row; a newer one keeps Acknowledge up to the newest', () => {

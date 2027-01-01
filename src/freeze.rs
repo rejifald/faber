@@ -25,6 +25,14 @@
 //! never frozen again. And no more than [`MAX_FROZEN`] are frozen at a time, so a
 //! disk nothing here is filling costs two jobs at a time, not all of them.
 //!
+//! **A macOS VM job is stopped, not frozen** (ADR-0024, amendment 2026-12-25).
+//! Its clone is a file on the host volume that grows by what the job writes, so
+//! when that volume is the one below the floor, the newest job of either kind is
+//! acted on. The launcher cannot pause a VM, so the job's own run stops it through
+//! its normal teardown, which deletes the clone and fails the job. That is not
+//! undoable, so a second VM is stopped only on a reading taken [`STOP_SETTLE_MS`]
+//! after the last teardown was seen, and auto-retry never re-runs the job.
+//!
 //! **A frozen job is still a running job.** Its claim stays admitted and in
 //! flight, and its memory stays reserved. Docker keeps a paused container's
 //! `State.Running` true but reports its status as `paused`, which a
@@ -82,10 +90,11 @@ use tracing::{debug, info, warn};
 use crate::audit::{now_ms, Entry};
 use crate::config::DiskAdmission;
 use crate::docker::{self, JobContainer, KIND_DIND, KIND_RUNNER};
-use crate::host::{fmt_gib, fmt_gib_pair, DiskVolume};
+use crate::host::{fmt_gib, fmt_gib_pair, DiskReading, DiskVolume};
 use crate::limiter::MemReading;
 use crate::reconcile::{faber_mint_ts, Orchestrator};
 use crate::reserve::TripCause;
+use crate::vm::job::VmJobs;
 
 /// Below this much free space on the Docker volume, faber freezes the newest
 /// running Docker job — ADR-0032 §2.
@@ -109,12 +118,17 @@ pub const FREEZE_TICK: Duration = Duration::from_secs(20);
 /// about 10 minutes later for nothing.
 pub const MAX_FROZEN: usize = 2;
 
+/// How long after a macOS VM's teardown was last seen the host volume has to be
+/// read before the floor may stop another: the clone's space comes back with its
+/// deletion, and a reading taken before that would cost a second job for nothing.
+pub const STOP_SETTLE_MS: u64 = 60_000;
+
 /// How many ticks a job whose freeze or thaw failed is passed over before it is
 /// tried again: long enough for the next candidate to be acted on, short enough
 /// that a passing failure costs about a minute.
 const RETRY_AFTER_TICKS: u64 = 3;
 
-/// One running Docker job, as the critical floor weighs it.
+/// One running job, as the critical floor weighs it. A macOS VM's is never frozen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Job {
     pub job_id: u64,
@@ -141,6 +155,9 @@ pub enum Action {
     /// Thaw them because GitHub has finished the job, so its runner exits and its
     /// disk is freed (#111).
     Release(u64),
+    /// Stop this macOS VM job, which cannot be frozen (ADR-0024, amendment
+    /// 2026-12-25).
+    Stop(u64),
 }
 
 /// The critical floor's decision for one tick — ADR-0032 §2. Pure, so the policy
@@ -194,6 +211,48 @@ pub fn decide(admission: DiskAdmission, free_mib: Option<u64>, jobs: &[Job]) -> 
         oldest_frozen(false).map(Action::Thaw)
     } else {
         None
+    }
+}
+
+/// The macOS VM job the critical floor may stop on this tick, if any (ADR-0024,
+/// amendment 2026-12-25): the newest of `vms`, the ones up. Pure.
+///
+/// Only with the admission floor on, on a fresh reading of the host volume (`host`)
+/// below [`CRITICAL_FLOOR_MIB`]: a clone never writes to the Linux VM's disk. And
+/// only once that reading was taken [`STOP_SETTLE_MS`] after `torn_down_ms`, when a
+/// VM was last seen being torn down, so the space it gives back is counted first.
+fn vm_to_stop(
+    admission: DiskAdmission,
+    host: Option<DiskReading>,
+    torn_down_ms: Option<u64>,
+    vms: &[Job],
+) -> Option<Job> {
+    admission.floor_gib()?;
+    let host = host.filter(|r| r.free_mib < CRITICAL_FLOOR_MIB)?;
+    if torn_down_ms.is_some_and(|t| host.at_ms < t.saturating_add(STOP_SETTLE_MS)) {
+        return None;
+    }
+    vms.iter()
+        .max_by_key(|j| (j.admitted_ms, j.job_id))
+        .copied()
+}
+
+/// [`decide`]'s `docker` action over `jobs`, weighed against the macOS VM job that
+/// may be stopped ([`vm_to_stop`]): the newest job of either kind is acted on. With
+/// no Docker job left to freeze it is the VM's turn, [`MAX_FROZEN`] frozen or not. A
+/// release or a thaw goes first, as it frees disk or says there is room.
+fn newest_of(docker: Option<Action>, jobs: &[Job], vm: Option<Job>) -> Option<Action> {
+    let Some(vm) = vm else {
+        return docker;
+    };
+    let newer = |id: u64| {
+        jobs.iter()
+            .any(|j| j.job_id == id && (j.admitted_ms, j.job_id) > (vm.admitted_ms, vm.job_id))
+    };
+    match docker {
+        Some(Action::Freeze(id)) if !newer(id) => Some(Action::Stop(vm.job_id)),
+        None => Some(Action::Stop(vm.job_id)),
+        first => first,
     }
 }
 
@@ -306,6 +365,8 @@ enum Ctx {
         /// (#410).
         free_mib: Option<u64>,
         volume: DiskVolume,
+        /// The macOS VM job that may be stopped on this tick ([`vm_to_stop`]).
+        vm: Option<Job>,
     },
     /// The memory freeze, on one reading.
     Memory {
@@ -329,8 +390,9 @@ impl Ctx {
             Ctx::Disk {
                 admission,
                 free_mib,
+                vm,
                 ..
-            } => decide(admission, free_mib, jobs),
+            } => newest_of(decide(admission, free_mib, jobs), jobs, vm),
             Ctx::Memory {
                 may_freeze,
                 available_mib,
@@ -340,6 +402,25 @@ impl Ctx {
         }
     }
 
+    /// [`Self::decide`] when Docker did not list its jobs, so none can be moved. A
+    /// macOS VM job newer than every Docker job still running is stopped all the
+    /// same. One that is not waits for a tick that can freeze the newer job first: a
+    /// freeze can be undone, and a stop cannot.
+    fn decide_unlisted(&self, claims: &[Admitted]) -> Option<Action> {
+        if let Ctx::Disk { vm: Some(vm), .. } = self {
+            let newer = |c: &Admitted| {
+                let admitted_ms = faber_mint_ts(&c.runner).unwrap_or(c.started_ms);
+                !c.job_over
+                    && c.frozen.lock().unwrap().is_none()
+                    && (admitted_ms, c.job_id) > (vm.admitted_ms, vm.job_id)
+            };
+            if claims.iter().any(newer) {
+                return None;
+            }
+        }
+        self.decide(&[])
+    }
+
     /// Why a freeze (`freezing`) or a thaw happened.
     fn cause(&self, freezing: bool) -> String {
         match *self {
@@ -347,6 +428,7 @@ impl Ctx {
                 admission,
                 free_mib,
                 volume,
+                ..
             } => cause(admission, free_mib, volume, freezing),
             Ctx::Memory {
                 available_mib,
@@ -485,8 +567,8 @@ pub struct ThawFailure {
     pub error: String,
 }
 
-/// An admitted Docker claim, as [`Orchestrator::admitted_docker_claims`] hands it
-/// over.
+/// An admitted claim, as [`Orchestrator::admitted_docker_claims`] or
+/// [`Orchestrator::admitted_vm_claims`] hands it over. A macOS VM's is never frozen.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub job_id: u64,
@@ -649,7 +731,7 @@ fn reason_of(book: &HashMap<String, Reason>, runner: &str) -> Reason {
 
 /// Run the critical disk floor and the memory freeze for the process life.
 ///
-/// Spawned by the daemon on every host with a Docker profile, once adoption has
+/// Spawned by the daemon on every host with a Docker or a macOS VM profile, once adoption has
 /// rebuilt the claims, so the first tick — taken at once — already sees what a
 /// previous process left frozen, and the reasons are read back from the audit
 /// log before it. With the admission floor unstated or `0` the disk loop never
@@ -662,18 +744,21 @@ pub async fn run_loop(orch: Arc<Orchestrator>) {
         Some(floor) => info!(
             "critical floor: below {} GiB free on the Docker volume, freezing the newest \
              Docker job, one every {}s and at most {MAX_FROZEN} at once, and thawing them \
-             oldest first above {} GiB, or once GitHub has finished the job (ADR-0032; \
-             admission floor {floor} GiB)",
+             oldest first above {} GiB, or once GitHub has finished the job (ADR-0032); a \
+             newer macOS VM job is stopped instead when the host volume is the one short \
+             (ADR-0024; admission floor {floor} GiB)",
             fmt_gib(CRITICAL_FLOOR_MIB),
             FREEZE_TICK.as_secs(),
             fmt_gib(THAW_ABOVE_MIB)
         ),
         None => debug!(
-            "critical floor: the disk admission floor is off, so nothing is frozen; a job \
-             found frozen is thawed (ADR-0032)"
+            "critical floor: the disk admission floor is off, so nothing is frozen or \
+             stopped; a job found frozen is thawed (ADR-0032)"
         ),
     }
-    let reasons = reasons_from(&orch.audit_log().read_kind("freeze"));
+    let entries = orch.audit_log().read_kind("freeze");
+    let reasons = reasons_from(&entries);
+    let torn_down_ms = last_stop_ms(&entries);
     // A job still frozen for memory means its squeeze is not over (ADR-0033 §3):
     // the second freeze the ADR allows through a cool-off survives the restart.
     if squeeze_at_boot(&reasons) {
@@ -681,27 +766,108 @@ pub async fn run_loop(orch: Arc<Orchestrator>) {
     }
     let book: Book = Arc::new(tokio::sync::Mutex::new(reasons));
     tokio::join!(
-        disk_loop(orch.clone(), book.clone()),
+        disk_loop(orch.clone(), book.clone(), torn_down_ms),
         memory_loop(orch, book)
     );
 }
 
-/// The critical disk floor, every [`FREEZE_TICK`].
-async fn disk_loop(orch: Arc<Orchestrator>, book: Book) {
+/// When the critical floor last stopped a macOS VM job, from the audit log's
+/// `freeze` lines, so a restart waits for its space as the process before it did.
+fn last_stop_ms(entries: &[Entry]) -> Option<u64> {
+    entries
+        .iter()
+        .filter(|e| e.kind == "freeze" && e.action.as_deref() == Some("stopped"))
+        .map(|e| e.ts_ms)
+        .max()
+}
+
+/// The critical disk floor, every [`FREEZE_TICK`]. `torn_down_ms` is when a macOS
+/// VM is known to have last been torn down ([`last_stop_ms`] at boot).
+async fn disk_loop(orch: Arc<Orchestrator>, book: Book, mut torn_down_ms: Option<u64>) {
+    let vms = crate::vm::job::global();
     let mut failures = Failures::default();
     let mut tick_no: u64 = 0;
     loop {
-        let limiter = orch.limiter();
-        let reading = limiter.fresh_disk_reading(now_ms());
-        let ctx = Ctx::Disk {
-            admission: limiter.disk_admission(),
-            free_mib: reading.map(|r| r.free_mib),
-            volume: reading.map(|r| r.volume).unwrap_or_default(),
-        };
-        tick(&Real, &orch, &book, &mut failures, tick_no, ctx).await;
+        let torn_down = &mut torn_down_ms;
+        disk_step(&Real, vms, &orch, &book, &mut failures, torn_down, tick_no).await;
         tick_no += 1;
         tokio::time::sleep(FREEZE_TICK).await;
     }
+}
+
+/// One tick of the critical disk floor: weigh the Docker jobs and the macOS VM jobs
+/// in `vms`, and act on at most one. Returns what was decided.
+async fn disk_step<E: Engine>(
+    engine: &E,
+    vms: &VmJobs,
+    orch: &Orchestrator,
+    book: &Book,
+    failures: &mut Failures,
+    torn_down_ms: &mut Option<u64>,
+    tick_no: u64,
+) -> Option<Action> {
+    let now = now_ms();
+    let limiter = orch.limiter();
+    let admission = limiter.disk_admission();
+    let reading = limiter.fresh_disk_reading(now);
+    // A teardown nobody here asked for gives its clone's space back too.
+    if vms.tearing_down() {
+        *torn_down_ms = Some(now);
+    }
+    let claims = engine.vm_claims(orch).await;
+    let up: Vec<Job> = claims
+        .iter()
+        .filter(|c| vms.stoppable(docker::claim_id(&c.runner)))
+        .map(|c| Job {
+            job_id: c.job_id,
+            admitted_ms: faber_mint_ts(&c.runner).unwrap_or(c.started_ms),
+            frozen: false,
+            backoff: false,
+            job_over: false,
+        })
+        .collect();
+    let host = limiter.fresh_host_reading(now);
+    let ctx = Ctx::Disk {
+        admission,
+        free_mib: reading.map(|r| r.free_mib),
+        volume: reading.map(|r| r.volume).unwrap_or_default(),
+        vm: vm_to_stop(admission, host, *torn_down_ms, &up),
+    };
+    let action = tick(engine, orch, book, failures, tick_no, ctx).await;
+    if let (Some(Action::Stop(id)), Some(host)) = (action, host) {
+        if let Some(claim) = claims.iter().find(|c| c.job_id == id) {
+            let low = cause(admission, Some(host.free_mib), host.volume, true);
+            if stop_vm(vms, orch, claim, low).await {
+                *torn_down_ms = Some(now_ms());
+            }
+        }
+    }
+    action
+}
+
+/// Have a macOS VM job's own run stop it, then say so in the log and the audit
+/// trail; the run's outcome carries the reason too. `false` when its VM was already
+/// on its way out.
+async fn stop_vm(vms: &VmJobs, orch: &Orchestrator, claim: &Admitted, low: String) -> bool {
+    let why = format!("stopped at the critical disk floor: {low}");
+    if !vms.stop_for_room(docker::claim_id(&claim.runner), &why) {
+        return false;
+    }
+    warn!(
+        "critical floor: stopping macOS VM job {} of {} (runner {}) — {low}; its clone is \
+         deleted with the VM",
+        claim.job_id, claim.repo, claim.runner
+    );
+    orch.record_freeze(
+        &claim.repo,
+        claim.job_id,
+        &claim.runner,
+        "stopped",
+        Reason::Disk.as_str(),
+        low,
+    )
+    .await;
+    true
 }
 
 /// The memory freeze (ADR-0033 §3), on every memory-tick reading. Also where
@@ -827,6 +993,12 @@ pub(crate) trait Engine: Sync {
         orch: &Orchestrator,
     ) -> impl std::future::Future<Output = Vec<Admitted>> + Send;
 
+    /// The claims admitted to a macOS VM and still in flight.
+    fn vm_claims(
+        &self,
+        orch: &Orchestrator,
+    ) -> impl std::future::Future<Output = Vec<Admitted>> + Send;
+
     /// Every live runner and dind container ([`docker::live_job_containers`]).
     fn list(&self) -> impl std::future::Future<Output = anyhow::Result<Vec<JobContainer>>> + Send;
 
@@ -846,6 +1018,10 @@ impl Engine for Real {
         orch.admitted_docker_claims().await
     }
 
+    async fn vm_claims(&self, orch: &Orchestrator) -> Vec<Admitted> {
+        orch.admitted_vm_claims().await
+    }
+
     async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
         docker::live_job_containers().await
     }
@@ -860,7 +1036,9 @@ impl Engine for Real {
 /// over the jobs this loop may move — the running ones, and those frozen for its
 /// own reason. Every failure is logged here and costs only this tick, except a
 /// freeze or a thaw that fails, which passes that job over for
-/// [`RETRY_AFTER_TICKS`]. Returns the action that was carried out.
+/// [`RETRY_AFTER_TICKS`]. Returns the action that was carried out, or an
+/// [`Action::Stop`], which is the caller's to carry out: with no Docker job to read
+/// or move, a macOS VM's is still decided on.
 async fn tick<E: Engine>(
     engine: &E,
     orch: &Orchestrator,
@@ -870,22 +1048,22 @@ async fn tick<E: Engine>(
     ctx: Ctx,
 ) -> Option<Action> {
     let limiter = orch.limiter();
-    // With Docker down there is nothing to read or move.
+    // With Docker down there is no Docker job to read or move.
     if !limiter.docker_reachable() {
-        return None;
+        return ctx.decide(&[]);
     }
     let mut book = book.lock().await;
     let claims = engine.claims(orch).await;
     // A runner no longer admitted is no longer frozen by anyone.
     book.retain(|runner, _| claims.iter().any(|c| c.runner == *runner));
     if claims.is_empty() {
-        return None;
+        return ctx.decide(&[]);
     }
     let containers = match engine.list().await {
         Ok(found) => found,
         Err(e) => {
-            debug!("critical floor: listing job containers: {e} — nothing decided this tick");
-            return None;
+            debug!("critical floor: listing job containers: {e} — no Docker job moves this tick");
+            return ctx.decide_unlisted(&claims);
         }
     };
     let now = now_ms();
@@ -916,22 +1094,24 @@ async fn tick<E: Engine>(
         })
         .collect();
     let action = ctx.decide(&weighed)?;
-    let (Action::Freeze(id) | Action::Thaw(id) | Action::Release(id)) = action;
+    let (id, thaw_cause) = match action {
+        Action::Freeze(id) => (id, None),
+        Action::Thaw(id) => (id, Some(ctx.cause(false))),
+        Action::Release(id) => (id, Some(RELEASE_CAUSE.to_string())),
+        Action::Stop(_) => return Some(action),
+    };
     let job = jobs.iter_mut().find(|j| j.claim.job_id == id)?;
-    let moved = match action {
-        Action::Freeze(_) => freeze(engine, orch, job, &ctx, now).await,
-        Action::Thaw(_) => thaw(engine, orch, job, own, ctx.cause(false), now).await,
-        Action::Release(_) => thaw(engine, orch, job, own, RELEASE_CAUSE.to_string(), now).await,
+    let freezing = thaw_cause.is_none();
+    let moved = match thaw_cause {
+        None => freeze(engine, orch, job, &ctx, now).await,
+        Some(cause) => thaw(engine, orch, job, own, cause, now).await,
     };
     if moved {
         failures.succeeded(id);
-        match action {
-            Action::Freeze(_) => {
-                book.insert(job.claim.runner.clone(), own);
-            }
-            Action::Thaw(_) | Action::Release(_) => {
-                book.remove(&job.claim.runner);
-            }
+        if freezing {
+            book.insert(job.claim.runner.clone(), own);
+        } else {
+            book.remove(&job.claim.runner);
         }
         Some(action)
     } else {
@@ -1407,6 +1587,84 @@ mod tests {
         assert!(failures.passes_over(8, 10));
     }
 
+    // --- macOS VM jobs at the floor (ADR-0024, amendment 2026-12-25) -----------
+
+    fn host_reading(free_mib: u64, at_ms: u64) -> Option<DiskReading> {
+        Some(DiskReading {
+            free_mib,
+            at_ms,
+            volume: DiskVolume::MacVms,
+        })
+    }
+
+    #[test]
+    fn a_macos_job_may_be_stopped_only_below_the_floor_on_the_host_volume() {
+        let vms = [job(8, 100, false), job(9, 200, false)];
+        let stop = |admission, host| vm_to_stop(admission, host, None, &vms).map(|j| j.job_id);
+        assert_eq!(stop(FLOOR, host_reading(3 * GIB - 1, 0)), Some(9), "newest");
+        assert_eq!(stop(FLOOR, host_reading(3 * GIB, 0)), None);
+        assert_eq!(stop(FLOOR, None), None, "no fresh reading is no evidence");
+        for admission in [DiskAdmission::Off, DiskAdmission::Unstated] {
+            assert_eq!(stop(admission, host_reading(0, 0)), None, "{admission:?}");
+        }
+        assert_eq!(vm_to_stop(FLOOR, host_reading(0, 0), None, &[]), None);
+    }
+
+    #[test]
+    fn a_second_macos_job_waits_for_a_reading_taken_after_the_first_ones_space_is_back() {
+        let vms = [job(8, 100, false)];
+        let at = |at_ms| vm_to_stop(FLOOR, host_reading(0, at_ms), Some(1_000), &vms);
+        assert_eq!(at(1_000), None);
+        assert_eq!(at(1_000 + STOP_SETTLE_MS - 1), None);
+        assert!(at(1_000 + STOP_SETTLE_MS).is_some());
+    }
+
+    #[test]
+    fn the_newest_job_of_either_kind_is_acted_on() {
+        let weigh = |jobs: &[Job], vm| newest_of(decide(FLOOR, Some(GIB), jobs), jobs, vm);
+        // Newer than every Docker job, the VM goes; older, the Docker job freezes as
+        // it always did: a Docker job can be the cause.
+        let newest = Some(job(9, 400, false));
+        let middle = Some(job(9, 250, false));
+        assert_eq!(weigh(&three(), newest), Some(Action::Stop(9)));
+        assert_eq!(weigh(&three(), middle), Some(Action::Freeze(3)));
+        assert_eq!(weigh(&three(), None), Some(Action::Freeze(3)));
+        // With the newer Docker job frozen, the VM is next.
+        let mut jobs = three();
+        jobs[2].frozen = true;
+        assert_eq!(weigh(&jobs, middle), Some(Action::Stop(9)));
+        // An old VM is still reached once no more Docker jobs may be frozen.
+        jobs[0].frozen = true;
+        assert_eq!(weigh(&jobs, None), None, "{MAX_FROZEN} are frozen");
+        assert_eq!(weigh(&jobs, Some(job(9, 1, false))), Some(Action::Stop(9)));
+        // A finished job is let go first, and room coming back stops nothing.
+        jobs[0].job_over = true;
+        assert_eq!(weigh(&jobs, newest), Some(Action::Release(1)));
+        assert_eq!(
+            newest_of(Some(Action::Thaw(1)), &jobs, newest),
+            Some(Action::Thaw(1))
+        );
+    }
+
+    #[test]
+    fn a_restart_reads_back_when_a_macos_job_was_last_stopped() {
+        let entry = |action: &str, ts_ms: u64| -> Entry {
+            serde_json::from_value(serde_json::json!({
+                "ts_ms": ts_ms, "kind": "freeze", "repo": "owner/demo", "job_id": 9,
+                "runner": "faber-9-5000", "action": action, "reason": "disk",
+            }))
+            .unwrap()
+        };
+        let entries = [
+            entry("stopped", 10),
+            entry("stopped", 30),
+            entry("frozen", 40),
+        ];
+        assert_eq!(last_stop_ms(&entries), Some(30));
+        assert_eq!(last_stop_ms(&entries[2..]), None);
+        assert!(reasons_from(&entries[..2]).is_empty(), "nothing is frozen");
+    }
+
     // --- moving a job's containers -------------------------------------------
 
     #[test]
@@ -1660,6 +1918,7 @@ mod tests {
             admission,
             free_mib: None,
             volume: DiskVolume::Docker,
+            vm: None,
         };
         let found_for = |ctx: Ctx| move || ctx.found();
         assert_eq!(
@@ -2069,6 +2328,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::config::ReserveSetting;
+    use crate::reconcile::tests::TempDir;
 
     /// Below [`memory_line_mib`] of the test orchestrator's 1024 MiB headroom
     /// (the line is 512).
@@ -2115,10 +2375,14 @@ mod tests {
     /// An engine with no Docker: containers held in memory, every move recorded.
     struct Fake {
         claims: Claims,
+        /// The macOS VM claims; none unless a test adds them.
+        vms: Claims,
         containers: Mutex<Vec<JobContainer>>,
         /// `(kind, claim, pause)`, in the order the loop moved them.
         moves: Mutex<Vec<(String, String, bool)>>,
         lists: AtomicUsize,
+        /// Docker answers, but not with a listing.
+        list_fails: bool,
     }
 
     impl Fake {
@@ -2139,9 +2403,11 @@ mod tests {
                 .collect();
             Fake {
                 claims,
+                vms: Claims::new(&[]),
                 containers: Mutex::new(containers),
                 moves: Mutex::default(),
                 lists: AtomicUsize::new(0),
+                list_fails: false,
             }
         }
     }
@@ -2151,8 +2417,13 @@ mod tests {
             self.claims.admitted()
         }
 
+        async fn vm_claims(&self, _: &Orchestrator) -> Vec<Admitted> {
+            self.vms.admitted()
+        }
+
         async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {
             self.lists.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.list_fails, "docker ps timed out");
             Ok(self.containers.lock().unwrap().clone())
         }
 
@@ -2325,6 +2596,122 @@ mod tests {
         assert_eq!(reserve[0].reason.as_deref(), Some("freeze"));
     }
 
+    // --- the disk loop, with macOS VM jobs (ADR-0024, amendment 2026-12-25) ---------
+
+    /// Docker jobs 1 and 2 (admitted at 1000 and 2000), and macOS VM jobs 8 and 9
+    /// (at 500 and 5000) with their VMs up, on a host with a floor.
+    fn mixed_host(free_mib: u64) -> (Fake, VmJobs, Arc<Orchestrator>, TempDir) {
+        let (orch, tmp) = crate::reconcile::tests::test_orch();
+        orch.limiter().set_disk_admission(FLOOR);
+        orch.limiter()
+            .set_disk_free_for_test(Some(free_mib), now_ms());
+        let fake = Fake {
+            vms: Claims(vec![(8, 500, Arc::default()), (9, 5000, Arc::default())]),
+            ..Fake::new(&[1, 2])
+        };
+        let vms = VmJobs::default();
+        for claim in ["8-500", "9-5000"] {
+            let claim = crate::vm::proto::ClaimId::try_from(claim).unwrap();
+            vms.lease(&claim, 0).expect("a free slot");
+        }
+        (fake, vms, orch, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_host_volume_below_the_floor_costs_one_macos_job_at_a_time() {
+        let (fake, vms, orch, _tmp) = mixed_host(GIB);
+        let (book, mut failures) = (Book::default(), Failures::default());
+        let mut torn_down = None;
+        let mut steps = Vec::new();
+        for n in 0..4 {
+            steps
+                .push(disk_step(&fake, &vms, &orch, &book, &mut failures, &mut torn_down, n).await);
+        }
+        // Job 9, the newest, is stopped. While its space is on its way back the
+        // Docker jobs are frozen, which costs nothing if it comes, and job 8 is left
+        // alone.
+        assert_eq!(
+            steps,
+            [
+                Some(Action::Stop(9)),
+                Some(Action::Freeze(2)),
+                Some(Action::Freeze(1)),
+                None
+            ]
+        );
+        assert!(!vms.stoppable("9-5000"), "asked to stop");
+        assert!(vms.stoppable("8-500"));
+        let line = &orch.audit_log().read_kind("freeze")[0];
+        assert_eq!(line.action.as_deref(), Some("stopped"));
+        assert_eq!(line.runner.as_deref(), Some("faber-9-5000"));
+        assert_eq!(line.reason.as_deref(), Some("disk"));
+        assert!(torn_down.is_some());
+    }
+
+    #[tokio::test]
+    async fn docker_down_or_absent_does_not_keep_a_macos_job_from_being_stopped() {
+        let (fake, vms, orch, _tmp) = mixed_host(GIB);
+        orch.limiter().set_engine_fault(Some("booting".to_string()));
+        let (book, mut failures) = (Book::default(), Failures::default());
+        let stopped = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+        assert_eq!(stopped, Some(Action::Stop(9)));
+
+        // A host that runs only macOS VM jobs.
+        let (fake, vms, orch, _tmp) = mixed_host(GIB);
+        let fake = Fake {
+            claims: Claims::new(&[]),
+            ..fake
+        };
+        let stopped = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+        assert_eq!(stopped, Some(Action::Stop(9)));
+    }
+
+    /// One listing that fails must not cost a macOS job for good while a newer Docker
+    /// job, which a freeze would only hold, is running.
+    #[tokio::test]
+    async fn a_listing_that_fails_stops_only_a_macos_job_newer_than_every_docker_job() {
+        for (docker_jobs, stopped) in [
+            // Admitted at 1000 and 2000, before macOS job 9 at 5000.
+            (Claims::new(&[1, 2]), Some(Action::Stop(9))),
+            // Job 3 was admitted after it.
+            (Claims(vec![(3, 6000, Arc::default())]), None),
+        ] {
+            let (fake, vms, orch, _tmp) = mixed_host(GIB);
+            let fake = Fake {
+                claims: docker_jobs,
+                list_fails: true,
+                ..fake
+            };
+            let (book, mut failures) = (Book::default(), Failures::default());
+            let step = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+            assert_eq!(step, stopped);
+            assert_eq!(vms.stoppable("9-5000"), stopped.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_linux_vm_disk_or_no_floor_stops_no_macos_job() {
+        // Room on the host volume and none in the Linux VM: a macOS job is no part of
+        // it, so the newest Docker job is frozen, as before.
+        let (fake, vms, orch, _tmp) = mixed_host(200 * GIB);
+        let vm_disk = crate::host::VmDisk::Read(DiskReading {
+            free_mib: GIB,
+            at_ms: now_ms(),
+            volume: DiskVolume::LinuxVm,
+        });
+        orch.limiter().set_vm_disk_for_test(vm_disk, now_ms());
+        let (book, mut failures) = (Book::default(), Failures::default());
+        let step = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+        assert_eq!(step, Some(Action::Freeze(2)));
+
+        let (fake, vms, orch, _tmp) = mixed_host(0);
+        orch.limiter().set_disk_admission(DiskAdmission::Unstated);
+        let book = Book::default();
+        let step = disk_step(&fake, &vms, &orch, &book, &mut failures, &mut None, 0).await;
+        assert_eq!(step, None);
+        assert!(vms.stoppable("9-5000"));
+    }
+
     // --- a live run ----------------------------------------------------------------
 
     /// Removes the stub containers a live run made, however it ends.
@@ -2346,6 +2733,10 @@ mod tests {
     impl Engine for LiveDocker {
         async fn claims(&self, _: &Orchestrator) -> Vec<Admitted> {
             self.0.admitted()
+        }
+
+        async fn vm_claims(&self, _: &Orchestrator) -> Vec<Admitted> {
+            Vec::new()
         }
 
         async fn list(&self) -> anyhow::Result<Vec<JobContainer>> {

@@ -412,6 +412,46 @@ impl Drop for Reservation {
     }
 }
 
+/// The temp file of one fill in flight and the room reserved for it. Dropping
+/// it, on any return and when the request is abandoned, removes the file and
+/// then gives the room back, so no temp file outlives its reservation.
+pub struct TempFill {
+    path: PathBuf,
+    armed: bool,
+    // A field, so it is released after `drop` has removed the file.
+    _room: Reservation,
+}
+
+impl TempFill {
+    /// Take charge of `path` before it is created.
+    pub fn new(path: PathBuf, room: Reservation) -> Self {
+        Self {
+            path,
+            armed: true,
+            _room: room,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file is the store's now, or the caller's: leave it, and give the
+    /// room back.
+    pub fn disarm(mut self) -> PathBuf {
+        self.armed = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for TempFill {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn read_dirs(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .map(|rd| {
@@ -584,6 +624,26 @@ mod tests {
         drop(r);
         assert_eq!(store.stats().in_flight, 0);
         assert!(store.reserve(31).is_none(), "larger than the cap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_temp_fill_takes_its_file_with_it_unless_disarmed() {
+        let dir = scratch("tempfill");
+        let store = Arc::new(Store::open(&dir, 100));
+        let fill = TempFill::new(store.tmp_path(&oid(1)), store.reserve(10).unwrap());
+        let path = fill.path().to_path_buf();
+        std::fs::write(&path, b"partial").unwrap();
+        assert_eq!(store.stats().in_flight, 10);
+        drop(fill);
+        assert!(!path.exists());
+        assert_eq!(store.stats().in_flight, 0);
+
+        let fill = TempFill::new(store.tmp_path(&oid(2)), store.reserve(10).unwrap());
+        std::fs::write(fill.path(), b"whole").unwrap();
+        let path = fill.disarm();
+        assert!(path.exists(), "left where it is");
+        assert_eq!(store.stats().in_flight, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

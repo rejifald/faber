@@ -7,7 +7,9 @@
 //! swap the running binary, and `exit(0)` — launchd's `KeepAlive` restarts
 //! the process on the new bytes. A boot-probation marker written just before
 //! the swap lets the very next boot detect a crash-loop and roll itself back
-//! automatically, with no operator required to notice or intervene.
+//! automatically, with no operator required to notice or intervene. Both the
+//! swap and the rollback move the daemon last, so a process killed halfway
+//! leaves a state the next boot finishes (see [`rollback_if_needed`]).
 //!
 //! # Pure core, I/O shell
 //!
@@ -76,8 +78,8 @@
 //! launcher. It is staged and verified with the daemon (digest against the
 //! attested `SHA256SUMS`, then `faber-vm --version` bound to the same tag and
 //! commit), installed *before* the daemon swap so that swap stays the single
-//! point of no return, restored with the daemon on rollback, and proven again
-//! by [`prove_launcher`] during boot probation.
+//! point of no return, restored just before the daemon on rollback, and proven
+//! again by [`prove_launcher`] during boot probation.
 //!
 //! # The guest agent asset (ADR-0026)
 //!
@@ -85,8 +87,8 @@
 //! guest agent that goes onto each per-version tools disk. It is a companion of
 //! the launcher in every respect: digest against the attested `SHA256SUMS`,
 //! `faber-agent --version` bound to the same tag and commit (the line also
-//! carries `protocol=<n>`, see [`check_reported_agent_version`]), installed
-//! before the daemon swap and restored with it. The daemon never runs it; it
+//! carries `protocol=<n>`, see [`check_reported_agent_version`]), installed and
+//! restored before the daemon. The daemon never runs it; it
 //! only reads [`UpdatePaths::agent`] when it builds a tools disk, so the bytes
 //! on a disk are always the verified release's.
 //!
@@ -118,6 +120,7 @@ use crate::github::Github;
 use crate::platform::Layout;
 use crate::provenance::Verdict;
 use crate::reconcile::{Drain, Orchestrator};
+use crate::vm::session::AccountTrust;
 pub use faber_release::{
     check_reported_agent_version, check_reported_version, check_reported_version_for, is_newer,
     parse_sha256sums, parse_version, pin_problem, select_candidate, sha256_hex, verify_digest,
@@ -930,9 +933,10 @@ pub struct UpdateView {
     /// attempt is due, in ms since epoch. `None` when nothing is held.
     #[serde(default)]
     pub next_attempt_ms: Option<u64>,
-    /// How the last supervisor restart after a launcher swap ended, when it did
-    /// not end well (ADR-0026). Running VMs are unaffected; the launcher is not
-    /// rolled back. `None` when none ran or the last one succeeded.
+    /// How the last supervisor restart ended, after a launcher swap or at a boot
+    /// off probation, when it did not end well or could not be asked for
+    /// (ADR-0026). Running VMs are unaffected; the launcher is not rolled back.
+    /// `None` when none was needed or the last one succeeded.
     #[serde(default)]
     pub supervisor_restart: Option<SupervisorRestartView>,
 }
@@ -1051,11 +1055,17 @@ fn write_marker(paths: &UpdatePaths, marker: &Marker) -> std::io::Result<()> {
 /// after a crash trusts what it finds here. An existing file keeps its
 /// permission bits, as it did when it was rewritten in place.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = write_beside(path, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+    rename_into_place(&write_beside(path, bytes)?, path)
+}
+
+/// The second half of [`write_atomic`] and [`atomic_install_sync`]: rename the
+/// synced temp file `tmp` over `dest`, durably. A failed rename removes `tmp`
+/// and leaves `dest` as it was.
+fn rename_into_place(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
     })?;
-    sync_parent(path);
+    sync_parent(dest);
     Ok(())
 }
 
@@ -1252,13 +1262,15 @@ pub struct RollbackReport {
 /// Rules, in order:
 /// - No marker (or an unreadable/corrupt one) -> `None`.
 /// - `marker.to` doesn't match `current_version` (ignoring build metadata) ->
-///   the binary was replaced by something else since the marker was written
-///   (a manual install) — delete the marker, report `restored: false`.
-/// - `attempts >= 2` -> crash-loop: restore `bin/faber.prev` and the config
-///   snapshot, each by temp file and rename (the running binary's file is
-///   never rewritten), quarantine the bad version, leave a rollback breadcrumb for
-///   the next boot, delete the marker, report `restored: true`. If
-///   `faber.prev` is missing, delete the marker anyway (so this can't loop
+///   this is not the binary the marker watches. If `marker.from` is exactly
+///   this build (build metadata included), the update was cut short before the
+///   daemon swap, or its rollback just after it: put the launcher and agent
+///   snapshots back, and keep the marker if one of them failed, so that the next
+///   boot tries again. Anything else is a manual install: restore nothing.
+///   Otherwise delete the marker; report `restored: false` either way.
+/// - `attempts >= 2` -> crash-loop: put the previous release back, the daemon
+///   last, and report `restored: true` (see [`roll_back`]). If `faber.prev`
+///   cannot be read, move nothing, delete the marker anyway (so this can't loop
 ///   forever retrying an impossible restore) and report `restored: false`.
 /// - A `clean-exit` breadcrumb is present -> consume it and leave `attempts`
 ///   alone. The previous exit was deliberate (a signal, `faber drain`), so this
@@ -1292,6 +1304,34 @@ pub fn rollback_if_needed(
     };
 
     if parse_version(&marker.to) != parse_version(current_version) {
+        // The whole version string: another build of the same version was put
+        // here by hand, with a launcher and an agent of its own.
+        if marker.from == current_version {
+            let companions = restore_companions(paths, &mut |_| {});
+            // Kept while a file is missing, so the next boot tries again. That
+            // cannot loop: this branch always lets the boot go on.
+            let ending = if companions.failed.is_empty() {
+                clear_marker(paths);
+                "marker cleared".to_string()
+            } else {
+                format!(
+                    "could not put back: {}; marker kept, so the next boot tries again",
+                    listed(&companions.failed)
+                )
+            };
+            return Some(RollbackReport {
+                note: Some(format!(
+                    "the update to {} did not go through and this binary is still {} — \
+                     previous files put back: {}; {ending}",
+                    marker.to,
+                    marker.from,
+                    listed(&companions.back)
+                )),
+                from: marker.from,
+                to: marker.to,
+                restored: false,
+            });
+        }
         let _ = std::fs::remove_file(&marker_path);
         return Some(RollbackReport {
             from: marker.from,
@@ -1306,67 +1346,7 @@ pub fn rollback_if_needed(
     }
 
     if marker.attempts >= 2 {
-        // By temp file and rename, never a copy over `bin/faber`: that is the
-        // file this very process runs from. Rewriting it in place left a torn
-        // daemon if the copy was cut short, and on Linux the open fails with
-        // `ETXTBSY`, so no rollback happened at all.
-        return Some(match atomic_install_sync(&paths.prev_bin(), &paths.bin()) {
-            Ok(()) => {
-                // Best-effort from here on: the binary is already back, which
-                // is what makes the next boot succeed, so nothing past this
-                // point may prevent the marker from being cleared below.
-                //
-                // The config goes back by rename too. A torn one is never
-                // repaired: the next boot runs the restored binary, which the
-                // marker does not name, and clears the marker as a manual install.
-                // Its directory is the one target here faber may not own (a
-                // `--config` elsewhere), so a failed rename still writes in place.
-                if let Ok(config) = std::fs::read(paths.prev_config()) {
-                    if let Err(e) = write_atomic(live_config, &config) {
-                        warn!("autoupdate: restoring the previous config by rename: {e}");
-                        if let Err(e) = std::fs::write(live_config, &config) {
-                            warn!("autoupdate: could not restore the previous config: {e}");
-                        }
-                    }
-                }
-                // The launcher goes back with the daemon it was built with.
-                // With no snapshot (the first release that shipped one) it is
-                // left in place, never deleted.
-                if let Err(e) = restore_launcher(paths) {
-                    warn!("autoupdate: could not restore the previous launcher: {e}");
-                }
-                if let Err(e) = restore_agent(paths) {
-                    warn!("autoupdate: could not restore the previous agent: {e}");
-                }
-                quarantine_add(&paths.quarantine(), &marker.to);
-                write_rollback_breadcrumb(paths, &marker.from, &marker.to);
-                let _ = std::fs::remove_file(&marker_path);
-                RollbackReport {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    restored: true,
-                    note: Some(format!(
-                        "{} crash-looped after {} boot(s) — restored {}",
-                        marker.to, marker.attempts, marker.from
-                    )),
-                }
-            }
-            Err(e) => {
-                // Cannot restore — but the marker must still go, or every
-                // future boot re-attempts the same impossible copy forever.
-                let _ = std::fs::remove_file(&marker_path);
-                RollbackReport {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    restored: false,
-                    note: Some(format!(
-                        "{} crash-looped but bin/faber.prev could not be restored \
-                         ({e}) — marker cleared so rollback does not loop",
-                        marker.to
-                    )),
-                }
-            }
-        });
+        return Some(roll_back(paths, &marker, live_config, &mut |_| {}));
     }
 
     let mut marker = marker;
@@ -1393,6 +1373,177 @@ pub fn rollback_if_needed(
         restored: false,
         note: None,
     })
+}
+
+/// Put the release `marker.from` back over the crash-looping `marker.to`.
+///
+/// The files that must match move one at a time, and the process can be killed
+/// between any two, so the order is what makes a cut-short rollback whole: the
+/// daemon's rename comes last. Until it, the next boot runs the new daemon, whose
+/// marker still says crash-loop, and it does all of this again (every step can
+/// be repeated: no snapshot is used up). After it, the next boot runs the *old*
+/// release's code, which may not know about a half-done rollback, and finds
+/// nothing left to do but clear the marker.
+///
+/// The previous daemon is copied and synced beside `bin/faber` before anything
+/// moves. If that fails, this host cannot go back, and it stays whole on the new
+/// release.
+///
+/// `before_step` is called with each step's name just before it (a seam, so the
+/// tests can cut the rollback short at any of them).
+fn roll_back(
+    paths: &UpdatePaths,
+    marker: &Marker,
+    live_config: &Path,
+    before_step: &mut dyn FnMut(&'static str),
+) -> RollbackReport {
+    let report = |restored: bool, note: String| RollbackReport {
+        from: marker.from.clone(),
+        to: marker.to.clone(),
+        restored,
+        note: Some(note),
+    };
+
+    before_step("daemon copy");
+    let daemon = match copy_beside(&paths.prev_bin(), &paths.bin()) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            // Cannot restore — but the marker must still go, or every
+            // future boot re-attempts the same impossible copy forever.
+            //
+            // A breadcrumb here is an earlier attempt's, killed before its
+            // rename. No rollback happened, so nothing may say one did.
+            let earlier = match std::fs::remove_file(paths.rolled_back()) {
+                Ok(()) => "an earlier attempt already put back what it could of",
+                Err(_) => "an earlier attempt may already have put back some of",
+            };
+            clear_marker(paths);
+            return report(
+                false,
+                format!(
+                    "{} crash-looped but bin/faber.prev could not be restored \
+                     ({e}) — {earlier} the config, launcher and agent of {}; marker \
+                     cleared so rollback does not loop",
+                    marker.to, marker.from
+                ),
+            );
+        }
+    };
+
+    // Best-effort up to the daemon's rename: the old daemon with one file it was
+    // not built with beats a release that cannot stay up.
+    let mut back = Vec::new();
+    before_step("config");
+    if restore_config(paths, live_config) {
+        back.push("config");
+    }
+    let companions = restore_companions(paths, before_step);
+    back.extend(companions.back);
+    before_step("quarantine");
+    quarantine_add(&paths.quarantine(), &marker.to);
+    before_step("breadcrumb");
+    write_rollback_breadcrumb(paths, &marker.from, &marker.to);
+
+    // By rename, never a copy over `bin/faber`: that is the file this very
+    // process runs from. Rewriting it in place left a torn daemon if the copy
+    // was cut short, and on Linux the open fails with `ETXTBSY`, so no rollback
+    // happened at all.
+    before_step("daemon");
+    if let Err(e) = rename_into_place(&daemon, &paths.bin()) {
+        // No rollback happened, so nothing may say on the next boot that one did.
+        let _ = std::fs::remove_file(paths.rolled_back());
+        clear_marker(paths);
+        return report(
+            false,
+            format!(
+                "{} crash-looped but bin/faber could not be replaced ({e}) — already \
+                 back to {}: {}; marker cleared so rollback does not loop",
+                marker.to,
+                marker.from,
+                listed(&back)
+            ),
+        );
+    }
+    before_step("marker");
+    let mut note = format!(
+        "{} crash-looped after {} boot(s) — restored {}",
+        marker.to, marker.attempts, marker.from
+    );
+    if companions.failed.is_empty() {
+        clear_marker(paths);
+    } else {
+        // The restored daemon is the marker's `from`, so its next boot puts the
+        // rest back (see [`rollback_if_needed`]). The count starts again: were
+        // `to` installed by hand meanwhile, that is not one more crash.
+        let kept = Marker {
+            attempts: 0,
+            ..marker.clone()
+        };
+        if let Err(e) = write_marker(paths, &kept) {
+            warn!("autoupdate: could not reset the boot marker: {e}");
+        }
+        note.push_str(&format!(
+            "; could not put back: {}, which the next boot tries again",
+            listed(&companions.failed)
+        ));
+    }
+    report(true, note)
+}
+
+/// Put the config snapshot back over `live_config`; `false` when there is none
+/// or it could not be written. By rename, so it is never torn. Its directory is
+/// the one rollback target faber may not own (a `--config` elsewhere), so a
+/// failed rename still writes in place.
+fn restore_config(paths: &UpdatePaths, live_config: &Path) -> bool {
+    let Ok(config) = std::fs::read(paths.prev_config()) else {
+        return false;
+    };
+    let Err(e) = write_atomic(live_config, &config) else {
+        return true;
+    };
+    warn!("autoupdate: restoring the previous config by rename: {e}");
+    std::fs::write(live_config, &config)
+        .inspect_err(|e| warn!("autoupdate: could not restore the previous config: {e}"))
+        .is_ok()
+}
+
+/// What [`restore_companions`] did, by name. One with no snapshot is in neither.
+#[derive(Debug, Default)]
+struct Companions {
+    back: Vec<&'static str>,
+    failed: Vec<&'static str>,
+}
+
+/// Put back the launcher and the agent the previous daemon was built with, best
+/// effort, and name the ones that went back and the ones that could not. One
+/// with no snapshot (the first release that shipped it) is left in place, never
+/// deleted. `before_step` as in [`roll_back`].
+fn restore_companions(
+    paths: &UpdatePaths,
+    before_step: &mut dyn FnMut(&'static str),
+) -> Companions {
+    let mut companions = Companions::default();
+    let mut note = |name: &'static str, restored: std::io::Result<bool>| match restored {
+        Ok(true) => companions.back.push(name),
+        Ok(false) => {}
+        Err(e) => {
+            warn!("autoupdate: could not restore the previous {name}: {e}");
+            companions.failed.push(name);
+        }
+    };
+    before_step("launcher");
+    note("launcher", restore_launcher(paths));
+    before_step("agent");
+    note("agent", restore_agent(paths));
+    companions
+}
+
+/// `names` for a report's note.
+fn listed(names: &[&str]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    names.join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -2526,8 +2677,10 @@ impl Updater {
         // (d0) The launcher goes in *before* the daemon, so the daemon swap
         // below stays the last, single point of no return (ADR-0026). A failure
         // here has changed nothing but the armed marker, which the daemon-swap
-        // failure below leaves just the same: the next boot finds it naming a
-        // version this binary is not, and clears it as a manual install.
+        // failure below leaves just the same. A kill before the daemon swap can
+        // leave the new launcher or agent beside the old daemon. Either way the
+        // next boot finds a marker naming this build as `from`, puts both
+        // snapshots back and clears it (`rollback_if_needed`).
         if LAUNCHER_ASSET_NAME.is_some() {
             if let Err(e) = atomic_install(
                 &self.shared.paths.staged_launcher(),
@@ -2904,11 +3057,18 @@ async fn atomic_install(staged: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// The blocking body of [`atomic_install`], and the one way a binary faber runs
-/// is replaced: the swap, its snapshots and the rollback all go through it. The
-/// temp name carries `dest`'s own file name, so the launcher's temp file never
-/// collides with the daemon's. The bytes are synced before the rename, so a
-/// power cut after it never leaves `dest` naming a file whose data never landed.
+/// is replaced: the swap, its snapshots and the rollback all go through its two
+/// halves. The bytes are synced before the rename, so a power cut after it never
+/// leaves `dest` naming a file whose data never landed.
 fn atomic_install_sync(staged: &Path, dest: &Path) -> std::io::Result<()> {
+    rename_into_place(&copy_beside(staged, dest)?, dest)
+}
+
+/// The first half of [`atomic_install_sync`]: `staged`'s bytes, executable and
+/// synced, in a temp file beside `dest`, which is not touched. The temp name
+/// carries `dest`'s own file name, so the launcher's temp file never collides
+/// with the daemon's.
+fn copy_beside(staged: &Path, dest: &Path) -> std::io::Result<PathBuf> {
     let dir = dest.parent().ok_or_else(|| {
         std::io::Error::other(format!("{} has no parent directory", dest.display()))
     })?;
@@ -2918,17 +3078,13 @@ fn atomic_install_sync(staged: &Path, dest: &Path) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
-    let install = (|| {
+    let copied = (|| {
         std::fs::copy(staged, &tmp)?;
         chmod_executable(&tmp)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        std::fs::rename(&tmp, dest)
+        std::fs::File::open(&tmp)?.sync_all()
     })();
-    match install {
-        Ok(()) => {
-            sync_parent(dest);
-            Ok(())
-        }
+    match copied {
+        Ok(()) => Ok(tmp),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -3334,22 +3490,8 @@ async fn launcher_probation_with(
     validate_timeout: Duration,
 ) -> LauncherProbation {
     use LauncherProbation::{Failed, Passed, Unproven};
-    if !launcher.is_file() {
-        return Failed(format!(
-            "this release ships a launcher, but {} is missing",
-            launcher.display()
-        ));
-    }
-    let reported = match run_version(LAUNCHER_PROGRAM, launcher, version_timeout).await {
-        Ok(out) => out,
-        Err(e) => return Failed(e),
-    };
-    let want = format!("{LAUNCHER_PROGRAM} {daemon_version}");
-    if reported.trim() != want {
-        return Failed(format!(
-            "the launcher reports {:?}, but it must be the daemon's own build: {want:?}",
-            reported.trim()
-        ));
+    if let Err(why) = check_launcher_build(launcher, daemon_version, version_timeout).await {
+        return Failed(why);
     }
 
     let (scratch, bundle) = match make_probe_bundle(scratch_parent) {
@@ -3398,10 +3540,36 @@ async fn launcher_probation_with(
     Passed
 }
 
+/// Whether the launcher on disk is this daemon's own build: its `--version` is
+/// exactly `faber-vm <daemon_version>`. `Err` says what it reported, or why it
+/// reported nothing.
+async fn check_launcher_build(
+    launcher: &Path,
+    daemon_version: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !launcher.is_file() {
+        return Err(format!(
+            "this release ships a launcher, but {} is missing",
+            launcher.display()
+        ));
+    }
+    let reported = run_version(LAUNCHER_PROGRAM, launcher, timeout).await?;
+    let want = format!("{LAUNCHER_PROGRAM} {daemon_version}");
+    if reported.trim() != want {
+        return Err(format!(
+            "the launcher reports {:?}, but it must be the daemon's own build: {want:?}",
+            reported.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Ask the VM supervisor to exit so launchd restarts it on the new launcher
-/// (running VMs are adopted), and wait for one reporting `version`. Called where
-/// probation's launcher check has passed. Whatever the outcome the launcher
-/// stays: running VMs are unaffected, so a failure is shown, not rolled back.
+/// (running VMs are adopted), and wait for one reporting `version`. Called only
+/// where the launcher on disk was found to be `version`'s. Whatever the outcome
+/// the launcher stays: running VMs are unaffected, so a failure is shown, not
+/// rolled back.
 async fn request_supervisor_restart<R: crate::vm::restart::SupervisorRestart>(
     restart: &R,
     version: &str,
@@ -3440,31 +3608,58 @@ async fn request_supervisor_restart<R: crate::vm::restart::SupervisorRestart>(
     }
 }
 
-/// The production hook: the process-wide supervisor client, when this host has a
-/// `_faber_vm` supervisor at all, then ADR-0051's session supervisor where the
-/// record names the session account. Each [`ClientRestart`](crate::vm::restart::ClientRestart)
-/// is process-wide too, so its `min_interval` really holds across calls.
+type ProcessRestart = crate::vm::restart::ClientRestart<'static>;
+
+/// The restart of `_faber_vm`'s supervisor, `None` on a host with no setup
+/// record. Process-wide, like [`session_restart`], so that its `min_interval`
+/// really holds across every caller.
+fn system_restart() -> Option<&'static ProcessRestart> {
+    static RESTART: std::sync::OnceLock<ProcessRestart> = std::sync::OnceLock::new();
+    let client = crate::vm::job::process_client()?;
+    Some(
+        RESTART.get_or_init(|| {
+            ProcessRestart::new(client, crate::vm::restart::RestartPolicy::default())
+        }),
+    )
+}
+
+/// The restart of ADR-0051's session supervisor, `None` where the record names
+/// no session account.
+fn session_restart() -> Option<&'static ProcessRestart> {
+    static RESTART: std::sync::OnceLock<ProcessRestart> = std::sync::OnceLock::new();
+    let client = crate::vm::job::session_client()?;
+    Some(
+        RESTART.get_or_init(|| {
+            ProcessRestart::new(client, crate::vm::restart::RestartPolicy::default())
+        }),
+    )
+}
+
+/// The production hook: `_faber_vm`'s supervisor, when this host has one at all,
+/// then ADR-0051's session supervisor where the record names the session account.
 async fn request_production_supervisor_restart(version: &str, handle: &UpdateHandle) {
-    static RESTART: std::sync::OnceLock<crate::vm::restart::ClientRestart<'static>> =
-        std::sync::OnceLock::new();
-    static SESSION: std::sync::OnceLock<crate::vm::restart::ClientRestart<'static>> =
-        std::sync::OnceLock::new();
-    let Some(client) = crate::vm::job::process_client() else {
+    let Some(restart) = system_restart() else {
         info!("no VM supervisor on this host; nothing to restart onto launcher {version}");
         return;
     };
-    let restart = RESTART.get_or_init(|| {
-        crate::vm::restart::ClientRestart::new(client, crate::vm::restart::RestartPolicy::default())
-    });
     request_supervisor_restart(restart, version, handle).await;
-    if let Some(session) = crate::vm::job::session_client() {
-        let restart = SESSION.get_or_init(|| {
-            crate::vm::restart::ClientRestart::new(
-                session,
-                crate::vm::restart::RestartPolicy::default(),
-            )
-        });
+    if let (Some(session), Some(restart)) = (crate::vm::job::session_client(), session_restart()) {
         request_session_supervisor_restart(session, restart, version, handle).await;
+    }
+}
+
+/// [`request_supervisor_restart`], but its success does not clear a failure that
+/// is already shown: one view serves both supervisors, and the other one's
+/// failure still stands.
+async fn request_restart_keeping_failure<R: crate::vm::restart::SupervisorRestart>(
+    restart: &R,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    let before = handle.view().supervisor_restart;
+    request_supervisor_restart(restart, version, handle).await;
+    if handle.view().supervisor_restart.is_none() {
+        handle.set_supervisor_restart(before);
     }
 }
 
@@ -3484,15 +3679,7 @@ async fn request_session_supervisor_restart<C, R>(
     R: crate::vm::restart::SupervisorRestart,
 {
     match target.reach().await {
-        Ok(()) => {
-            // One view for both supervisors: the session's success must not
-            // clear a failure `_faber_vm`'s restart just reported.
-            let before = handle.view().supervisor_restart;
-            request_supervisor_restart(restart, version, handle).await;
-            if handle.view().supervisor_restart.is_none() {
-                handle.set_supervisor_restart(before);
-            }
-        }
+        Ok(()) => request_restart_keeping_failure(restart, version, handle).await,
         Err(why) => info!(
             "no macOS VM session to restart onto launcher {version} (its supervisor: {}): it \
              starts on it at the next login",
@@ -3582,6 +3769,173 @@ async fn restart_after_proof_with(
     if proof == LauncherProof::Passed {
         restart.await;
     }
+}
+
+/// How often [`restart_skewed_supervisors`] repeats a check that got no definite
+/// answer.
+struct SkewChecks {
+    rounds: u32,
+    pause: Duration,
+}
+
+/// Ten minutes in all, for a host that is still busy booting. The pause is the
+/// session probe's, which is what looks the session account up again.
+const SKEW_CHECKS: SkewChecks = SkewChecks {
+    rounds: 20,
+    pause: crate::vm::session::PROBE_INTERVAL,
+};
+
+/// One supervisor to check, and whether it may be sent anything.
+struct SkewCheck<'a, R> {
+    /// Whose it is, for messages.
+    owner: &'static str,
+    restart: &'a R,
+    /// Asked at each of its turns, before anything is sent.
+    trust: &'a (dyn Fn() -> AccountTrust + Sync),
+}
+
+/// One check per boot off probation (ADR-0026): bring a supervisor that runs
+/// another build than this daemon onto the launcher on disk.
+///
+/// faber starts a VM only through a supervisor of its own version, and
+/// [`restart_supervisor_after_proof`] covers only an update that passed
+/// probation. A supervisor relaunched while an update was on probation keeps
+/// running that update's launcher after the rollback, and nothing else would ever
+/// ask it to exit. Neither would anything after a probation whose launcher check
+/// could not finish or whose restart failed.
+///
+/// Each supervisor gets at most one `exit`, and only when the launcher launchd
+/// would start next is this very build and holds the wall, by the check probation
+/// makes; otherwise the reason is shown and nothing is sent. Running VMs are
+/// adopted: here by a supervisor that may be older than the one that started them,
+/// which is why a release must be able to read what the next one leaves behind
+/// (`docs/vm-supervisor-protocol.md`, "The versioning rule").
+///
+/// A check with no definite answer, from a supervisor too busy to finish a
+/// handshake or for a session account not looked up yet, is made again
+/// ([`SKEW_CHECKS`]). Only the `hello` is ever repeated. Nothing here arms a
+/// rollback, and on probation it does nothing: a restart then waits until
+/// probation has settled.
+///
+/// May take minutes, so the caller gives it a task of its own.
+pub async fn restart_skewed_supervisors(
+    on_probation: bool,
+    paths: &UpdatePaths,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    let system = system_restart().map(|restart| SkewCheck {
+        owner: "_faber_vm's",
+        restart,
+        // Its uid is the trusted setup record's, and the client checks the peer.
+        trust: &|| AccountTrust::Trusted,
+    });
+    let session = session_restart().map(|restart| SkewCheck {
+        owner: "the session's",
+        restart,
+        trust: &crate::vm::session::account_trust,
+    });
+    restart_skewed_with(
+        on_probation,
+        LAUNCHER_ASSET_NAME.is_some(),
+        system.into_iter().chain(session).collect(),
+        &SKEW_CHECKS,
+        paths,
+        version,
+        handle,
+    )
+    .await;
+}
+
+async fn restart_skewed_with<R: crate::vm::restart::SupervisorRestart>(
+    on_probation: bool,
+    ships_launcher: bool,
+    mut supervisors: Vec<SkewCheck<'_, R>>,
+    checks: &SkewChecks,
+    paths: &UpdatePaths,
+    version: &str,
+    handle: &UpdateHandle,
+) {
+    if on_probation || !ships_launcher {
+        return;
+    }
+    // Round by round, so that one that does not answer holds up no other.
+    for round in 1..=checks.rounds {
+        let mut unsettled = Vec::new();
+        for check in supervisors {
+            let owner = check.owner;
+            let Err(why) = settle_skew(&check, paths, version, handle).await else {
+                continue;
+            };
+            if round == checks.rounds {
+                info!(
+                    "{owner} VM supervisor was not checked against faber {version}, and will not \
+                     be before the next boot: {why}"
+                );
+            } else if round == 1 {
+                info!("{owner} VM supervisor could not be checked yet, trying again: {why}");
+            }
+            unsettled.push(check);
+        }
+        if unsettled.is_empty() || round == checks.rounds {
+            return;
+        }
+        supervisors = unsettled;
+        tokio::time::sleep(checks.pause).await;
+    }
+}
+
+/// One check of one supervisor, and its restart if it needs one. `Err` says why
+/// there was no definite answer; nothing but a `hello` was sent then, at most.
+/// `Ok` is final, whatever a restart came to.
+async fn settle_skew<R: crate::vm::restart::SupervisorRestart>(
+    check: &SkewCheck<'_, R>,
+    paths: &UpdatePaths,
+    version: &str,
+    handle: &UpdateHandle,
+) -> Result<(), String> {
+    use crate::vm::client::ClientError;
+    let owner = check.owner;
+    match (check.trust)() {
+        AccountTrust::Trusted => {}
+        AccountTrust::Unknown => return Err("its account has not been checked".to_string()),
+        AccountTrust::Refused => {
+            info!("{owner} VM supervisor was not checked: the recorded uid is not its account's");
+            return Ok(());
+        }
+    }
+    let running = match check.restart.running_version().await {
+        Ok(running) if running.as_str() == version => return Ok(()),
+        Ok(running) => format!("version {}", running.as_str()),
+        Err(ClientError::VersionMismatch { theirs }) => format!("protocol {theirs}"),
+        Err(e @ (ClientError::NoAnswer(_) | ClientError::NoReply | ClientError::Lost)) => {
+            return Err(e.to_string());
+        }
+        // One that is down starts on the launcher on disk by itself.
+        Err(e) => {
+            info!("{owner} VM supervisor was not checked against faber {version}: {e}");
+            return Ok(());
+        }
+    };
+    // Asked last, just before the `exit`: launchd starts whatever is on disk. The
+    // check boots nothing and takes no VM's lock, so running VMs do not feel it.
+    let proof = launcher_probation(&paths.launcher(), version, &paths.root.join("update")).await;
+    if let LauncherProbation::Failed(why) | LauncherProbation::Unproven(why) = proof {
+        let detail = format!(
+            "{owner} VM supervisor runs {running} and was not asked to restart onto {version}: \
+             {why}"
+        );
+        warn!("VM supervisor restart onto launcher {version}: not_asked: {detail}");
+        handle.set_supervisor_restart(Some(SupervisorRestartView {
+            status: "not_asked".to_string(),
+            detail,
+            at_ms: now_ms(),
+        }));
+        return Ok(());
+    }
+    info!("{owner} VM supervisor runs {running}; restarting it onto launcher {version}");
+    request_restart_keeping_failure(check.restart, version, handle).await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4573,22 +4927,235 @@ mod tests {
         assert_eq!(mode(&live_config), 0o640, "the config keeps its mode");
     }
 
+    /// A build the marker names as neither `to` nor `from` was installed by hand,
+    /// with its own launcher and agent: the marker goes and they are left alone.
+    /// Another build of `from`'s version is such a build too.
     #[test]
     fn rollback_marker_naming_a_different_version_is_cleared() {
-        let root = TempRoot::new("mismatched-version");
+        for current in ["0.2.0", "0.1.0+gbbbbbbb", "0.1.0"] {
+            let root = TempRoot::new("mismatched-version");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            new_release_installed(&paths, &live_config);
+            write_file(
+                &paths.marker(),
+                r#"{"from":"0.1.0+gaaaaaaa","to":"0.3.0","attempts":1,"written_ms":1000}"#,
+            );
+
+            let report = rollback_if_needed(&paths, current, &live_config).expect("marker present");
+            assert!(!report.restored, "{current}");
+            assert_eq!(report.to, "0.3.0");
+            assert!(!paths.marker().exists(), "{current}");
+            assert_eq!(on_disk(&paths, &live_config), ["new"; 4], "{current}");
+        }
+    }
+
+    /// The four files a release and its rollback move, each holding "new", with
+    /// a snapshot beside it holding "old".
+    fn new_release_installed(paths: &UpdatePaths, live_config: &Path) {
+        for live in [
+            paths.bin(),
+            paths.launcher(),
+            paths.agent(),
+            live_config.to_path_buf(),
+        ] {
+            write_file(&live, "new");
+        }
+        for snapshot in [
+            paths.prev_bin(),
+            paths.prev_launcher(),
+            paths.prev_agent(),
+            paths.prev_config(),
+        ] {
+            write_file(&snapshot, "old");
+        }
+    }
+
+    /// What the live daemon, launcher, agent and config hold, in that order.
+    fn on_disk(paths: &UpdatePaths, live_config: &Path) -> [String; 4] {
+        [
+            paths.bin(),
+            paths.launcher(),
+            paths.agent(),
+            live_config.to_path_buf(),
+        ]
+        .map(|path| std::fs::read_to_string(path).unwrap())
+    }
+
+    fn crash_looped_marker() -> Marker {
+        Marker {
+            from: "0.1.0+gaaaaaaa".into(),
+            to: "0.2.0".into(),
+            attempts: 2,
+            written_ms: 1000,
+        }
+    }
+
+    /// [`roll_back`]'s steps, in order.
+    const ROLLBACK_STEPS: [&str; 8] = [
+        "daemon copy",
+        "config",
+        "launcher",
+        "agent",
+        "quarantine",
+        "breadcrumb",
+        "daemon",
+        "marker",
+    ];
+
+    /// A rollback killed before any of its steps is finished by the boots that
+    /// follow, each running whichever daemon is in `bin/faber`. The kill is an
+    /// unwind out of `roll_back`, so none of its own clean-up runs either.
+    #[test]
+    fn a_rollback_killed_before_any_step_ends_whole() {
+        for (cut, killed_before) in ROLLBACK_STEPS.into_iter().enumerate() {
+            let root = TempRoot::new("rollback-killed");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            new_release_installed(&paths, &live_config);
+            let marker = crash_looped_marker();
+            write_marker(&paths, &marker).unwrap();
+
+            let mut steps = Vec::new();
+            let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                roll_back(&paths, &marker, &live_config, &mut |step| {
+                    steps.push(step);
+                    if steps.len() > cut {
+                        // Unlike `panic!`, this prints nothing.
+                        std::panic::resume_unwind(Box::new("killed"));
+                    }
+                })
+            }));
+            assert!(killed.is_err(), "not killed before {killed_before}");
+            assert_eq!(steps, ROLLBACK_STEPS[..=cut]);
+            if on_disk(&paths, &live_config)[0] == "old" {
+                // The next boot may run a release that predates this code and
+                // only clears the marker, so nothing else may be left to it.
+                assert_eq!(on_disk(&paths, &live_config), ["old"; 4], "{killed_before}");
+                assert_eq!(read_quarantine(&paths.quarantine()), ["0.2.0"]);
+                assert!(paths.rolled_back().exists(), "{killed_before}");
+            }
+
+            let mut boots = 0;
+            while paths.marker().exists() {
+                boots += 1;
+                assert!(boots <= 2, "killed before {killed_before}: still not whole");
+                let running = match on_disk(&paths, &live_config)[0].as_str() {
+                    "old" => "0.1.0+gaaaaaaa",
+                    _ => "0.2.0+gccccccc",
+                };
+                rollback_if_needed(&paths, running, &live_config).expect("a marker");
+            }
+            assert_eq!(on_disk(&paths, &live_config), ["old"; 4], "{killed_before}");
+            assert_eq!(
+                read_quarantine(&paths.quarantine()),
+                ["0.2.0"],
+                "{killed_before}"
+            );
+            assert_eq!(
+                take_rollback_breadcrumb(&paths).as_deref(),
+                Some("0.2.0"),
+                "{killed_before}"
+            );
+        }
+    }
+
+    /// The steps the test above cuts at are all of them, in this order.
+    #[test]
+    fn a_rollback_moves_the_daemon_last() {
+        let root = TempRoot::new("rollback-order");
         let paths = root.paths();
         let live_config = paths.root.join("config.toml");
-        write_file(
-            &paths.marker(),
-            r#"{"from":"0.1.0","to":"0.3.0","attempts":1,"written_ms":1000}"#,
-        );
+        new_release_installed(&paths, &live_config);
+        let mut steps = Vec::new();
+        let report = roll_back(&paths, &crash_looped_marker(), &live_config, &mut |step| {
+            steps.push(step);
+        });
+        assert!(report.restored);
+        assert_eq!(steps, ROLLBACK_STEPS);
+    }
 
-        // The running binary is 0.2.0, not the 0.3.0 the marker expected — as
-        // if someone hand-installed a different build in between.
-        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("marker present");
+    /// An install killed after the launcher, or after the launcher and the
+    /// agent, leaves the old daemon with a marker naming it as `from`. Its next
+    /// boot puts the old companions back. The new version never ran, so it is
+    /// not quarantined, and the config, which no install changes, is left alone.
+    #[tokio::test]
+    async fn an_install_killed_before_the_daemon_swap_ends_whole() {
+        for agent_in in [false, true] {
+            let root = TempRoot::new("install-killed");
+            let paths = root.paths();
+            let live_config = paths.root.join("config.toml");
+            for live in [paths.bin(), paths.launcher(), paths.agent()] {
+                write_file(&live, "old");
+            }
+            write_file(&live_config, "edited since");
+            write_file(&paths.prev_config(), "old");
+            write_file(&paths.staged_launcher(), "new");
+            write_file(&paths.staged_agent(), "new");
+            // `do_commit`'s own steps, in its order, up to the kill.
+            atomic_install(&paths.bin(), &paths.prev_bin())
+                .await
+                .unwrap();
+            snapshot_launcher(&paths).await.unwrap();
+            snapshot_agent(&paths).await.unwrap();
+            let marker = Marker {
+                attempts: 0,
+                ..crash_looped_marker()
+            };
+            write_marker(&paths, &marker).unwrap();
+            atomic_install(&paths.staged_launcher(), &paths.launcher())
+                .await
+                .unwrap();
+            if agent_in {
+                atomic_install(&paths.staged_agent(), &paths.agent())
+                    .await
+                    .unwrap();
+            }
+
+            let report = rollback_if_needed(&paths, &marker.from, &live_config).expect("a marker");
+            assert!(!report.restored, "agent in: {agent_in}");
+            assert!(report.note.is_some(), "a boot with no note is on probation");
+            assert_eq!(
+                on_disk(&paths, &live_config),
+                ["old", "old", "old", "edited since"],
+                "agent in: {agent_in}"
+            );
+            assert!(!paths.marker().exists(), "agent in: {agent_in}");
+            assert!(!paths.quarantine().exists(), "agent in: {agent_in}");
+            assert_eq!(take_rollback_breadcrumb(&paths), None);
+        }
+    }
+
+    /// The daemon's rename is the last step, so when it fails the rest is back
+    /// already. The report says so, and nothing claims a rollback happened.
+    #[test]
+    fn a_rollback_whose_daemon_rename_fails_says_what_is_already_back() {
+        let root = TempRoot::new("rollback-rename-fails");
+        let paths = root.paths();
+        let live_config = paths.root.join("config.toml");
+        new_release_installed(&paths, &live_config);
+        // No file can be renamed over a directory.
+        std::fs::remove_file(paths.bin()).unwrap();
+        std::fs::create_dir(paths.bin()).unwrap();
+        write_marker(&paths, &crash_looped_marker()).unwrap();
+
+        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("a marker");
         assert!(!report.restored);
-        assert_eq!(report.to, "0.3.0");
+        let note = report.note.expect("a note");
+        assert!(
+            note.contains("already back to 0.1.0+gaaaaaaa: config, launcher, agent"),
+            "{note}"
+        );
+        assert_eq!(std::fs::read_to_string(paths.launcher()).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(paths.agent()).unwrap(), "old");
         assert!(!paths.marker().exists());
+        assert_eq!(take_rollback_breadcrumb(&paths), None);
+        let leftovers: Vec<_> = std::fs::read_dir(paths.root.join("bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
@@ -4600,8 +5167,8 @@ mod tests {
             &paths.marker(),
             r#"{"from":"0.1.0","to":"0.2.0","attempts":2,"written_ms":1000}"#,
         );
-        write_file(&paths.bin(), "bad-binary-bytes");
-        // No faber.prev written.
+        new_release_installed(&paths, &live_config);
+        std::fs::remove_file(paths.prev_bin()).unwrap();
 
         let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("marker present");
         assert!(!report.restored);
@@ -4609,6 +5176,115 @@ mod tests {
             !paths.marker().exists(),
             "marker must be cleared so rollback does not loop forever"
         );
+        assert_eq!(
+            on_disk(&paths, &live_config),
+            ["new"; 4],
+            "a host that cannot go back stays whole on the new release"
+        );
+    }
+
+    /// An attempt killed before its rename leaves its breadcrumb and the old
+    /// companions. When the next one cannot copy the daemon, no rollback
+    /// happened: nothing may say one did, and the note says what moved.
+    #[test]
+    fn a_retried_rollback_that_cannot_copy_the_daemon_leaves_no_breadcrumb() {
+        let root = TempRoot::new("retried-copy-fails");
+        let paths = root.paths();
+        let live_config = paths.root.join("config.toml");
+        new_release_installed(&paths, &live_config);
+        let marker = crash_looped_marker();
+        write_marker(&paths, &marker).unwrap();
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            roll_back(&paths, &marker, &live_config, &mut |step| {
+                if step == "daemon" {
+                    std::panic::resume_unwind(Box::new("killed"));
+                }
+            })
+        }));
+        assert!(killed.is_err());
+        assert!(paths.rolled_back().exists(), "the killed attempt left one");
+        std::fs::remove_file(paths.prev_bin()).unwrap();
+
+        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("a marker");
+        assert!(!report.restored);
+        let note = report.note.expect("a note");
+        assert!(
+            note.contains(
+                "an earlier attempt already put back what it could of the config, \
+                 launcher and agent of 0.1.0+gaaaaaaa"
+            ),
+            "{note}"
+        );
+        assert!(!paths.marker().exists());
+        assert_eq!(take_rollback_breadcrumb(&paths), None);
+    }
+
+    /// Make every restore of the launcher fail: no file can be renamed over a
+    /// directory.
+    fn block_launcher(paths: &UpdatePaths) {
+        std::fs::remove_file(paths.launcher()).unwrap();
+        std::fs::create_dir(paths.launcher()).unwrap();
+    }
+
+    /// On the `from` build, a companion that could not be put back keeps the
+    /// marker, and the next boot puts it back and clears it.
+    #[test]
+    fn a_companion_that_cannot_be_put_back_is_tried_again_at_the_next_boot() {
+        let root = TempRoot::new("companion-retried");
+        let paths = root.paths();
+        let live_config = paths.root.join("config.toml");
+        new_release_installed(&paths, &live_config);
+        write_file(&paths.bin(), "old");
+        let marker = Marker {
+            attempts: 0,
+            ..crash_looped_marker()
+        };
+        write_marker(&paths, &marker).unwrap();
+        block_launcher(&paths);
+
+        let report = rollback_if_needed(&paths, &marker.from, &live_config).expect("a marker");
+        let note = report.note.expect("a boot with no note is on probation");
+        assert!(note.contains("previous files put back: agent"), "{note}");
+        assert!(note.contains("could not put back: launcher"), "{note}");
+        assert!(!report.restored, "the boot goes on");
+        assert!(paths.marker().exists());
+
+        std::fs::remove_dir(paths.launcher()).unwrap();
+        let report = rollback_if_needed(&paths, &marker.from, &live_config).expect("still kept");
+        assert!(report.note.expect("a note").contains("marker cleared"));
+        assert_eq!(
+            on_disk(&paths, &live_config),
+            ["old", "old", "old", "new"],
+            "the config is not this branch's to move"
+        );
+        assert!(!paths.marker().exists());
+    }
+
+    /// The same after a whole rollback: the daemon is back, so its next boot
+    /// finishes the companion. The kept marker no longer counts as a crash-loop.
+    #[test]
+    fn a_rollback_that_misses_a_companion_is_finished_by_the_next_boot() {
+        let root = TempRoot::new("rollback-companion-retried");
+        let paths = root.paths();
+        let live_config = paths.root.join("config.toml");
+        new_release_installed(&paths, &live_config);
+        write_marker(&paths, &crash_looped_marker()).unwrap();
+        block_launcher(&paths);
+
+        let report = rollback_if_needed(&paths, "0.2.0", &live_config).expect("a marker");
+        assert!(report.restored);
+        let note = report.note.expect("a note");
+        assert!(note.contains("could not put back: launcher"), "{note}");
+        let kept: Marker =
+            serde_json::from_str(&std::fs::read_to_string(paths.marker()).unwrap()).unwrap();
+        assert_eq!((kept.from.as_str(), kept.attempts), ("0.1.0+gaaaaaaa", 0));
+
+        std::fs::remove_dir(paths.launcher()).unwrap();
+        rollback_if_needed(&paths, "0.1.0+gaaaaaaa", &live_config).expect("still kept");
+        assert_eq!(on_disk(&paths, &live_config), ["old"; 4]);
+        assert!(!paths.marker().exists());
+        assert_eq!(read_quarantine(&paths.quarantine()), ["0.2.0"]);
+        assert_eq!(take_rollback_breadcrumb(&paths).as_deref(), Some("0.2.0"));
     }
 
     #[test]
@@ -6273,33 +6949,65 @@ mod tests {
         assert_eq!(fake.calls(), 1);
     }
 
+    use crate::vm::client::ClientError;
     use crate::vm::proto::SupervisorVersion;
     use crate::vm::restart::{RestartError, RestartOutcome, SupervisorRestart};
 
-    /// A [`SupervisorRestart`] that answers a canned result and counts calls.
+    /// A [`SupervisorRestart`] that answers canned results and records the
+    /// version of each restart asked of it.
     struct FakeRestart {
+        /// What it answers `hello` with, once `busy` has run out.
+        running: Result<SupervisorVersion, ClientError>,
+        /// How many `hello`s get no answer first.
+        busy: usize,
+        hellos: AtomicU64,
         result: Result<RestartOutcome, RestartError>,
-        calls: AtomicU64,
+        asked: Mutex<Vec<String>>,
     }
 
     impl FakeRestart {
         fn new(result: Result<RestartOutcome, RestartError>) -> Self {
             Self {
+                running: Err(ClientError::Unreachable("no socket".into())),
+                busy: 0,
+                hellos: AtomicU64::new(0),
                 result,
-                calls: AtomicU64::new(0),
+                asked: Mutex::new(Vec::new()),
             }
         }
-        fn calls(&self) -> u64 {
-            self.calls.load(Ordering::SeqCst)
+        /// A supervisor now running `version`, whose restart works.
+        fn running(version: &str) -> Self {
+            Self {
+                running: Ok(SupervisorVersion::try_from(version).unwrap()),
+                ..Self::new(Ok(RestartOutcome::Restarted {
+                    version: SupervisorVersion::try_from(DAEMON_VERSION).unwrap(),
+                }))
+            }
+        }
+        fn calls(&self) -> usize {
+            self.asked().len()
+        }
+        fn hellos(&self) -> u64 {
+            self.hellos.load(Ordering::SeqCst)
+        }
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
         }
     }
 
     impl SupervisorRestart for FakeRestart {
+        async fn running_version(&self) -> Result<SupervisorVersion, ClientError> {
+            if self.hellos.fetch_add(1, Ordering::SeqCst) < self.busy as u64 {
+                return Err(ClientError::NoAnswer("the handshake timed out".into()));
+            }
+            self.running.clone()
+        }
+
         async fn restart_supervisor(
             &self,
-            _expected_version: &str,
+            expected_version: &str,
         ) -> Result<RestartOutcome, RestartError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.asked.lock().unwrap().push(expected_version.into());
             self.result.clone()
         }
     }
@@ -6368,9 +7076,7 @@ mod tests {
         request_supervisor_restart(&fake, "1.2.3", &h).await;
         assert_eq!(h.view().supervisor_restart.unwrap().status, "too_soon");
 
-        let fake = FakeRestart::new(Err(RestartError::NotAsked(
-            crate::vm::client::ClientError::NoReply,
-        )));
+        let fake = FakeRestart::new(Err(RestartError::NotAsked(ClientError::NoReply)));
         request_supervisor_restart(&fake, "1.2.3", &h).await;
         assert_eq!(h.view().supervisor_restart.unwrap().status, "not_asked");
 
@@ -6380,5 +7086,443 @@ mod tests {
         assert!(h.view().supervisor_restart.is_none());
         // Nothing here touched the boot marker: no rollback is armed.
         assert!(!paths.marker().exists());
+    }
+
+    // -- a supervisor of another build, off probation ----------------------
+
+    const WALL_HOLDS: &str = "echo wall=ok mac=02:fa:be:00:00:00";
+
+    /// Three rounds, with no wait between them.
+    const THREE_ROUNDS: SkewChecks = SkewChecks {
+        rounds: 3,
+        pause: Duration::ZERO,
+    };
+
+    fn trusted<R>(restart: &R) -> SkewCheck<'_, R> {
+        SkewCheck {
+            owner: "_faber_vm's",
+            restart,
+            trust: &|| AccountTrust::Trusted,
+        }
+    }
+
+    /// The check as a boot off probation runs it, on a platform that ships a
+    /// launcher, for a daemon at [`DAEMON_VERSION`].
+    #[cfg(unix)]
+    async fn check_skew(
+        paths: &UpdatePaths,
+        handle: &UpdateHandle,
+        supervisors: Vec<SkewCheck<'_, FakeRestart>>,
+    ) {
+        restart_skewed_with(
+            false,
+            true,
+            supervisors,
+            &THREE_ROUNDS,
+            paths,
+            DAEMON_VERSION,
+            handle,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    fn launcher_of_this_build(paths: &UpdatePaths) {
+        fake_launcher(paths, &format!("faber-vm {DAEMON_VERSION}"), WALL_HOLDS);
+    }
+
+    /// A supervisor of another version, older or newer, of another build of this
+    /// very version, or speaking another protocol, is asked once to restart, and
+    /// for this version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skewed_supervisor_is_restarted_once_onto_this_builds_launcher() {
+        let tmp = TempRoot::new("skew-restart");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        for version in ["1.3.0+gddddddd", "1.2.2+gddddddd", "1.2.3+gddddddd"] {
+            let fake = FakeRestart::running(version);
+            check_skew(&paths, &h, vec![trusted(&fake)]).await;
+            assert_eq!(fake.asked(), [DAEMON_VERSION], "{version}");
+        }
+        let other_protocol = FakeRestart {
+            running: Err(ClientError::VersionMismatch { theirs: 1 }),
+            ..FakeRestart::running(DAEMON_VERSION)
+        };
+        check_skew(&paths, &h, vec![trusted(&other_protocol)]).await;
+        assert_eq!(other_protocol.asked(), [DAEMON_VERSION]);
+        assert!(h.view().supervisor_restart.is_none());
+    }
+
+    /// Nothing is asked of a supervisor of this build, nor of a socket where no
+    /// supervisor of faber's answers, and neither is a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_matching_or_silent_supervisor_is_left_alone() {
+        let tmp = TempRoot::new("skew-none");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        for running in [
+            Ok(SupervisorVersion::try_from(DAEMON_VERSION).unwrap()),
+            Err(ClientError::Unreachable("no socket".into())),
+            Err(ClientError::WrongPeer { uid: 501 }),
+            Err(ClientError::NoReply),
+            Err(ClientError::Lost),
+        ] {
+            let fake = FakeRestart {
+                running,
+                ..FakeRestart::running(DAEMON_VERSION)
+            };
+            check_skew(&paths, &h, vec![trusted(&fake), trusted(&fake)]).await;
+            assert_eq!(fake.calls(), 0, "{:?}", fake.running);
+            assert!(h.view().supervisor_restart.is_none(), "{:?}", fake.running);
+        }
+    }
+
+    /// launchd would start whatever launcher is on disk, so one that is not this
+    /// build means no `exit`, and the row says what was found.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launcher_that_is_not_this_build_means_no_exit_and_says_why() {
+        let tmp = TempRoot::new("skew-launcher");
+        let paths = tmp.paths();
+        let refused = |why: &'static str| {
+            let paths = paths.clone();
+            async move {
+                let h = test_handle(paths.clone(), DAEMON_VERSION);
+                let fake = FakeRestart::running("1.3.0+gddddddd");
+                check_skew(&paths, &h, vec![trusted(&fake)]).await;
+                assert_eq!(fake.calls(), 0, "{why}");
+                let view = h.view().supervisor_restart.expect(why);
+                assert_eq!(view.status, "not_asked");
+                assert!(view.detail.contains(why), "{}", view.detail);
+                assert!(view.detail.contains("1.3.0+gddddddd"), "{}", view.detail);
+                assert!(!paths.marker().exists(), "no rollback is armed");
+            }
+        };
+        refused("is missing").await;
+        fake_launcher(&paths, "faber-vm 1.3.0+gddddddd", "exit 1");
+        refused("faber-vm 1.3.0+gddddddd").await;
+        // The same version of another commit is another build.
+        fake_launcher(&paths, "faber-vm 1.2.3+gddddddd", "exit 1");
+        refused("faber-vm 1.2.3+gddddddd").await;
+        write_file(&paths.launcher(), "#!/bin/sh\nexit 3\n");
+        refused("exited with").await;
+        std::fs::set_permissions(
+            paths.launcher(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        refused("running faber-vm --version").await;
+        // Of this build, but probation would refuse it: the wall is not held, or
+        // nothing shows that it is.
+        let this_build = format!("faber-vm {DAEMON_VERSION}");
+        fake_launcher(&paths, &this_build, "echo no wall >&2; exit 1");
+        refused("no wall").await;
+        fake_launcher(&paths, &this_build, "echo wall=maybe");
+        refused("no wall=ok line").await;
+        // The check could not be made: its fixture has nowhere to go.
+        launcher_of_this_build(&paths);
+        let update = paths.root.join("update");
+        let _ = std::fs::remove_dir_all(&update);
+        write_file(&update, "in the way");
+        refused("could not create the validate fixture").await;
+    }
+
+    /// A probation boot asks nothing: a restart waits until probation has
+    /// settled. Neither does a platform that ships no launcher, nor a host with
+    /// no setup record and so no supervisor, whatever the launcher on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_probation_or_without_a_launcher_or_a_supervisor_nothing_is_checked() {
+        let tmp = TempRoot::new("skew-gate");
+        let paths = tmp.paths();
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        let fake = FakeRestart::running("1.3.0+gddddddd");
+        for has_launcher in [false, true] {
+            if has_launcher {
+                launcher_of_this_build(&paths);
+            }
+            for (on_probation, ships_launcher, restart) in [
+                (true, true, Some(&fake)),
+                (false, false, Some(&fake)),
+                (false, true, None),
+            ] {
+                restart_skewed_with(
+                    on_probation,
+                    ships_launcher,
+                    restart.map(trusted).into_iter().collect(),
+                    &THREE_ROUNDS,
+                    &paths,
+                    DAEMON_VERSION,
+                    &h,
+                )
+                .await;
+                assert_eq!((fake.hellos(), fake.calls()), (0, 0));
+                assert!(h.view().supervisor_restart.is_none());
+            }
+        }
+    }
+
+    /// Skew in one supervisor does not restart the other, a session that is down
+    /// is no failure, and one's success leaves the other's failure shown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_two_supervisors_are_checked_separately() {
+        let tmp = TempRoot::new("skew-two");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let skewed = || FakeRestart::running("1.3.0+gddddddd");
+        let current = || FakeRestart::running(DAEMON_VERSION);
+        let down = || FakeRestart::new(Ok(RestartOutcome::TimedOut));
+        for (system, session, asked) in [
+            (skewed(), current(), (1, 0)),
+            (current(), skewed(), (0, 1)),
+            (skewed(), down(), (1, 0)),
+            (down(), skewed(), (0, 1)),
+            (skewed(), skewed(), (1, 1)),
+        ] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            check_skew(&paths, &h, vec![trusted(&system), trusted(&session)]).await;
+            assert_eq!((system.calls(), session.calls()), asked);
+            assert!(h.view().supervisor_restart.is_none());
+        }
+
+        let failing = || FakeRestart {
+            result: Ok(RestartOutcome::TimedOut),
+            ..skewed()
+        };
+        for (system, session) in [(failing(), skewed()), (skewed(), failing())] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            check_skew(&paths, &h, vec![trusted(&system), trusted(&session)]).await;
+            assert_eq!((system.calls(), session.calls()), (1, 1));
+            assert_eq!(h.view().supervisor_restart.unwrap().status, "timed_out");
+        }
+    }
+
+    /// A restart that fails is shown and asked once; it arms no rollback, and
+    /// the check returns, so the daemon goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restart_off_probation_is_shown_and_arms_no_rollback() {
+        let tmp = TempRoot::new("skew-failed");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        let seen = SupervisorVersion::try_from("1.3.0+gddddddd").unwrap();
+        for (result, status) in [
+            (Ok(RestartOutcome::TimedOut), "timed_out"),
+            (Ok(RestartOutcome::WrongVersion { seen }), "wrong_version"),
+            (
+                Err(RestartError::NotAsked(ClientError::NoReply)),
+                "not_asked",
+            ),
+        ] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            let fake = FakeRestart {
+                result,
+                ..FakeRestart::running("1.3.0+gddddddd")
+            };
+            check_skew(&paths, &h, vec![trusted(&fake)]).await;
+            assert_eq!(fake.calls(), 1, "{status}");
+            assert_eq!(h.view().supervisor_restart.unwrap().status, status);
+            assert!(!paths.marker().exists());
+        }
+    }
+
+    /// A supervisor too busy to answer is asked again, by `hello` alone, until it
+    /// answers or the rounds run out; whatever it then says is final.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_supervisor_that_is_busy_at_first_is_still_checked() {
+        let tmp = TempRoot::new("skew-busy");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        // How many `hello`s go unanswered, then the `hello`s and `exit`s sent.
+        for (busy, hellos, exits) in [(0, 1, 1), (1, 2, 1), (2, 3, 1), (9, 3, 0)] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            let fake = FakeRestart {
+                busy,
+                ..FakeRestart::running("1.3.0+gddddddd")
+            };
+            let other = FakeRestart::running("1.3.0+gddddddd");
+            check_skew(&paths, &h, vec![trusted(&fake), trusted(&other)]).await;
+            assert_eq!((fake.hellos(), fake.calls()), (hellos, exits), "{busy}");
+            assert_eq!((other.hellos(), other.calls()), (1, 1), "not held up");
+            assert!(h.view().supervisor_restart.is_none());
+        }
+        // Neither a socket nobody listens on nor a failed restart is asked again.
+        let h = test_handle(paths.clone(), DAEMON_VERSION);
+        let absent = FakeRestart::new(Ok(RestartOutcome::TimedOut));
+        check_skew(&paths, &h, vec![trusted(&absent)]).await;
+        assert_eq!((absent.hellos(), absent.calls()), (1, 0));
+        let failing = FakeRestart {
+            result: Err(RestartError::NotAsked(ClientError::NoAnswer("busy".into()))),
+            ..FakeRestart::running("1.3.0+gddddddd")
+        };
+        check_skew(&paths, &h, vec![trusted(&failing)]).await;
+        assert_eq!((failing.hellos(), failing.calls()), (1, 1));
+    }
+
+    /// The trust is read at each of the supervisor's turns: one refused is sent
+    /// nothing, not even a `hello`, and one not known yet is sent nothing until it
+    /// is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_session_gets_neither_hello_nor_exit() {
+        use AccountTrust::{Refused, Trusted, Unknown};
+        let tmp = TempRoot::new("skew-trust");
+        let paths = tmp.paths();
+        launcher_of_this_build(&paths);
+        // The verdict at each turn, how many turns are taken, and what is sent.
+        for (verdicts, turns, sent) in [
+            ([Refused, Trusted, Trusted], 1, (0, 0)),
+            ([Unknown, Refused, Trusted], 2, (0, 0)),
+            ([Unknown, Unknown, Unknown], 3, (0, 0)),
+            ([Unknown, Unknown, Trusted], 3, (1, 1)),
+            ([Trusted, Refused, Refused], 1, (1, 1)),
+        ] {
+            let h = test_handle(paths.clone(), DAEMON_VERSION);
+            let session = FakeRestart::running("1.3.0+gddddddd");
+            let turn = AtomicU64::new(0);
+            let trust = || verdicts[turn.fetch_add(1, Ordering::SeqCst) as usize];
+            let check = SkewCheck {
+                owner: "the session's",
+                restart: &session,
+                trust: &trust,
+            };
+            check_skew(&paths, &h, vec![check]).await;
+            assert_eq!((session.hellos(), session.calls()), sent, "{verdicts:?}");
+            assert_eq!(turn.load(Ordering::SeqCst), turns, "{verdicts:?}");
+            assert!(h.view().supervisor_restart.is_none());
+        }
+    }
+
+    /// The class (#263): the state an update's restart repairs also arises from a
+    /// rollback. The supervisor launchd started from the failed release's launcher
+    /// outlives the files, and the restored daemon's boot moves it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_a_rollback_the_failed_releases_supervisor_is_restarted() {
+        let tmp = TempRoot::new("skew-rollback");
+        let paths = tmp.paths();
+        let live_config = paths.root.join("config.toml");
+        let marker = crash_looped_marker();
+        new_release_installed(&paths, &live_config);
+        fake_launcher(&paths, &format!("faber-vm {}", marker.from), WALL_HOLDS);
+        std::fs::rename(paths.launcher(), paths.prev_launcher()).unwrap();
+        fake_launcher(&paths, &format!("faber-vm {}", marker.to), "exit 1");
+        write_marker(&paths, &marker).unwrap();
+
+        // The failed release's third boot puts the old files back and exits.
+        let report = rollback_if_needed(&paths, &marker.to, &live_config).expect("a marker");
+        assert!(report.restored, "{report:?}");
+
+        // The restored release's boot is off probation.
+        assert_eq!(
+            rollback_if_needed(&paths, &marker.from, &live_config),
+            None,
+            "no marker is left"
+        );
+        let supervisor = FakeRestart::running(&marker.to);
+        let h = test_handle(paths.clone(), &marker.from);
+        restart_skewed_with(
+            false,
+            true,
+            vec![trusted(&supervisor)],
+            &THREE_ROUNDS,
+            &paths,
+            &marker.from,
+            &h,
+        )
+        .await;
+        assert_eq!(supervisor.asked(), [marker.from]);
+    }
+
+    /// Over a real socket: whatever protocol the skewed supervisor speaks, it is
+    /// sent one `exit` and nothing that touches a VM, and none at all while the
+    /// launcher on disk is another build.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skewed_supervisor_receives_one_exit_and_nothing_that_touches_a_vm() {
+        use crate::vm::client::{fake, Endpoint, SupervisorClient, Timeouts};
+        use crate::vm::proto::{Empty, Reply, Request};
+        use crate::vm::restart::{ClientRestart, RestartPolicy};
+
+        const SECOND: Duration = Duration::from_secs(1);
+        let old_protocol: fake::Handler = Arc::new(|_, req| match req {
+            Request::Hello(_) => fake::Act::Reply(fake::mismatch(1)),
+            Request::Exit(_) => fake::Act::ReplyThenExit(Reply::Done(Empty {})),
+            _ => fake::Act::Hang,
+        });
+        let old_version = fake::plain("1.3.0+gddddddd", |_| fake::Act::Hang);
+        for handler in [old_version, old_protocol] {
+            for (launcher, exits) in [
+                ("faber-vm 1.3.0+gddddddd", 0),
+                ("faber-vm 1.2.3+g1a2b3c4", 1),
+            ] {
+                let tmp = TempRoot::new("skew-socket");
+                let paths = tmp.paths();
+                fake_launcher(&paths, launcher, WALL_HOLDS);
+                let dir = fake::SockDir::new();
+                let old = fake::serve(&dir.sock(), handler.clone());
+                // launchd's part: once the old one has gone, one of this build.
+                let relaunch = tokio::spawn({
+                    let (sock, exited) = (dir.sock(), old.exited.clone());
+                    async move {
+                        exited.notified().await;
+                        fake::serve(&sock, fake::plain(DAEMON_VERSION, |_| fake::Act::Hang))
+                    }
+                });
+                let client = SupervisorClient::with(
+                    Endpoint {
+                        path: dir.sock(),
+                        peer_uid: dir.euid(),
+                    },
+                    Timeouts {
+                        connect: SECOND,
+                        request: SECOND,
+                        start: SECOND,
+                        idle_reuse: 20 * SECOND,
+                    },
+                    DAEMON_VERSION,
+                );
+                let restart = ClientRestart::new(
+                    &client,
+                    RestartPolicy {
+                        deadline: 10 * SECOND,
+                        first_backoff: Duration::from_millis(20),
+                        max_backoff: Duration::from_millis(100),
+                        min_interval: 600 * SECOND,
+                    },
+                );
+                let h = test_handle(paths.clone(), DAEMON_VERSION);
+                restart_skewed_with(
+                    false,
+                    true,
+                    vec![trusted(&restart)],
+                    &THREE_ROUNDS,
+                    &paths,
+                    DAEMON_VERSION,
+                    &h,
+                )
+                .await;
+
+                let ops = old.stats.ops();
+                assert_eq!(ops.iter().filter(|op| *op == "exit").count(), exits);
+                assert!(
+                    ops.iter().all(|op| op == "hello" || op == "exit"),
+                    "{ops:?}"
+                );
+                let shown = h.view().supervisor_restart;
+                assert_eq!(shown.is_none(), exits == 1, "{shown:?}");
+                if exits == 1 {
+                    let new = client.handshake().await.unwrap();
+                    assert_eq!(new.as_str(), DAEMON_VERSION);
+                }
+                relaunch.abort();
+            }
+        }
     }
 }

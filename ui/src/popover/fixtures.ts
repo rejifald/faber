@@ -220,6 +220,11 @@ export const tokenExpiring = online({
   },
 });
 
+/** The CLI copy one release behind the daemon (ADR-0034): one amber, dismissable row. */
+export const cliBehind = online({
+  cli_copy: { version: '0.3.12', behind: true, line: 'CLI 0.3.12 < daemon 0.3.13: run `sudo faber upgrade-cli`' },
+});
+
 /** The mirror down for ten minutes, with three jobs it affected and the probe's last error. */
 export const mirrorDown = online({
   mirror: {

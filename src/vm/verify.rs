@@ -31,11 +31,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use super::job::macos_state_dir;
 use super::proto::{
     BuildToken, Check, ClaimId, Expect, RuntimeExpect, RuntimePlatform, RuntimeVersion,
     XcodeExpect, XcodeVersion, MAX_RUNTIMES,
 };
 use crate::audit::now_ms;
+use crate::platform::record::SetupRecord;
 
 /// The record's file name in the state directory.
 pub const RECORD_FILE: &str = "golden-verify.json";
@@ -218,6 +220,12 @@ impl Standing {
 
     /// What is wrong with `image` and what to do, `None` when it is verified.
     pub fn detail(&self, image: &str) -> Option<String> {
+        self.detail_for(crate::platform::setup_record(), image)
+    }
+
+    /// [`Self::detail`] on a host with `record`, which decides where a failed
+    /// check's details are ([`details_command`]).
+    fn detail_for(&self, record: Option<&SetupRecord>, image: &str) -> Option<String> {
         let rerun = format!("`faber golden verify {image}`");
         Some(match self {
             Standing::Verified => return None,
@@ -257,7 +265,7 @@ impl Standing {
                 if failed.iter().any(|f| matches!(f, Failure::Guest(_))) {
                     s.push_str(&format!(
                         ". What each check found (which account, key or value): `{}`",
-                        details_command(image)
+                        details_command(record, image)
                     ));
                 }
                 if first == Failure::Run || first == Failure::Wall {
@@ -288,20 +296,18 @@ pub const REBUILD_BUNDLE_PLACEHOLDER: &str = "<new bundle dir>";
 /// Where the macOS VM supervisor keeps the guest console of `image`'s latest
 /// verification: the agent's `FABER-GOLDEN-VERIFY` line per check, naming the
 /// account, key or value that decided it (docs/vm-agent-protocol.md, *verify*).
-/// It is in the session account's state directory (ADR-0051), `_faber_mac`'s
-/// alone (0700, the file 0600), so only root reads it besides that account;
-/// `_faber` never does, and faber never parses it. A host without the session
-/// account keeps it in `_faber_vm`'s state directory instead. Pure.
-pub fn verify_log_path(image: &str) -> PathBuf {
-    Path::new(crate::platform::layout::FABER_MAC_HOME)
-        .join("state")
-        .join(format!("verify-{image}-latest.log"))
+/// It is in [`macos_state_dir`] for `record`: the state directory of the session
+/// account (ADR-0051), or of `_faber_vm` on a host without it. That account's
+/// alone (0700, the file 0600), so only root reads it besides; `_faber` never
+/// does, and faber never parses it. Pure.
+pub fn verify_log_path(record: Option<&SetupRecord>, image: &str) -> PathBuf {
+    macos_state_dir(record).join(format!("verify-{image}-latest.log"))
 }
 
 /// The operator's command to read [`verify_log_path`]: `cat -v`, so no byte of
 /// the guest's reaches the terminal as a control sequence. Display only. Pure.
-pub fn details_command(image: &str) -> String {
-    format!("sudo cat -v {}", verify_log_path(image).display())
+pub fn details_command(record: Option<&SetupRecord>, image: &str) -> String {
+    format!("sudo cat -v {}", verify_log_path(record, image).display())
 }
 
 /// [`Standing::summary`]: what `vm.images.macos` and each golden row show.
@@ -1420,7 +1426,7 @@ pub fn spawn_for_this_host(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::job::VerifyEnd;
+    use crate::vm::job::{record_for_tests, VerifyEnd};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn key(disk: &str, build: &str) -> ImageKey {
@@ -1750,7 +1756,7 @@ mod tests {
                 failed: vec![Failure::Guest(check)],
                 why: None,
             };
-            let text = s.detail("img").unwrap();
+            let text = s.detail_for(Some(&record_for_tests(true)), "img").unwrap();
             assert!(text.contains(&format!("({})", check.as_str())), "{text}");
             assert!(
                 text.contains("`faber golden prepare <new bundle dir> --from img`"),
@@ -1765,6 +1771,12 @@ mod tests {
                 "a failed check names where its details are: {text}"
             );
             assert_eq!(s.summary().text(), format!("failed:{}", check.as_str()));
+            let log = crate::platform::vm_home().join("state/verify-img-latest.log");
+            let without = s.detail_for(Some(&record_for_tests(false)), "img").unwrap();
+            assert!(
+                without.contains(&format!("`sudo cat -v {}`", log.display())),
+                "without the session account, _faber_vm's supervisor keeps it: {without}"
+            );
         }
         // A guest check alongside the wall still points at the details.
         let both = Standing::Failed {
@@ -1775,7 +1787,9 @@ mod tests {
             ],
             why: None,
         };
-        let text = both.detail("xcode-27.1").unwrap();
+        let text = both
+            .detail_for(Some(&record_for_tests(true)), "xcode-27.1")
+            .unwrap();
         assert!(
             text.contains("also failed: software_update, wall")
                 && text
@@ -1804,10 +1818,12 @@ mod tests {
             !text.contains("sudo cat") && !wall.detail("img").unwrap().contains("sudo cat"),
             "no guest check ran to explain"
         );
-        assert_eq!(
-            details_command("xcode-27.1"),
-            "sudo cat -v /var/db/faber-mac/state/verify-xcode-27.1-latest.log"
-        );
+        for record in [Some(record_for_tests(true)), None] {
+            assert_eq!(
+                details_command(record.as_ref(), "xcode-27.1"),
+                "sudo cat -v /var/db/faber-mac/state/verify-xcode-27.1-latest.log"
+            );
+        }
         assert_eq!(
             Summary::worst([Summary::Verified, Summary::Verifying]),
             Summary::Verifying

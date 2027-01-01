@@ -365,6 +365,9 @@ These do **not** count, and are never retried:
 - a runner that **exited cleanly** (`exited`), or failed in some way that was not
   faber's act (`failed`: a non-zero exit of its own, a setup failure before any job
   ran);
+- a **macOS VM job stopped at the critical disk floor** (also `failed`): a re-run
+  would write the same disk full again
+  ([ADR-0024](0024-a-full-disk-stops-admission-not-docker.md), amendment 2026-12-25);
 - an ending **more than 60 s after the job's `completed_at`** (`END_GRACE_MS`). An
   ending *before* `completed_at` is the common case: a runner killed at 10:00 is
   failed by GitHub's runner-lock expiry at 10:10. Exactly 60 s still counts; 61 s

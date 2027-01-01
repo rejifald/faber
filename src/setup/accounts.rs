@@ -16,8 +16,8 @@ use anyhow::{bail, Context, Result};
 use super::exe::Untrusted;
 use super::tools::{Cmd, Output, Runner, Tool};
 use crate::platform::layout::{
-    Os, SystemLayout, FABER_ACCOUNT, FABER_MAC_ACCOUNT, FABER_MAC_ID_RANGE, FABER_OPERATOR_GROUP,
-    FABER_VM_ACCOUNT,
+    Os, SystemLayout, FABER_ACCOUNT, FABER_ACCOUNTS, FABER_MAC_ACCOUNT, FABER_MAC_ID_RANGE,
+    FABER_OPERATOR_GROUP, FABER_VM_ACCOUNT,
 };
 use crate::platform::record::Account;
 
@@ -902,6 +902,10 @@ pub fn probe_groups_of(runner: &mut dyn Runner, user: &str) -> Vec<u32> {
 /// its own group, every group it belongs to, the operator group (whose members
 /// include `_faber`, and on Linux the daemon's primary group), and on Linux
 /// `docker` when `_faber` is in it.
+///
+/// `_faber_mac` (macOS, when it exists) counts in [`Self::untrusted`] only:
+/// its primary group is `staff`, which is not faber's, and the session
+/// sub-plan reads and removes the account itself.
 #[derive(Debug, Clone, Default)]
 pub struct FaberAccounts {
     pub untrusted: Untrusted,
@@ -909,11 +913,35 @@ pub struct FaberAccounts {
     pub groups: Vec<GroupInfo>,
 }
 
+/// The ids root must not trust because of `_faber_mac` (macOS): its uid and every
+/// group it is in, or nothing when there is no such account. A record that cannot be
+/// read whole, as setup leaves when it stops while making the account, counts as
+/// every uid setup could have given it, in `staff`, where setup puts it.
+pub fn probe_session_ids(os: Os, runner: &mut dyn Runner) -> Untrusted {
+    if os != Os::MacOs {
+        return Untrusted::default();
+    }
+    let (uids, gid) = match probe_user(os, runner, FABER_MAC_ACCOUNT) {
+        Ok(None) => return Untrusted::default(),
+        Ok(Some(user)) => (vec![user.uid], user.gid),
+        Err(_) => (FABER_MAC_ID_RANGE.collect(), super::session::STAFF_GID),
+    };
+    let mut gids = vec![gid];
+    gids.extend(probe_groups_of(runner, FABER_MAC_ACCOUNT));
+    Untrusted { uids, gids }
+}
+
 /// Read [`FaberAccounts`]: what `sudo faber uninstall` and `sudo faber
 /// upgrade-cli` judge the binary running as root against.
 pub fn probe_faber_accounts(os: Os, runner: &mut dyn Runner) -> Result<FaberAccounts> {
     let mut found = FaberAccounts::default();
-    for name in [FABER_ACCOUNT, FABER_VM_ACCOUNT] {
+    for name in FABER_ACCOUNTS {
+        if name == FABER_MAC_ACCOUNT {
+            let session = probe_session_ids(os, runner);
+            found.untrusted.uids.extend(session.uids);
+            found.untrusted.gids.extend(session.gids);
+            continue;
+        }
         if let Some(user) = probe_user(os, runner, name)? {
             found.untrusted.uids.push(user.uid);
             found.untrusted.gids.push(user.gid);
@@ -983,6 +1011,92 @@ mod tests {
         UsedIds {
             uids: uids.iter().copied().collect(),
             gids: gids.iter().copied().collect(),
+        }
+    }
+
+    /// A directory in which `_faber` and `_faber_vm` are 451 and 452, and
+    /// `_faber_mac`, when `session`, is 600 in `staff`: its whole record, or with
+    /// `half` the one setup leaves when it stops before the group is set.
+    fn three_accounts(session: bool, half: bool) -> FakeRunner {
+        let ok = |stdout: String| Output {
+            success: true,
+            code: Some(0),
+            stdout,
+            ..Output::default()
+        };
+        let absent = || Output {
+            success: false,
+            code: Some(56),
+            stderr: "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)".into(),
+            ..Output::default()
+        };
+        let mut fake = FakeRunner::default();
+        let mut answer = |cmd: Cmd, out: Output| fake.answers.push((cmd.display(), out));
+        let read_user = |name: &str| {
+            let mut args = vec![".".to_string(), "-read".into(), user_node(name)];
+            args.extend(
+                [
+                    "UniqueID",
+                    "PrimaryGroupID",
+                    "NFSHomeDirectory",
+                    "UserShell",
+                    "IsHidden",
+                    "Password",
+                    "AuthenticationAuthority",
+                ]
+                .map(String::from),
+            );
+            Cmd::new(Tool::Dscl, args)
+        };
+        for (name, uid, gid) in [
+            (FABER_ACCOUNT, 451, 451),
+            (FABER_VM_ACCOUNT, 452, 452),
+            (FABER_MAC_ACCOUNT, 600, 20),
+        ] {
+            let out = if name == FABER_MAC_ACCOUNT && !session {
+                absent()
+            } else if name == FABER_MAC_ACCOUNT && half {
+                ok(format!("UniqueID: {uid}\nPassword: *\n"))
+            } else {
+                ok(format!(
+                    "UniqueID: {uid}\nPrimaryGroupID: {gid}\nNFSHomeDirectory: /var/empty\n"
+                ))
+            };
+            answer(read_user(name), out);
+            answer(Cmd::new(Tool::Id, ["-G", name]), ok(format!("{gid} 12\n")));
+        }
+        for name in [FABER_ACCOUNT, FABER_VM_ACCOUNT, FABER_OPERATOR_GROUP] {
+            answer(
+                Cmd::new(
+                    Tool::Dscl,
+                    [
+                        ".".to_string(),
+                        "-read".into(),
+                        group_node(name),
+                        "PrimaryGroupID".into(),
+                        "GroupMembership".into(),
+                    ],
+                ),
+                absent(),
+            );
+        }
+        fake
+    }
+
+    /// Root distrusts the ids of every account in [`FABER_ACCOUNTS`]. The
+    /// session account is not one of the `users` uninstall deletes by that
+    /// list, and without it the answer is the two accounts'.
+    #[test]
+    fn every_faber_account_is_untrusted_for_root() {
+        for (session, half) in [(true, false), (true, true), (false, false)] {
+            let mut directory = three_accounts(session, half);
+            let found = probe_faber_accounts(Os::MacOs, &mut directory).expect("probed");
+            let uids = &found.untrusted.uids;
+            assert!(uids.contains(&451) && uids.contains(&452));
+            assert_eq!(uids.contains(&600), session);
+            assert_eq!(found.untrusted.gids.contains(&20), session);
+            let names: Vec<&str> = found.users.iter().map(|u| u.name.as_str()).collect();
+            assert_eq!(names, [FABER_ACCOUNT, FABER_VM_ACCOUNT]);
         }
     }
 

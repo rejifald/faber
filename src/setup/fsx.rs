@@ -495,7 +495,8 @@ impl Dir {
     /// Create the regular file `name` empty if it is missing, or take the one
     /// there if it is a regular file owned by one of `prior`, and set its owner
     /// and mode through its descriptor. A symlink or anything else in its place
-    /// is refused, as is a file some other account planted. Returns whether it
+    /// is refused, as is a file some other account planted, and a file with a
+    /// second name, which could be another account's file. Returns whether it
     /// was created.
     pub fn ensure_file(
         &self,
@@ -538,6 +539,9 @@ impl Dir {
         if !created && !prior.contains(&meta.uid()) {
             return Err(planted(&path, meta.uid(), "rm"));
         }
+        if !created {
+            one_name(&path, meta.nlink())?;
+        }
         if meta.uid() != owner.uid || meta.gid() != owner.gid {
             std::os::unix::fs::fchown(&file, Some(owner.uid), Some(owner.gid))?;
         }
@@ -550,8 +554,8 @@ impl Dir {
     /// [`Dir::ensure_file`] for a file setup never creates: give the regular
     /// file `name`, if it is there, `owner` and `mode` through its descriptor,
     /// taking it over only if one of `prior` owns it. A symlink or anything
-    /// else in its place is refused, as is a file some other account planted.
-    /// Returns whether it was there.
+    /// else in its place is refused, as is a file some other account planted
+    /// and a file with a second name. Returns whether it was there.
     pub fn fix_file(
         &self,
         name: &str,
@@ -585,6 +589,7 @@ impl Dir {
         if !prior.contains(&meta.uid()) {
             return Err(planted(&path, meta.uid(), "rm"));
         }
+        one_name(&path, meta.nlink())?;
         if meta.uid() != owner.uid || meta.gid() != owner.gid {
             std::os::unix::fs::fchown(&file, Some(owner.uid), Some(owner.gid))?;
         }
@@ -1219,6 +1224,22 @@ pub fn ensure_dir(
     Ok((dir, created))
 }
 
+/// Refuse to change the owner or mode of a file that was found in place and
+/// has a second name: the change would reach whatever else names it.
+fn one_name(path: &Path, nlink: u64) -> io::Result<()> {
+    if nlink == 1 {
+        return Ok(());
+    }
+    let shown = path.display();
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{shown} has {nlink} links: another name for it could be a file root owns. Remove \
+             this name (`sudo rm \"{shown}\"`) and re-run"
+        ),
+    ))
+}
+
 /// Why the file at `path` is not one root may append to on `owner`'s behalf:
 /// it must be a regular file, owned by `owner`, with exactly one link.
 pub fn append_problem(
@@ -1814,6 +1835,39 @@ pub(crate) mod tests {
             .ensure_file("stdout.log", owner, 0o640, &[0, uid])
             .unwrap_err();
         assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    /// A file with a second name keeps its owner and mode, whichever of the two
+    /// calls finds it, and the plan's probe says so before anything runs.
+    #[test]
+    fn a_file_with_a_second_name_is_not_taken_over() {
+        let s = Scratch::new("second-name");
+        let owner = me(&s);
+        let uid = owner.uid;
+        let d = s.dir();
+        std::fs::write(s.path("victim"), b"x").unwrap();
+        std::fs::set_permissions(s.path("victim"), Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(s.path("victim"), s.path("stdout.log")).unwrap();
+
+        for err in [
+            d.ensure_file("stdout.log", owner, 0o640, &[0, uid])
+                .unwrap_err(),
+            d.fix_file("stdout.log", owner, 0o640, &[0, uid])
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("2 links"), "{err}");
+        }
+        let meta = std::fs::metadata(s.path("victim")).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+
+        use crate::setup::plan::FileProbe;
+        let probed = crate::setup::probe::probe_file(&s.path("stdout.log"));
+        assert!(
+            matches!(&probed, FileProbe::NotRegular(why) if why.contains("2 links")),
+            "{probed:?}"
+        );
+        std::fs::remove_file(s.path("victim")).unwrap();
+        assert!(d.fix_file("stdout.log", owner, 0o640, &[0, uid]).unwrap());
     }
 
     /// The one move-aside helper: renames in place, and never overwrites an

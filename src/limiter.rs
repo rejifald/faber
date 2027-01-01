@@ -2488,6 +2488,18 @@ impl Limiter {
             .filter(|r| r.fresh_free_mib(now_ms).is_some())
     }
 
+    /// The host volume's own reading, while it is still evidence at `now_ms`: what
+    /// says whether macOS VM jobs bear on the critical floor (ADR-0024, amendment
+    /// 2026-12-25). Their clones are files on that volume, and never in the Linux
+    /// VM's disk, which [`Self::fresh_disk_reading`] may be reading.
+    pub fn fresh_host_reading(&self, now_ms: u64) -> Option<DiskReading> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .disk
+            .reading
+            .filter(|r| r.fresh_free_mib(now_ms).is_some())
+    }
+
     /// Whether the latest fresh reading has the Docker volume under the admission
     /// floor, counting nothing for ramping jobs — revival's question (ADR-0024 §2).
     /// A restart kills whatever was ramping, so nothing is held for it, and it
@@ -7093,6 +7105,10 @@ pub(crate) mod tests {
             (fresh.free_mib, fresh.volume),
             (1024, host::DiskVolume::LinuxVm)
         );
+        // The host volume's own reading stays apart: a macOS VM job is not in there.
+        let host = lim.fresh_host_reading(now_ms()).unwrap();
+        assert_eq!(host.free_mib, 200 * 1024);
+        assert_ne!(host.volume, host::DiskVolume::LinuxVm);
         // `/api/state` says which volume bound, and shows both.
         let view = lim.snapshot().disk;
         assert_eq!(view.volume, Some(host::DiskVolume::LinuxVm));

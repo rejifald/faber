@@ -25,6 +25,10 @@
 //!    built on the host lives in faber's own config — see `[needs.<tool>]` in
 //!    [`crate::config`], applied on the resolution path.
 //!
+//! One `faber.*` label is not about the image at all: `faber.run-<run id>`
+//! (ADR-0070) ties the runner to the job's own workflow run. [`run`] judges it,
+//! apart from the tools, for every backend.
+//!
 //! Failure here is **closed**, unlike ADR-0009's pool rule where every unknown
 //! fails open. The asymmetry is deliberate: an under-minted pool starves a job,
 //! which is bad, while an unvalidated label causes an unreviewed build on the
@@ -39,6 +43,76 @@ use crate::services::{ServicePlan, ServiceSpec, ServicesPolicy, POSTGRES};
 /// own routing labels. Namespaced so the two can never collide, and stable: once
 /// a repo's `runs-on` names it, renaming it breaks that repo's CI.
 pub const PREFIX: &str = "faber.";
+
+/// The run label without its id (ADR-0070 §1): `faber.run-<run id>` ties a job's
+/// runner to the job's own workflow run. It is no tool, so [`parse`] leaves it out
+/// and [`run`] alone judges it.
+const RUN: &str = "faber.run";
+
+/// The id text of a run label, empty when it has none (`faber.run`, `faber.run-`),
+/// or `None` for any other label. Ignores ASCII case, as GitHub matches labels.
+/// Everything under `faber.run-` counts, so a typo in the id is refused by
+/// [`run`] rather than read as a tool called `run-…`.
+fn run_id_text(label: &str) -> Option<&str> {
+    let (head, rest) = label.split_at_checked(RUN.len())?;
+    if !head.eq_ignore_ascii_case(RUN) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix('-')
+}
+
+/// Whether `label` is a run label, well formed or not (ADR-0070 §1).
+pub fn is_run_label(label: &str) -> bool {
+    run_id_text(label).is_some()
+}
+
+/// Judge the run label among `job_labels` for a job of run `run_id` (ADR-0070 §1).
+///
+/// [`Outcome::Satisfied`] carries the one label the runner must be registered
+/// with, in the job's spelling. GitHub then hands no other run's labelled job to
+/// that runner. The label asks nothing of the image, so this holds for every
+/// backend and with `[runner_image]` off.
+///
+/// The id must be `run_id` exactly as `${{ github.run_id }}` writes it. Anything
+/// else is refused with the label named: a runner carrying another run's label
+/// would serve that run, and one without the label could never take this job. So
+/// two different run labels are always refused, since one of them is wrong. Two
+/// spellings of the right one are the same label to GitHub, and the first is kept.
+pub fn run(job_labels: &[String], run_id: u64) -> Outcome {
+    let own = run_id.to_string();
+    let mut pin: Option<&String> = None;
+    for label in job_labels {
+        let Some(id) = run_id_text(label) else {
+            continue;
+        };
+        if id == own {
+            pin.get_or_insert(label);
+            continue;
+        }
+        let is_an_id = id.bytes().all(|b| b.is_ascii_digit())
+            && !id.starts_with('0')
+            && id.parse::<u64>().is_ok();
+        return Outcome::Refused {
+            reason: if is_an_id {
+                format!("`{label}` names another run: this job belongs to run {own}")
+            } else {
+                format!(
+                    "malformed run label `{label}`: expected `{RUN}-<run id>`, written \
+                     `{RUN}-${{{{ github.run_id }}}}` in runs-on"
+                )
+            },
+        };
+    }
+    match pin {
+        Some(label) => Outcome::Satisfied {
+            labels: vec![label.clone()],
+        },
+        None => Outcome::Unlabelled,
+    }
+}
 
 /// One `faber.<tool>` / `faber.<tool>-<version>` label, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,9 +150,13 @@ pub enum Outcome {
 /// it is returned with an empty tool so [`evaluate`] can refuse it. Dropping it
 /// would let a typo read as "no needs at all" and quietly provision a runner the
 /// job can never land on.
+///
+/// A run label (`faber.run-<run id>`, ADR-0070) is not a need and is left out,
+/// malformed or not: [`run`] judges it, and refuses the malformed ones.
 pub fn parse(job_labels: &[String]) -> Vec<Need> {
     job_labels
         .iter()
+        .filter(|l| !is_run_label(l))
         .filter_map(|l| l.strip_prefix(PREFIX).map(|rest| (l, rest)))
         .map(|(label, rest)| {
             // Split at the first `-` that begins a version, so a hyphenated tool
@@ -147,6 +225,8 @@ fn is_tool_name(t: &str) -> bool {
 /// when its tool is `postgres`, or `redis`, `mailpit` or a name in `policy` in
 /// the bare form ([`ServicesPolicy::is_service_label`]); any other, a versioned
 /// `faber.<service>-<v>` of a per-job name included, is a tool, as before.
+///
+/// A run label never reaches the tool rules either: [`parse`] leaves it out.
 pub fn evaluate(
     job_labels: &[String],
     serves: &BTreeSet<String>,
@@ -412,6 +492,156 @@ mod tests {
             Outcome::Satisfied {
                 labels: vec!["faber.playwright-1.61.1".to_string()]
             }
+        );
+    }
+
+    // --- the run label (ADR-0070) -------------------------------------------
+
+    const RUN_ID: u64 = 1234567;
+
+    fn pinned(label: &str) -> Outcome {
+        Outcome::Satisfied {
+            labels: vec![label.to_string()],
+        }
+    }
+
+    #[test]
+    fn a_jobs_own_run_label_is_accepted_verbatim_and_once() {
+        for (labels, want) in [
+            (vec!["faber", "faber.run-1234567"], "faber.run-1234567"),
+            // Compared ignoring ASCII case, kept as the job spells it.
+            (vec!["faber", "Faber.RUN-1234567"], "Faber.RUN-1234567"),
+            // The same label twice, or in two spellings, is one.
+            (
+                vec!["faber.run-1234567", "faber", "faber.run-1234567"],
+                "faber.run-1234567",
+            ),
+            (
+                vec!["FABER.run-1234567", "faber.run-1234567"],
+                "FABER.run-1234567",
+            ),
+        ] {
+            assert_eq!(run(&l(&labels), RUN_ID), pinned(want), "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_run_label_is_untouched_by_the_run_rule() {
+        for labels in [
+            vec![],
+            vec!["faber", "docker"],
+            // Other names that only begin like it stay what they were.
+            vec!["faber", "faber.runner", "faber.runner-1.2", "faber.rune"],
+            vec!["run", "run-1234567", "xfaber.run-1234567"],
+            // Shorter than the prefix, and a multi-byte character across its end.
+            vec!["faber.", "faber.ru\u{457}"],
+        ] {
+            assert_eq!(run(&l(&labels), RUN_ID), Outcome::Unlabelled, "{labels:?}");
+        }
+        assert_eq!(parse(&l(&["faber.runner-1.2"]))[0].tool, "runner");
+    }
+
+    #[test]
+    fn a_run_label_that_is_not_the_jobs_own_is_refused_by_name() {
+        let refused = |labels: &[&str]| match run(&l(labels), RUN_ID) {
+            Outcome::Refused { reason } => reason,
+            other => panic!("{labels:?}: {other:?}"),
+        };
+        for other in ["faber.run-7654321", "Faber.Run-7654321", "faber.run-1"] {
+            let reason = refused(&["faber", other]);
+            assert!(reason.contains(&format!("`{other}`")), "{reason}");
+            assert!(reason.contains("names another run"), "{reason}");
+            assert!(reason.contains("1234567"), "{reason}");
+        }
+        for bad in [
+            "faber.run",
+            "faber.run-",
+            "FABER.RUN",
+            "faber.run-12x",
+            "faber.run-1234567x",
+            "faber.run-01234567",
+            "faber.run-+1234567",
+            "faber.run--1234567",
+            "faber.run-1234567 ",
+            "faber.run-1234567.0",
+            "faber.run-0",
+            "faber.run-18446744073709551616",
+            "faber.run-\u{0661}",
+            "faber.run-time",
+        ] {
+            let reason = refused(&["faber", bad]);
+            assert!(reason.contains(&format!("`{bad}`")), "{reason}");
+            assert!(reason.contains("malformed"), "{bad}: {reason}");
+            assert!(
+                reason.contains("`faber.run-${{ github.run_id }}`"),
+                "{reason}"
+            );
+        }
+        // Two different run labels, whichever comes first: the wrong one is named.
+        for two in [
+            ["faber.run-1234567", "faber.run-7654321"],
+            ["faber.run-7654321", "faber.run-1234567"],
+        ] {
+            assert!(refused(&two).contains("`faber.run-7654321`"));
+        }
+        assert!(refused(&["faber.run-1234567", "faber.run"]).contains("`faber.run`"));
+    }
+
+    /// The run label is never a tool, whatever its case or form, so it is not
+    /// refused for an image that serves nothing known, nor echoed back as a need.
+    #[test]
+    fn the_tool_rules_never_see_a_run_label() {
+        for label in [
+            "faber.run-1234567",
+            "Faber.Run-1234567",
+            "faber.run",
+            "faber.run-",
+            "faber.run-time",
+        ] {
+            let job = l(&["faber", "docker", label]);
+            assert!(parse(&job).is_empty(), "{label}");
+            for s in [serves(&[]), serves(&["1.61.1"]), serves(&["1234567"])] {
+                assert_eq!(evaluate(&job, &s), Outcome::Unlabelled, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_label_a_tool_and_a_service_are_each_judged_by_their_own_rule() {
+        let good = l(&[
+            "faber",
+            "faber.run-1234567",
+            "faber.playwright-1.61.1",
+            "faber.postgres-16",
+        ]);
+        let s = serves(&["1.61.1"]);
+        assert_eq!(run(&good, RUN_ID), pinned("faber.run-1234567"));
+        assert_eq!(
+            super::evaluate(&good, &s, &full()),
+            pinned("faber.playwright-1.61.1")
+        );
+        assert_eq!(
+            shape(&services(&good, &full())),
+            Some(vec!["postgres-16".to_string()])
+        );
+
+        // One refused leaves the others' answers alone.
+        let bad = l(&[
+            "faber",
+            "faber.run-1234567",
+            "faber.playwright-9.9.9",
+            "faber.postgres-9",
+        ]);
+        assert_eq!(run(&bad, RUN_ID), pinned("faber.run-1234567"));
+        assert!(matches!(
+            super::evaluate(&bad, &s, &full()),
+            Outcome::Refused { .. }
+        ));
+        assert_eq!(shape(&services(&bad, &full())), None);
+        assert!(matches!(run(&good, 1), Outcome::Refused { .. }));
+        assert_eq!(
+            super::evaluate(&good, &s, &full()),
+            pinned("faber.playwright-1.61.1")
         );
     }
 

@@ -16,7 +16,7 @@
 //! *old* bundle, so the code that decides a rollback is the code that was already
 //! known to work.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -148,10 +148,19 @@ pub fn human_secs(s: u64) -> String {
 pub struct DaemonFacts {
     /// The daemon's running version, e.g. `0.4.1+gabc1234`.
     pub current: String,
+    /// The release the daemon is waiting on, before it installs it.
+    pub available: Option<String>,
     /// Set for one boot after the daemon rolled an update back.
     pub rolled_back_from: Option<String>,
     /// The boot self-check's version and status (`verified`, `pending`, ...).
     pub self_check: Option<(String, String)>,
+}
+
+/// A version the daemon reported, as the `X.Y.Z` a tag or URL is built from: only
+/// parsed numbers ever leave this function, never the daemon's own text.
+fn plain_version(reported: &str) -> Option<String> {
+    let (major, minor, patch) = parse_version(reported)?;
+    Some(format!("{major}.{minor}.{patch}"))
 }
 
 /// The version the app should move to, if the daemon says one is installed.
@@ -174,11 +183,10 @@ pub fn target_version(d: &DaemonFacts) -> Option<String> {
     if sc_status != "verified" {
         return None;
     }
-    let cur = parse_version(&d.current)?;
-    if parse_version(sc_version)? != cur {
+    if parse_version(sc_version)? != parse_version(&d.current)? {
         return None;
     }
-    Some(format!("{}.{}.{}", cur.0, cur.1, cur.2))
+    plain_version(&d.current)
 }
 
 /// A release held back until `until_ms`, with the reason the popover shows.
@@ -230,17 +238,32 @@ pub fn plan(
     Plan::Attempt(target.to_string())
 }
 
-/// `Ok` once a release is at least `floor_secs` old, else the seconds left. The
-/// app keeps no clock of its own (ADR-0034 rejects a second one): GitHub's
-/// `published_at` is the start, so a daemon reporting a release it never
-/// installed cannot pull the app onto one that has not matured.
-pub fn maturity(published_ms: u64, floor_secs: u64, now_ms: u64) -> Result<(), u64> {
-    let ready = published_ms.saturating_add(floor_secs.saturating_mul(1000));
+/// `Ok` once a release has waited `floor_secs`, else the seconds left. The wait
+/// starts at the later of GitHub's `published_at` and the app's own first sight of
+/// the release as published ([`FirstSeen`]; ADR-0034, amended 2026-12-26). So a
+/// daemon reporting a release it never installed cannot pull the app onto one that
+/// has not matured, and a release that sat out the wait as a pre-release is timed
+/// from when it became visible.
+pub fn maturity(
+    published_ms: u64,
+    first_seen_ms: u64,
+    floor_secs: u64,
+    now_ms: u64,
+) -> Result<(), u64> {
+    let ready = published_ms
+        .max(first_seen_ms)
+        .saturating_add(floor_secs.saturating_mul(1000));
     if now_ms >= ready {
         Ok(())
     } else {
         Err((ready - now_ms).div_ceil(1000))
     }
+}
+
+/// Whether GitHub serves `tag` as a published release: not a draft, and not a
+/// pre-release. `served` is `None` when it serves nothing under that tag.
+fn is_published(served: Option<&Release>, tag: &str) -> bool {
+    served.is_some_and(|r| r.tag_name == tag && !r.draft && !r.prerelease)
 }
 
 /// Whether the swap may run now: the popover is closed and has been for the idle
@@ -414,6 +437,93 @@ pub fn record_rollback(state_dir: &Path, version: &str, reason: &str) -> std::io
     write_json_atomic(&path, &f)
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FirstSeenFile {
+    /// `X.Y.Z` → when the app first saw it published (ms since the epoch).
+    #[serde(default)]
+    versions: BTreeMap<String, u64>,
+}
+
+/// When this app first saw each release above it as published, the other half of
+/// its maturity clock beside `published_at` (ADR-0034, amended 2026-12-26).
+///
+/// The daemon only says which release to look at. What starts a clock is GitHub's
+/// own answer to the app, passed to [`FirstSeen::note`]. The records live in a file
+/// of their own beside `prefs.json`, which [`save_floor`] rewrites whole; faber's
+/// accounts can write neither.
+#[derive(Debug)]
+pub struct FirstSeen {
+    path: PathBuf,
+    file: FirstSeenFile,
+    /// No release is asked about for the record before this time.
+    ask_again_ms: u64,
+}
+
+impl FirstSeen {
+    /// Read the records, without those for versions `app_version` has reached. A
+    /// missing or unreadable file reads as empty, so every wait starts again.
+    pub fn load(state_dir: &Path, app_version: &str) -> FirstSeen {
+        let path = state_dir.join("first_seen.json");
+        let mut file: FirstSeenFile = read_json(&path).unwrap_or_default();
+        file.versions.retain(|v, _| is_newer(v, app_version));
+        FirstSeen {
+            path,
+            file,
+            ask_again_ms: 0,
+        }
+    }
+
+    /// The version to ask GitHub about for the record, given what the daemon calls
+    /// `available`. `None` when that is no version above the app, is recorded
+    /// already, or a failure is still held. One hold covers every version, so a
+    /// daemon that keeps naming new ones cannot make the app poll GitHub.
+    pub fn due(&self, available: Option<&str>, app_version: &str, now_ms: u64) -> Option<String> {
+        let version = plain_version(available?)?;
+        (is_newer(&version, app_version)
+            && !self.file.versions.contains_key(&version)
+            && now_ms >= self.ask_again_ms)
+            .then_some(version)
+    }
+
+    /// Take GitHub's answer about `version` and return when the app first saw it
+    /// published, recording `now_ms` if that is now. A release GitHub does not serve
+    /// as published loses its record, so it starts a new wait if it returns.
+    ///
+    /// A recorded release is not asked about again until it is fetched to be staged
+    /// ([`FirstSeen::due`]), so one withdrawn and published again before that keeps
+    /// its record (ADR-0034).
+    pub fn note(&mut self, version: &str, served: Option<&Release>, now_ms: u64) -> Option<u64> {
+        if !is_published(served, &format!("v{version}")) {
+            self.hold_off(now_ms);
+            if self.file.versions.remove(version).is_some() {
+                self.save();
+            }
+            return None;
+        }
+        let recorded = self.file.versions.get(version).copied();
+        // A time in the future (clock skew, a hand edit) would stall the wait.
+        let first = recorded.map_or(now_ms, |at| at.min(now_ms));
+        if recorded != Some(first) {
+            self.file.versions.insert(version.to_string(), first);
+            self.save();
+        }
+        Some(first)
+    }
+
+    /// Ask GitHub nothing more for the record for [`HOLD_SECS`].
+    pub fn hold_off(&mut self, now_ms: u64) {
+        self.ask_again_ms = now_ms.saturating_add(HOLD_SECS * 1000);
+    }
+
+    /// A failed write costs only the restart: the record stays in memory, and a
+    /// restarted app waits from its next sight.
+    fn save(&self) {
+        if let Err(e) = write_json_atomic(&self.path, &self.file) {
+            eprintln!("faber: cannot save when releases were first seen: {e}");
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SwappedFile {
     from: String,
@@ -566,6 +676,23 @@ fn lower_sha(s: &str) -> bool {
 }
 
 impl Net {
+    /// Releases of the repository the compiled-in policy trusts, and no other.
+    fn new(client: &reqwest::Client) -> Result<Net, Failure> {
+        let repo = policy_repo(active_policy().signer_workflow)
+            .ok_or_else(|| Failure::Refused("the compiled-in policy names no repository".into()))?;
+        Ok(Net {
+            client: client.clone(),
+            repo,
+        })
+    }
+
+    /// What GitHub serves under `tag`, `None` for nothing. `tag` is built from a
+    /// parsed version, so it is digits and dots.
+    async fn release(&self, tag: &str) -> Result<Option<Release>, Failure> {
+        self.get_json(&format!("repos/{}/releases/tags/{tag}", self.repo))
+            .await
+    }
+
     async fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
@@ -691,6 +818,22 @@ pub struct Staged {
     pub version: String,
 }
 
+/// Ask GitHub, once, whether `version` is published, and record the first sight of
+/// it. A failure shows nowhere: the app has nothing to install yet, and [`stage`]
+/// reports whatever still fails once it does.
+async fn look_at(client: &reqwest::Client, version: &str, first_seen: &mut FirstSeen) {
+    let served = match Net::new(client) {
+        Ok(net) => net.release(&format!("v{version}")).await,
+        Err(e) => Err(e),
+    };
+    match served {
+        Ok(release) => {
+            first_seen.note(version, release.as_ref(), now_ms());
+        }
+        Err(_) => first_seen.hold_off(now_ms()),
+    }
+}
+
 /// Fetch `version`'s release, hold it to ADR-0031's whole check, and stage the
 /// bundle as `layout.staged`. Every check is `faber-release`'s; the steps here
 /// are the order they run in and the plumbing around them.
@@ -698,33 +841,26 @@ async fn stage(
     client: &reqwest::Client,
     version: &str,
     floor_secs: u64,
+    first_seen: &mut FirstSeen,
     layout: &Layout,
     state_dir: &Path,
 ) -> Result<Staged, Failure> {
     let tag = format!("v{version}");
     let policy = active_policy();
-    let repo = policy_repo(policy.signer_workflow)
-        .ok_or_else(|| Failure::Refused("the compiled-in policy names no repository".into()))?;
-    let net = Net {
-        client: client.clone(),
-        repo: repo.clone(),
-    };
+    let net = Net::new(client)?;
 
-    let release: Release = net
-        .get_json(&format!("repos/{repo}/releases/tags/{tag}"))
-        .await?
-        .ok_or_else(|| Failure::Refused(format!("release {tag} does not exist")))?;
-    if release.tag_name != tag || release.draft || release.prerelease {
-        return Err(Failure::Refused(format!(
-            "{tag} is not a published release"
-        )));
-    }
+    let served = net.release(&tag).await?;
+    // Also the first sight of a release the daemon installed before the app saw it.
+    let seen = first_seen.note(version, served.as_ref(), now_ms());
+    let release =
+        served.ok_or_else(|| Failure::Refused(format!("release {tag} does not exist")))?;
+    let seen = seen.ok_or_else(|| Failure::Refused(format!("{tag} is not a published release")))?;
     let published = release
         .published_at
         .as_deref()
         .and_then(parse_rfc3339_ms)
         .ok_or_else(|| Failure::Refused(format!("release {tag} has no usable published_at")))?;
-    maturity(published, floor_secs, now_ms()).map_err(Failure::Immature)?;
+    maturity(published, seen, floor_secs, now_ms()).map_err(Failure::Immature)?;
 
     let app_name = format!("faber-app-{TARGET}.tar.gz");
     let sums_asset = find(&release, "SHA256SUMS")?;
@@ -854,6 +990,7 @@ pub async fn run(
     let mut staged: Option<Staged> = None;
     let mut daemon_maturity: Option<u64> = None;
     let mut maturity_read_ms = 0u64;
+    let mut first_seen = FirstSeen::load(&state_dir, app_version);
 
     loop {
         tokio::time::sleep(TICK).await;
@@ -880,7 +1017,11 @@ pub async fn run(
             continue;
         };
 
-        let target = host.daemon_facts().and_then(|d| target_version(&d));
+        let facts = host.daemon_facts().unwrap_or_default();
+        if let Some(v) = first_seen.due(facts.available.as_deref(), app_version, now) {
+            look_at(&net, &v, &mut first_seen).await;
+        }
+        let target = target_version(&facts);
         let rolled_back = load_rolled_back(&state_dir);
         match plan(
             target.as_deref(),
@@ -907,7 +1048,7 @@ pub async fn run(
                     view.version = Some(v.clone());
                     view.status = "checking".into();
                     host.publish(view.clone());
-                    match stage(&net, &v, floor, layout, &state_dir).await {
+                    match stage(&net, &v, floor, &mut first_seen, layout, &state_dir).await {
                         Ok(s) => staged = Some(s),
                         Err(Failure::Immature(secs)) => {
                             hold = Some(Hold {
@@ -1107,6 +1248,7 @@ mod tests {
     fn facts(current: &str, sc: Option<(&str, &str)>) -> DaemonFacts {
         DaemonFacts {
             current: current.into(),
+            available: None,
             rolled_back_from: None,
             self_check: sc.map(|(v, s)| (v.into(), s.into())),
         }
@@ -1200,11 +1342,144 @@ mod tests {
     fn a_release_younger_than_the_floor_does_not_move_the_app() {
         let day = DEFAULT_MATURITY_SECS * 1000;
         assert_eq!(
-            maturity(1_000, DEFAULT_MATURITY_SECS, 1_000 + day - 1),
+            maturity(1_000, 1_000, DEFAULT_MATURITY_SECS, 1_000 + day - 1),
             Err(1)
         );
-        assert_eq!(maturity(1_000, DEFAULT_MATURITY_SECS, 1_000 + day), Ok(()));
-        assert_eq!(maturity(0, 3600, 1_800_000), Err(1800));
+        assert_eq!(
+            maturity(1_000, 1_000, DEFAULT_MATURITY_SECS, 1_000 + day),
+            Ok(())
+        );
+        assert_eq!(maturity(0, 0, 3600, 1_800_000), Err(1800));
+    }
+
+    #[test]
+    fn the_wait_starts_at_the_later_of_publication_and_first_sight() {
+        let (floor, hour) = (3600, 3_600_000);
+        // Published long ago and first seen now: the whole floor is left.
+        let now = 1_000 * hour;
+        assert_eq!(maturity(hour, now, floor, now), Err(floor));
+        assert_eq!(maturity(hour, now, floor, now + hour), Ok(()));
+        // First seen before it was published: from the publication.
+        assert_eq!(maturity(now, hour, floor, now + hour - 1), Err(1));
+        assert_eq!(maturity(now, hour, floor, now + hour), Ok(()));
+    }
+
+    // --- first sight ---
+
+    const HOLD_MS: u64 = HOLD_SECS * 1000;
+
+    fn release(tag: &str) -> Release {
+        Release {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some("1970-01-01T00:00:00Z".into()),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_release_github_serves_as_published_starts_the_clock() {
+        let mut seen = FirstSeen::load(&tempdir("sight"), "0.4.0");
+        let draft = Release {
+            draft: true,
+            ..release("v0.4.1")
+        };
+        let prerelease = Release {
+            prerelease: true,
+            ..release("v0.4.1")
+        };
+        let other = release("v0.4.2");
+        for served in [None, Some(&draft), Some(&prerelease), Some(&other)] {
+            assert_eq!(seen.note("0.4.1", served, 1_000), None, "{served:?}");
+        }
+        // Visible at last: the clock starts now, and stays there.
+        let published = release("v0.4.1");
+        assert_eq!(seen.note("0.4.1", Some(&published), 5_000), Some(5_000));
+        assert_eq!(seen.note("0.4.1", Some(&published), 9_000), Some(5_000));
+    }
+
+    #[test]
+    fn the_daemons_available_is_asked_about_only_as_a_newer_plain_version() {
+        let seen = FirstSeen::load(&tempdir("due"), "0.4.0");
+        let due = |available| seen.due(available, "0.4.0", 0);
+        assert_eq!(due(Some("0.4.1")).as_deref(), Some("0.4.1"));
+        assert_eq!(due(Some("v0.4.1+../../x?y")).as_deref(), Some("0.4.1"));
+        for ignored in ["", "junk", "0.4", "0.4.1/../x", "0.4.0", "0.3.9"] {
+            assert_eq!(due(Some(ignored)), None, "{ignored}");
+        }
+        assert_eq!(due(None), None);
+    }
+
+    #[test]
+    fn github_is_asked_once_per_release_and_not_again_soon_after_a_failure() {
+        let mut seen = FirstSeen::load(&tempdir("once"), "0.4.0");
+        let due = |seen: &FirstSeen, v, now| seen.due(Some(v), "0.4.0", now).is_some();
+
+        // GitHub could not answer.
+        seen.hold_off(0);
+        assert!(!due(&seen, "0.4.1", HOLD_MS - 1));
+        assert!(!due(&seen, "0.4.2", HOLD_MS - 1), "one hold for them all");
+        assert!(due(&seen, "0.4.1", HOLD_MS));
+
+        // It answered that nothing is published there: a failure too.
+        seen.note("0.4.1", None, HOLD_MS);
+        assert!(!due(&seen, "0.4.1", 2 * HOLD_MS - 1));
+        assert!(due(&seen, "0.4.1", 2 * HOLD_MS));
+
+        // Recorded: never again, while another release still gets its own.
+        seen.note("0.4.1", Some(&release("v0.4.1")), 2 * HOLD_MS);
+        assert!(!due(&seen, "0.4.1", u64::MAX));
+        assert!(due(&seen, "0.4.2", 2 * HOLD_MS));
+    }
+
+    #[test]
+    fn first_sight_survives_a_restart_and_a_saved_floor() {
+        let dir = tempdir("restart");
+        let published = release("v0.4.1");
+        FirstSeen::load(&dir, "0.4.0").note("0.4.1", Some(&published), 1_000);
+        save_floor(&dir, 7200).unwrap();
+        let mut seen = FirstSeen::load(&dir, "0.4.0");
+        assert_eq!(seen.due(Some("0.4.1"), "0.4.0", 9_000), None);
+        assert_eq!(seen.note("0.4.1", Some(&published), 9_000), Some(1_000));
+        assert_eq!(load_prefs(&dir).floor_secs(), 7200);
+    }
+
+    #[test]
+    fn a_future_first_sight_is_clamped_and_an_unreadable_file_means_now() {
+        let dir = tempdir("clamp");
+        let published = release("v0.4.1");
+        FirstSeen::load(&dir, "0.4.0").note("0.4.1", Some(&published), 9_000);
+        let note = |now| FirstSeen::load(&dir, "0.4.0").note("0.4.1", Some(&published), now);
+        assert_eq!(note(2_000), Some(2_000));
+        assert_eq!(note(3_000), Some(2_000), "the clamped time is kept");
+        std::fs::write(dir.join("first_seen.json"), "not json").unwrap();
+        assert_eq!(note(4_000), Some(4_000));
+    }
+
+    #[test]
+    fn a_withdrawn_release_loses_its_record_and_waits_again_when_it_returns() {
+        let dir = tempdir("withdrawn");
+        let published = release("v0.4.1");
+        let mut seen = FirstSeen::load(&dir, "0.4.0");
+        seen.note("0.4.1", Some(&published), 1_000);
+        assert_eq!(seen.note("0.4.1", None, 2_000), None);
+        let mut seen = FirstSeen::load(&dir, "0.4.0");
+        assert_eq!(seen.note("0.4.1", Some(&published), 3_000), Some(3_000));
+    }
+
+    #[test]
+    fn records_the_app_has_reached_are_dropped() {
+        let dir = tempdir("reached");
+        let mut seen = FirstSeen::load(&dir, "0.4.0");
+        for v in ["0.4.1", "0.4.2", "0.4.3"] {
+            seen.note(v, Some(&release(&format!("v{v}"))), 1_000);
+        }
+        let mut seen = FirstSeen::load(&dir, "0.4.2");
+        assert_eq!(seen.file.versions.keys().collect::<Vec<_>>(), ["0.4.3"]);
+        seen.note("0.4.4", Some(&release("v0.4.4")), 2_000);
+        let kept: FirstSeenFile = read_json(&dir.join("first_seen.json")).unwrap();
+        assert_eq!(kept.versions.keys().collect::<Vec<_>>(), ["0.4.3", "0.4.4"]);
     }
 
     #[test]

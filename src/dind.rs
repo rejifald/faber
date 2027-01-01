@@ -24,6 +24,14 @@
 //! top of the grant, so no label, on any profile, can produce a daemon the
 //! profile did not already allow.
 //!
+//! **The operator's list narrows too.** `[host] dind_repos`
+//! ([`crate::config::HostPolicy::allows_dind`]) names the repositories whose jobs
+//! may have a daemon, because a dind job is root on the one Docker engine every
+//! repository's jobs share. Absent, every repository may, as before the key
+//! existed. Set, a job of any other repository gets none, whatever its profile
+//! grants: refused when the label rule is on and it asked, started without one
+//! otherwise. Like the label, the list never grants what a profile denies.
+//!
 //! **Only `dind` is checked here.** The `faber` half of `[faber, dind]` is
 //! settled before this runs: a job reaches a profile only through
 //! [`crate::backend::match_profile`], whose labels it must cover. What is left
@@ -50,10 +58,12 @@ pub enum Decision {
     /// is on.
     Provide,
     /// No daemon: with the rule on, the job did not ask, whatever the profile
-    /// grants; with it off, the profile denies one.
+    /// grants; with it off, the profile denies one or the repository is not on
+    /// `[host] dind_repos`.
     Withhold,
-    /// The job asked on a profile that denies a daemon. Nothing it could land on
-    /// here would serve it, so no runner is minted.
+    /// The job asked on a profile that denies a daemon, or its repository is not
+    /// on `[host] dind_repos`. Nothing it could land on here would serve it, so no
+    /// runner is minted.
     Refuse { reason: String },
 }
 
@@ -72,14 +82,31 @@ impl Decision {
 /// read: the grant alone decides, [`Decision::Provide`] or
 /// [`Decision::Withhold`], never a refusal — the behaviour before the rule.
 ///
+/// `repo_allowed` is `[host] dind_repos`'s answer for the job's repository
+/// ([`crate::config::HostPolicy::allows_dind`]). `false` never provides.
+///
 /// The label match is ASCII case-insensitive and exact: GitHub matches `runs-on`
 /// labels without regard to case, so `DinD` asks; `dind2` or `no-dind` do not.
 pub fn decide(
     job_labels: &[String],
     grant: DindGrant,
     requires_label: bool,
+    repo_allowed: bool,
     profile_name: &str,
 ) -> Decision {
+    let asks = job_labels.iter().any(|l| l.eq_ignore_ascii_case(LABEL));
+    if !repo_allowed {
+        return if requires_label && asks {
+            Decision::Refuse {
+                reason: format!(
+                    "the job's runs-on includes `{LABEL}`, but its repository is not on \
+                     `[host] dind_repos`, the list of those that may have a Docker daemon"
+                ),
+            }
+        } else {
+            Decision::Withhold
+        };
+    }
     if !requires_label {
         return if grant.granted() {
             Decision::Provide
@@ -87,7 +114,6 @@ pub fn decide(
             Decision::Withhold
         };
     }
-    let asks = job_labels.iter().any(|l| l.eq_ignore_ascii_case(LABEL));
     if !asks {
         return Decision::Withhold;
     }
@@ -143,7 +169,7 @@ mod tests {
             (&["faber", " dind"], Granted, false, false),
         ];
         for (l, grant, provides, refused) in cases {
-            let d = decide(&labels(l), *grant, true, "p");
+            let d = decide(&labels(l), *grant, true, true, "p");
             assert_eq!(d.provides(), *provides, "{l:?} × {grant:?} → {d:?}");
             assert_eq!(
                 matches!(d, Decision::Refuse { .. }),
@@ -176,7 +202,7 @@ mod tests {
                 (Denied, Decision::Withhold),
             ] {
                 assert_eq!(
-                    decide(&labels(l), grant, false, "p"),
+                    decide(&labels(l), grant, false, true, "p"),
                     want,
                     "{l:?} × {grant:?}"
                 );
@@ -185,9 +211,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_repository_never_gets_a_daemon() {
+        // `[host] dind_repos`: whatever the grant and the labels. Refused only
+        // when the label rule is on and the job asks.
+        use DindGrant::*;
+        for grant in [Granted, Unstated, Denied] {
+            for (l, asks) in [
+                (&["faber"][..], false),
+                (&["faber", "dind"][..], true),
+                (&["faber", "DinD"][..], true),
+                (&["faber", "no-dind"][..], false),
+            ] {
+                for rule in [true, false] {
+                    let d = decide(&labels(l), grant, rule, false, "p");
+                    let what = format!("{l:?} × {grant:?} × rule {rule} → {d:?}");
+                    match d {
+                        Decision::Provide => panic!("{what}"),
+                        Decision::Withhold => assert!(!(rule && asks), "{what}"),
+                        Decision::Refuse { reason } => {
+                            assert!(rule && asks, "{what}");
+                            assert!(reason.contains("[host] dind_repos"), "{reason}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_refusal_names_the_profile_and_the_setting() {
         let Decision::Refuse { reason } =
-            decide(&labels(&["dind"]), DindGrant::Denied, true, "linux")
+            decide(&labels(&["dind"]), DindGrant::Denied, true, true, "linux")
         else {
             panic!("expected a refusal");
         };

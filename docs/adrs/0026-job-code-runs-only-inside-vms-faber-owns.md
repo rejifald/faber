@@ -178,6 +178,49 @@ framework.
 
     New VMs start on the new launcher at once. Running ones finish on the old
     one.
+
+    *Amended 2026-12-28* ([#263](https://github.com/rejifald/faber/issues/263)).
+    Step 3 also runs at a boot that is not on probation. A rollback puts files
+    back and stops no process, so a supervisor that launchd started while the
+    update was on probation keeps running the update's launcher, and faber
+    refuses to start a VM through it. So such a boot checks each supervisor once,
+    `_faber_vm`'s and the session account's (ADR-0051):
+    - It answers with another version or another protocol, and the launcher on
+      disk reports exactly the daemon's build: faber asks it to exit, once, as in
+      step 3.
+    - The launcher on disk is another build, is missing or cannot run: faber
+      sends nothing, because launchd would start the same wrong binary, and shows
+      why.
+    - The versions agree, or no supervisor answers: faber does nothing.
+
+    A restart that fails is shown, is not tried again until the next boot, and
+    arms no rollback. A boot on probation still asks nothing until probation has
+    settled.
+
+    *Amended 2026-12-28* (follow-up to
+    [#265](https://github.com/rejifald/faber/pull/265)). Three points of the
+    check above:
+    - **It waits for a definite answer.** On a host busy booting, a supervisor
+      may not finish the handshake in time, and the session account may not have
+      been looked up yet. faber then repeats the check, only ever the `hello`,
+      every 30 s for up to 20 rounds, and logs a check it gave up on. A supervisor
+      that answers is definite, and so is a socket that is absent, refuses, belongs
+      to another account or breaks the protocol. The session's supervisor is sent
+      nothing at all until its account is found to be the recorded one. On a host
+      with no `macos-vm` profile nothing looks that account up, so it is not
+      checked. Nothing waits for the check, and each supervisor still gets at most
+      one `exit` per boot.
+    - **The launcher must pass step 2's whole check,** `--version` and `validate`,
+      not only the version. `validate --wall-only` builds a configuration over a
+      throwaway bundle and holds it to the wall. It boots nothing, creates no
+      network and takes no VM's lock, and step 2 already runs it beside the VMs an
+      update left running. A failure, or a check that cannot be made, sends no
+      `exit`, is shown, and arms no rollback.
+    - **Step 4 now also runs backwards.** After a rollback the supervisor that
+      adopts is older than the one that started the VMs. It adopts them only if it
+      can read their claim markers and speak their child protocol; the versioning
+      rule in `docs/vm-supervisor-protocol.md` therefore covers this direction
+      too. Either way no VM is stopped.
 - **Why Swift.** The framework's API is Swift and Objective-C first, and the
   helper must be a separate process under its own account in any case.
 - **It ships as a release asset,** built, attested and verified like every
@@ -192,7 +235,13 @@ framework.
     directory, which `_faber_vm` cannot enter (ADR-0025, amended 2026-10-18).
   - The golden image belongs to root.
   - `_faber_vm` can read both and write neither, so a VM escape, which lands in
-    `_faber_vm`, cannot alter them.
+    `_faber_vm`, cannot alter them once they are installed.
+  - *Amended 2026-12-25:* a golden image is not covered while it is being built.
+    `sudo faber golden build` runs its VM as `_faber_vm`, in a bundle that account
+    owns, and root installs the result. Code already running as `_faber_vm` during
+    a build could change what later macOS jobs start from. See
+    [ADR-0049](0049-faber-builds-the-golden-image-and-runs-only-a-verified-one.md)
+    §2, *What the build trusts*.
 
 **The wall is built in, not configured.** The launcher builds exactly these
 devices and refuses to start a VM with any other:
@@ -352,7 +401,11 @@ never define one (ADR-0025).
 - **A destination is a CIDR with a port and protocol, never a hostname.** pf
   matches addresses, and a name that resolves somewhere else tomorrow would
   quietly widen the wall. A tailnet host is granted by its `100.x` address.
-- **A grant names a profile,** and only that profile's jobs get it.
+- **A grant names a profile, and reaches every VM of that profile's kind.** *Corrected
+  2026-12-25;* this said that only the named profile's jobs get it. Every macOS VM slot
+  can run every `macos-vm` profile, and all Docker jobs share one VM, so a grant to one
+  profile opens the destination to all profiles of its kind. `sudo faber grant add`
+  names the others it reaches.
   `config.toml` may drop a profile's grant, but never add one.
 - **The same file holds `[dns] resolvers`,** the one place the default pair can
   be changed.
@@ -361,8 +414,9 @@ never define one (ADR-0025).
   jobs reach today, so it relies on the hard-cut exception that ADR-0027 records:
   every host is upgraded by hand. ADR-0013's shape, in which an absent key
   grants, does not apply here.
-- **For macOS jobs, a grant can follow a profile,** since each macOS VM has its
-  own address.
+- **For macOS jobs, a grant could follow a profile,** since each macOS VM has its
+  own address. It does not today: that takes slots set aside per profile, and there
+  are two at most. *(Corrected 2026-12-25.)*
 - **For Docker jobs, it covers the whole Linux VM,** because pf sees a single
   address for all of them.
 

@@ -10,6 +10,15 @@ owner: rejifald
 
 ## Status
 
+**Amended 2026-12-25.** An entry's own owner cannot make it look used, and a cache
+volume whose entries faber repeatedly cannot list or measure is removed whole when it
+breaks its size limit or the disk floor. See the addendum at the end.
+
+**Amended 2026-12-25.** macOS VM jobs write to the Mac's volume too, so the critical
+floor of ADR-0032 §2 weighs them when that volume is the one short: the newest job
+of either kind is acted on, and a macOS VM job is stopped. See the amendment at the
+end.
+
 **Amended 2026-10-29 by
 [ADR-0055](0055-a-cache-volume-is-bounded-by-size-and-age.md).** §4's age limit
 gains a size limit beside it, and an absent key no longer means faber never
@@ -285,3 +294,111 @@ What changes:
   the floor clears the fault, as before.
 
 No new key. A host whose reclamation really frees room is unchanged.
+
+## Amendment (2026-12-25): the critical floor reaches macOS VM jobs
+
+**The problem.** A macOS VM job is charged 10 GiB when it is admitted, and its clone
+then grows by whatever the job writes, up to the image's virtual size. Its clone is
+a file on the Mac's volume. The critical floor
+([ADR-0032](0032-the-disk-gate-charges-the-job-it-admits.md) §2) is what catches a
+job that outgrows its charge, and it weighed Docker jobs only. So a macOS job could
+fill the volume while Docker jobs were frozen for it.
+
+**The decision.**
+
+- **The newest job of either kind.** While the Mac's volume has less than 3 GiB
+  free, faber acts on the most recently admitted job, Docker or macOS VM. A Docker
+  job is frozen as before, and none is exempt, since it can be the cause. A macOS VM
+  job is stopped. The two-frozen limit counts Docker jobs only, so an older macOS
+  job is still reached once two are frozen.
+- **Only for the Mac's volume.** Its own reading decides, not the tighter of the
+  two: a clone never writes into the Linux VM. When only the Linux VM's disk is
+  short, only Docker jobs are weighed, as before.
+- **Stopped, not frozen.** A paused VM would write nothing, which is all a freeze
+  does for a Docker job, so pausing would be the better act. It is not there to use:
+  the launcher does not pause a VM, and the supervisor protocol has no request for
+  it. Adding one takes a new protocol version and its own answers for a VM's
+  deadlines, adoption and agent connection while it is paused. If it is added, this
+  floor should pause first. Until then a stop costs the one job that a full volume
+  would have cost along with every other.
+- **Through the job's own teardown.** The floor only asks. The run that owns the VM
+  stops it, and the supervisor deletes the clone. GitHub is not asked to withdraw the
+  runner first, as it is for a reclaim: it would refuse, because a job is running. A
+  VM stopped before its runner starts costs no job; the job is still queued and is
+  claimed again once admission has room.
+- **One at a time.** A second macOS job is stopped only on a reading of the Mac's
+  volume taken at least 60 seconds after a VM was last seen being torn down, so the
+  space the first gives back is counted before another job is lost. A restart reads
+  the last stop back from the audit log. Docker jobs may still be frozen meanwhile,
+  since a freeze is undone when the space returns.
+- **Never retried by faber.** Auto-retry
+  ([ADR-0003](0003-auto-retry-faber-caused-failures.md)) re-runs a job faber ended
+  only where the re-run is a real second chance. This one would write the same disk
+  full again, so the outcome is recorded as a plain failure (`end: "failed"`), which
+  the sweep never re-runs. A person can re-run it.
+- **Said where it is looked for.** The stop is a `freeze` line in the audit log with
+  `action: "stopped"`, the volume and its free space, and the job's outcome carries
+  the same reason.
+
+**What stays.** No new key. With `disk_admission_floor_gib` unstated or `0`, nothing
+is stopped or frozen. The loop now also runs on a host with macOS VM profiles and no
+Docker profile, and still decides on a macOS job while Docker does not answer. When
+Docker answers and one listing of its jobs fails, a macOS job is stopped only if it is
+newer than every running Docker job: a newer Docker job is frozen first, on a later tick,
+since a freeze can be undone and a stop cannot. A macOS VM taken over at boot with no claim faber can rebuild is not weighed: nothing
+says which repo's job it is.
+
+## Addendum (2026-12-25): a cache volume stays bounded whatever its entries look like
+
+§4 and [ADR-0055](0055-a-cache-volume-is-bounded-by-size-and-age.md) choose entries by
+their timestamps and names, and keep what they cannot judge. Both come from the job that
+wrote the entry, so a volume could hold entries no limit would ever choose. Its space
+then came out of every other repository's jobs. Three changes:
+
+- **Only a plausible time is evidence of use.** An atime or mtime before 1970, or more
+  than an hour later than the scan's own clock, is ignored. The hour is the tolerance §4
+  already allows between two clocks. The ctime always counts: the kernel sets it, and it
+  moves whenever the other two are set. The scan and the re-check before a delete share
+  this measure. The cost: a file read daily that carries such an atime can age out.
+- **An interrupted delete is finished under disk pressure too,** before anything else is
+  picked, on a host with neither cache key set.
+- **A volume whose entries stay out of reach is removed whole.** Out of reach means a
+  scan finds an entry it cannot name or measure, or fails by its size (its time or output
+  limit, or killed for memory). All of these must hold:
+  - **Three scans in a row** say so, counted at least 10 minutes apart, the last one in
+    the pass that removes it. One scan that reads everything ends the count, and so does a
+    restart of faber. A scan of a mounted volume does not count, nor one that failed for
+    another reason, such as an image whose tools do not work. The mount is checked after
+    the scan, and from the second such scan on before it too, so a job that ends while a
+    scan runs costs its volume one count at most.
+  - **A limit asks for it.** Either Docker's own size of the volume is over
+    `cache_max_gib` while the entries within reach are not, or free space is still under
+    `disk_floor_gib` after everything else the pressure pass does. In the second case the
+    volumes go one at a time, with free space read in between.
+  - **It carries `org.faber.kind=cache`,** read again right before the removal. A volume
+    from before labels, which §4 trims by its exact name, is never removed: faber logs
+    that the operator must.
+  - **Nothing mounts it.** Admission is paused, the settle wait has passed, and the mount
+    is checked again right before the removal. The removal is not forced, so Docker
+    refuses it while any container, even a stopped one, refers to the volume. faber takes
+    that as "not now". The volume is made again at once, empty and with its labels, since a
+    job may have created it already and not mounted it yet.
+
+The volume is rebuildable: ADR-0005 already lets it be removed at any time, and the next
+job starts it empty. The `host` `disk` fault that a fruitless pass raises names the
+volumes that are out of reach, from the first scan that finds one.
+
+**What does not change.** With no size limit and no disk floor, faber removes no volume.
+An age limit alone removes none on a healthy disk. With both cache keys set to `0`, or
+one at `0` and the other absent, faber scans no cache volume, so it removes none under
+pressure either. With a limit in force, the floor can now remove an unreachable volume
+that is under `cache_max_gib`. This is the one exception to ADR-0055 §2's "nothing more".
+
+Docker's size counts the length of the files, not the space they take, so it can read low
+or high. Low, the size limit does not act and the floor does. Docker cannot size every
+volume, and one without a size is over no limit.
+
+The scripts run in the probe image, `busybox` unless the operator names another, which may
+carry GNU tools. They use only what both have: `stat -c` with `%X %Y %Z %b %h %f`,
+`find … -exec … {} +`, `date +%s` and `awk -v`. The scan measures `/dev/null` first and
+fails when it cannot, so an image without working tools removes nothing.

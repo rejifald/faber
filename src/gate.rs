@@ -52,8 +52,11 @@
 //!   the default ([`DEFAULT_EVENTS`]): `repository_dispatch` and `release` sit
 //!   under the ceiling but are opt-in, so a config that does not list them never gets them.
 //! * **Public repos are opt-in.** `[gate] allow_public_repos` lifts the outright
-//!   refusal, and lifting it weakens nothing else: fork PRs stay refused, the
-//!   ceiling stays the ceiling.
+//!   refusal, at the operator's own risk. It is supported only on a public repo
+//!   whose pull requests are off, or limited to collaborators (ADR-0059 §7): a
+//!   runner takes any queued job its labels cover, refused ones included
+//!   (ADR-0030). Refusing third-party code is the backstop, before faber starts
+//!   a runner and again at job start for Docker jobs.
 //! * **Fork PRs have no key at all.** Not an oversight — job code reaches a
 //!   privileged Docker daemon (issue #43), so accepting a stranger's PR would be
 //!   handing out host root behind a toggle. There is nothing to set.
@@ -348,9 +351,10 @@ pub struct JobContext {
     pub triggering_actor: Option<String>,
     /// `repository.full_name` — the base repo where the workflow runs.
     pub base_repo: String,
-    /// `repository.private` — faber services **private repos only**. A public
-    /// repo that targets our runner is refused (see [`RefuseReason::PublicRepo`]),
-    /// since a runner executes the repo's code on the host. Fail-closed: an absent
+    /// `repository.private` — faber services **private repos only**, unless
+    /// `[gate] allow_public_repos` is on. A public repo that targets our runner is
+    /// otherwise refused (see [`RefuseReason::PublicRepo`]), since a runner
+    /// executes the repo's code on the host. Fail-closed: an absent
     /// field deserializes to `false`, so unknown visibility refuses, never runs.
     pub private: bool,
     /// `head_repository.full_name` — where the head ref originated. `None` on
@@ -418,8 +422,8 @@ pub struct TrustPolicy {
     /// [`MAX_EVENTS`], never a superset. See [`Boundary`].
     allowed_events: BTreeSet<String>,
     /// Whether a public repo may be serviced at all. `false` — the default, and
-    /// faber's historical behaviour — refuses one outright, ahead of every other
-    /// security check.
+    /// faber's historical behaviour — refuses one outright, after the third-party
+    /// check and ahead of the event, fork and actor checks.
     allow_public_repos: bool,
     /// Whether a dispatch made with a job's own token may run here.
     /// `false` — the default — refuses one whatever the actor lists say.
@@ -603,13 +607,14 @@ pub fn trust_verdict(ctx: &JobContext, policy: &TrustPolicy) -> Verdict {
     //    reasoning. Fail-closed: a payload missing `private` deserializes to
     //    `false`, so "unknown visibility" refuses rather than runs.
     //
-    //    An operator can lift this (`[gate] allow_public_repos`), and what makes
-    //    that a defensible choice rather than a hole is that the checks below do
-    //    not weaken with it: a fork PR is still refused by step 5, and every
-    //    provenance-spoofable trigger is still outside `MAX_EVENTS` and
-    //    unreachable by any config. What a public repo adds is that *anyone* may
-    //    open a PR — and every such PR comes from a fork, which is exactly what
-    //    step 5 refuses.
+    //    An operator can lift this (`[gate] allow_public_repos`), at their own
+    //    risk. What a public repo adds is that *anyone* may open a PR, unless its
+    //    pull requests are off or limited to collaborators, the one setup faber
+    //    supports (ADR-0059 §7). Such a PR's job is still refused, by the
+    //    third-party check above and the fork check in step 5. But this verdict
+    //    decides what faber mints for, and a runner takes any queued job its
+    //    labels cover (ADR-0030), so for Docker jobs it is asked again at job
+    //    start ([`crate::job_start`]).
     if !ctx.private && !policy.allow_public_repos {
         return Verdict::Refuse(RefuseReason::PublicRepo);
     }

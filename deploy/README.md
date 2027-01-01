@@ -33,14 +33,17 @@ deploy/
   release.sh                      cut a release (the designated builder Mac only)
 ```
 
-These assume you already have a clone. To go from nothing to a running daemon
-in one command, use the bootstrap installer at the repo root — it clones to
-`~/.faber/src`, offers to install the missing toolchains, and then calls
-exactly these scripts:
+The install and update scripts build from source, in a clone you already have,
+and are for working on faber. To install faber on a Mac, use a release: [guide/install.md](../guide/install.md)
+has the steps by hand, and the installer at the repo root automates them. It
+downloads the newest release that has been out for a day, verifies it, and runs
+`sudo faber setup` from a copy only root can write. It uses none of these scripts:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rejifald/faber/main/install.sh | bash
 ```
+
+Piped from `main`, that script is only as trustworthy as `main` is at that moment.
 
 ## Install
 

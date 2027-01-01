@@ -131,9 +131,12 @@ server's superuser:
 
 ```sql
 CREATE ROLE faber_r_<id> LOGIN CREATEDB PASSWORD '<random>';
-CREATE DATABASE faber_r_<id> TEMPLATE faber_tpl OWNER faber_r_<id>;
+CREATE DATABASE faber_r_<id> TEMPLATE faber_tpl OWNER faber_r_<id> ALLOW_CONNECTIONS false;
 REVOKE CONNECT ON DATABASE faber_r_<id> FROM PUBLIC;
+ALTER DATABASE faber_r_<id> ALLOW_CONNECTIONS true;
 ```
+
+*Amended 2026-12-25:* the database takes no connections until the revoke is done.
 
 - **`CREATEDB`** is there because test runners create their own databases.
   Django creates `test_<name>`, and Rails may run `db:create`. A database a job
@@ -143,8 +146,9 @@ REVOKE CONNECT ON DATABASE faber_r_<id> FROM PUBLIC;
   another's database. It covers only the database faber creates. A database
   the job creates for itself gets Postgres's default `CONNECT` for `PUBLIC`
   again, because no default privilege or event trigger reaches `CREATE
-  DATABASE`. Another job could connect to it with its own role if it guessed the
-  name. That is a residual inside the trusted-code model (Consequences), and it
+  DATABASE`. Another job could connect to it with its own role. *(Corrected
+  2026-12-25: this said "if it guessed the name", but every role can list the server's
+  databases.)* That is a residual inside the trusted-code model (Consequences), and it
   is accepted rather than patched with a periodic revoke that would only narrow
   it. The owner chose this over dropping `CREATEDB`, which would break Django's
   test runner and per-worker test databases (2026-10-19).
@@ -181,8 +185,10 @@ Redis or Mailpit is started on that network with `--network-alias redis` /
 
 - **No shared network.** Putting every runner on one services network would put
   every runner in reach of every other. Connecting the server to each job's
-  network instead gives it one interface per job. A container does not route
-  between its interfaces, so jobs stay apart.
+  network instead gives it one interface per job. faber starts the server with
+  `net.ipv4.ip_forward=0`, so it does not route between its interfaces and jobs stay
+  apart. *(Corrected 2026-12-25: a container forwards by default, because it inherits
+  the setting from the host Docker runs on. The mirror of ADR-0047 gets the same.)*
 - **No new network per job, and no new addresses from the pool.** The job's
   network already exists (ADR-0020), and the server takes one address on it.
   The server itself needs one network to start on, because a container started

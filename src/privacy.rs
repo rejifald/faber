@@ -178,12 +178,25 @@ pub const PEM_TAIL: &str = "PRIVATE KEY";
 /// literal-path regression test sets — neither names anyone. `/Users/root` is
 /// macOS's own superuser, read as a directory record (`dscl . -read /Users/root`)
 /// by the guest agent's verification checks (ADR-0049 §7).
+/// `panel.txt` is a file name, not an account: `scripts/test-privacy-history.sh`
+/// writes it in a directory named `home`, and the commit that added it stays in
+/// the history scan.
 ///
 /// Keep this list short and obviously-not-a-person. Every addition is a small
 /// hole in the check, and the check only has to catch one thing: a real
 /// operator's home directory reaching a public tree.
 pub const GENERIC_USERS: &[&str] = &[
-    "ci", "user", "you", "me", "owner", "runner", "root", "someone", "test", "tester",
+    "ci",
+    "user",
+    "you",
+    "me",
+    "owner",
+    "runner",
+    "root",
+    "someone",
+    "test",
+    "tester",
+    "panel.txt",
 ];
 
 /// Where people's home directories live: `/Users/` on macOS, `/home/` on Linux.
@@ -423,14 +436,25 @@ impl Denylist {
         verdict
     }
 
-    /// Whether any token of `text` is listed.
+    /// Whether any token of `text` is listed, as it is written or with its
+    /// escapes read as spaces ([`unescaped`]).
     pub fn names_any(&mut self, text: &str) -> bool {
         each_token(text, |token, _| self.denies(token))
+            || unescaped(text).is_some_and(|text| each_token(&text, |token, _| self.denies(token)))
     }
 
     /// `text` with every listed name in it replaced by [`MASK`], for printing a
-    /// path into a public log.
+    /// path into a public log. All of it is, where a name shows only once the
+    /// escapes are gone.
     pub fn mask(&mut self, text: &str) -> String {
+        let masked = self.mask_tokens(text);
+        if self.names_any(&masked) {
+            return MASK.to_string();
+        }
+        masked
+    }
+
+    fn mask_tokens(&mut self, text: &str) -> String {
         let mut spans: Vec<Range<usize>> = Vec::new();
         each_token(text, |token, span| {
             if self.denies(token) {
@@ -565,9 +589,86 @@ fn split_run(text: &[u8], run: Range<usize>, out: &mut Vec<Range<usize>>) {
     out.push(start..run.end);
 }
 
+/// `line` with every escape in it replaced by a space, or `None` where it has
+/// none. A word right after an escape otherwise reads as joined to it: the text
+/// `\nwidgetco` holds the word `nwidgetco`, and the prefix of a credential there
+/// has no boundary before it. So the checks for names and credentials read a line
+/// both ways.
+///
+/// An escape is one or more backslashes (JSON inside JSON doubles them) before a
+/// control letter, `xHH`, `uHHHH`, `u{H…}` or up to three octal digits; or `%HH`;
+/// or the ESC byte itself. A terminal sequence that follows one (`[32m`) goes
+/// with it.
+pub fn unescaped(line: &str) -> Option<String> {
+    const STARTS: [char; 3] = ['\\', '%', '\x1b'];
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut found = false;
+    while let Some(at) = rest.find(STARTS) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = escape_len(rest.as_bytes());
+        found |= len.is_some();
+        // What starts no escape stays: a percent sign, or a whole run of
+        // backslashes, since what follows the run is the same from each of them.
+        let run = rest.bytes().take_while(|b| *b == b'\\').count().max(1);
+        out.push_str(if len.is_some() { " " } else { &rest[..run] });
+        rest = &rest[len.unwrap_or(run)..];
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// The length of the escape `text` starts with ([`unescaped`]), all of it ASCII.
+fn escape_len(text: &[u8]) -> Option<usize> {
+    let hex = |from: usize, n: usize| {
+        text.get(from..from + n)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    };
+    let count =
+        |from: usize, is: fn(&u8) -> bool| text[from..].iter().take_while(|b| is(b)).count();
+    let end = match text.first()? {
+        b'%' => return hex(1, 2).then_some(3),
+        b'\x1b' => 1,
+        b'\\' => {
+            let at = count(0, |b| *b == b'\\');
+            match text.get(at)? {
+                b'x' if hex(at + 1, 2) => at + 3,
+                b'u' if hex(at + 1, 4) => at + 5,
+                b'u' if text.get(at + 1) == Some(&b'{') => {
+                    let close = at + 2 + count(at + 2, u8::is_ascii_hexdigit);
+                    if close == at + 2 || text.get(close) != Some(&b'}') {
+                        return None;
+                    }
+                    close + 1
+                }
+                b'0'..=b'7' => at + count(at, |b| matches!(b, b'0'..=b'7')).min(3),
+                b'a' | b'b' | b'e' | b'f' | b'n' | b'r' | b't' | b'v' => at + 1,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if text.get(end) != Some(&b'[') {
+        return Some(end);
+    }
+    // Its parameters, then the letter that ends it. After an escape that starts no
+    // such sequence, the line as written has a boundary at the bracket already.
+    let letter = end + 1 + count(end + 1, |b| matches!(b, b'0'..=b'9' | b';' | b'?'));
+    if text.get(letter).is_some_and(u8::is_ascii_alphabetic) {
+        return Some(letter + 1);
+    }
+    Some(end)
+}
+
 /// A prefix followed by a long enough run of token characters to be a real
-/// credential rather than documentation of the prefix.
+/// credential rather than documentation of the prefix, in the line as written or
+/// with its escapes read as spaces ([`unescaped`]).
 pub fn carries_secret(line: &str) -> bool {
+    has_secret(line) || unescaped(line).is_some_and(|line| has_secret(&line))
+}
+
+fn has_secret(line: &str) -> bool {
     for (prefix, min_tail) in TOKEN_PREFIXES {
         let hit = line.match_indices(prefix).any(|(i, _)| {
             // At a token boundary only: without this, `sk-` matches the tail of
@@ -612,6 +713,9 @@ pub enum Kind {
     PersonalPath,
     /// A PNG chunk whose text is compressed ([`compressed_text_chunks`]).
     CompressedText,
+    /// A file whose content is compressed ([`is_compressed`]), and that nobody
+    /// has looked into ([`CHECKED_FILES`]).
+    CompressedFile,
 }
 
 impl Kind {
@@ -621,6 +725,10 @@ impl Kind {
             Kind::Credential => "looks like a credential",
             Kind::PersonalPath => "absolute path into someone's home",
             Kind::CompressedText => "compressed text chunk: export it without metadata",
+            Kind::CompressedFile => {
+                "compressed file, which the scan cannot read: publish its content as plain \
+                 files, or look into it and list it in CHECKED_FILES (src/privacy.rs)"
+            }
         }
     }
 }
@@ -685,33 +793,128 @@ pub fn printable_runs(bytes: &[u8]) -> Vec<(usize, &str)> {
     out
 }
 
+/// How a compressed file starts: gzip, zip, PDF, xz, Zstandard, 7z, WOFF, WOFF2
+/// and xar. bzip2 is told apart in [`is_compressed`].
+const COMPRESSED: &[&[u8]] = &[
+    b"\x1f\x8b",
+    b"PK\x03\x04",
+    b"%PDF-",
+    b"\xfd7zXZ\0",
+    b"\x28\xb5\x2f\xfd",
+    b"7z\xbc\xaf\x27\x1c",
+    b"wOFF",
+    b"wOF2",
+    b"xar!",
+];
+
+/// SHA-256 of each compressed file that may be tracked, because somebody has
+/// unpacked it and read the text in it. A changed file has another digest, so it
+/// is looked into again.
+pub const CHECKED_FILES: &[&str] = &[
+    // ui/src/theme/fonts: IBM Plex Mono (Medium, Regular, SemiBold).
+    "41201b658a328b9d00368215c2f1102770f80b15952ab82631e4006255e6365d",
+    "e8993d946649b9d01abb1ed06d574b19d8ea3e66b5c3948602db335c44c18e56",
+    "b7acd05041ab65f3b7039e218ddd893065e11a07e85ea85019473152a51b6b7d",
+    // Inter (Bold, Medium, Regular, SemiBold).
+    "fa87cd107f1e8b7ef1a05618dd30ec3b570752a49e9834f59d2000c598394521",
+    "93a5c317843d6bf0c7fc2fd120f8d5021379b5f778773524e23faa00c2dcfd78",
+    "79eee72f51928c5922731f6ac05afcc81516cbb845d9861b7a72c4e101d27cde",
+    "7a4f72bb0f6e515e9365938ef7a42a1261373853924e6d5978e41e4d4a2635ca",
+];
+
+/// Whether `bytes` are a compressed file by the way they start. The scan has no
+/// decompressor, so it refuses such a file instead of passing over its content.
+pub fn is_compressed(bytes: &[u8]) -> bool {
+    COMPRESSED.iter().any(|start| bytes.starts_with(start))
+        // `BZh`, a level digit, then the first block's magic.
+        || (bytes.starts_with(b"BZh") && bytes.get(4..10) == Some(&b"1AY&SY"[..]))
+}
+
+/// Whether [`scan_binary`] reads `bytes`, rather than [`scan_text`]: a NUL near
+/// the front, a UTF-16 byte order mark, or a compressed file.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|b| *b == 0)
+        || matches!(bytes, [0xff, 0xfe, ..] | [0xfe, 0xff, ..])
+        || is_compressed(bytes)
+}
+
+/// `bytes` decoded as UTF-16, and the offset the text starts at, where they are
+/// UTF-16: after a byte order mark, or where a NUL is in every second byte of the
+/// first sixteen, as in text that starts with ASCII. An unpaired half of a
+/// character is replaced. Such a file has no [`printable_runs`]: a NUL follows
+/// each letter.
+fn utf16_text(bytes: &[u8]) -> Option<(usize, String)> {
+    let (start, big_endian) = match bytes {
+        [0xff, 0xfe, ..] => (2, false),
+        [0xfe, 0xff, ..] => (2, true),
+        _ => {
+            let front = bytes.get(..16)?;
+            let nul = |side: usize| front.iter().skip(side).step_by(2).all(|b| *b == 0);
+            match (nul(0), nul(1)) {
+                (true, false) => (0, true),
+                (false, true) => (0, false),
+                _ => return None,
+            }
+        }
+    };
+    let units = bytes[start..].as_chunks::<2>().0.iter().map(|pair| {
+        if big_endian {
+            u16::from_be_bytes(*pair)
+        } else {
+            u16::from_le_bytes(*pair)
+        }
+    });
+    let text = char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    Some((start, text))
+}
+
 /// What every PNG starts with (ISO/IEC 15948, 5.2).
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// The byte offsets of the PNG chunks in `bytes` whose text is compressed: every
-/// `zTXt`, and every `iTXt` with its compression flag set. Empty for anything
-/// that is not a PNG.
+/// `zTXt`, and every `iTXt` with its compression flag set. Looks at every PNG
+/// in `bytes`, wherever it starts: an icon file (`.ico`, `.icns`) holds several.
 ///
 /// The gate cannot read such text without an inflate dependency, so it refuses
 /// the chunk instead, and no tracked file has one. A `tEXt`, an uncompressed
 /// `iTXt` and an `eXIf` need nothing of their own: their text is printable runs.
 pub fn compressed_text_chunks(bytes: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
-    if !bytes.starts_with(PNG_SIGNATURE) {
-        return out;
+    let mut read = HashSet::new();
+    for (at, start) in bytes.windows(PNG_SIGNATURE.len()).enumerate() {
+        if start == PNG_SIGNATURE {
+            png_compressed_text(bytes, at + PNG_SIGNATURE.len(), &mut read, &mut out);
+        }
     }
+    out
+}
+
+/// [`compressed_text_chunks`] of the PNG whose first chunk is at `at`. `read` holds
+/// where a chunk was read before: from there on, everything was.
+fn png_compressed_text(
+    bytes: &[u8],
+    mut at: usize,
+    read: &mut HashSet<usize>,
+    out: &mut Vec<usize>,
+) {
     // Each chunk: a 4-byte big-endian length, a 4-byte type, the data, a 4-byte CRC.
-    let mut at = PNG_SIGNATURE.len();
     while let Some(head) = bytes.get(at..at + 8) {
+        if !read.insert(at) {
+            break;
+        }
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let kind = &head[4..8];
         let start = at + 8;
         let data = &bytes[start..start.saturating_add(len).min(bytes.len())];
         let compressed = match kind {
             b"zTXt" => true,
-            // A keyword, a NUL, then the compression flag: 0 is plain text.
+            // A keyword of 1 to 79 bytes, a NUL, then the compression flag: 0 is
+            // plain text.
             b"iTXt" => data
                 .iter()
+                .take(80)
                 .position(|b| *b == 0)
                 .and_then(|nul| data.get(nul + 1))
                 .is_some_and(|flag| *flag != 0),
@@ -725,12 +928,13 @@ pub fn compressed_text_chunks(bytes: &[u8]) -> Vec<usize> {
         }
         at = start.saturating_add(len).saturating_add(4);
     }
-    out
 }
 
 /// Scan a binary file: each of its [`printable_runs`] as a line of
-/// [`scan_text`], and each of its [`compressed_text_chunks`]. Returns `(byte
-/// offset, kind)` pairs in offset order, never the matched text.
+/// [`scan_text`], each line of it where it is UTF-16, and each
+/// of its [`compressed_text_chunks`]. A compressed file is a finding itself,
+/// unless it is one of [`CHECKED_FILES`]. Returns `(byte offset, kind)` pairs in
+/// offset order, never the matched text.
 pub fn scan_binary(bytes: &[u8], mut names: Option<&mut Denylist>) -> Vec<(usize, Kind)> {
     let mut out: Vec<(usize, Kind)> = compressed_text_chunks(bytes)
         .into_iter()
@@ -741,8 +945,27 @@ pub fn scan_binary(bytes: &[u8], mut names: Option<&mut Denylist>) -> Vec<(usize
             out.push((at, kind));
         }
     }
+    if let Some((mut at, text)) = utf16_text(bytes) {
+        for line in text.split('\n') {
+            for (_, kind) in scan_text(line, names.as_deref_mut()) {
+                out.push((at, kind));
+            }
+            at += 2 * (line.encode_utf16().count() + 1);
+        }
+    }
+    if is_compressed(bytes) && !is_checked(bytes) {
+        out.push((0, Kind::CompressedFile));
+    }
     out.sort_by_key(|(at, _)| *at);
     out
+}
+
+/// Whether `bytes` are one of [`CHECKED_FILES`].
+fn is_checked(bytes: &[u8]) -> bool {
+    let digest = Sha256::digest(bytes);
+    CHECKED_FILES
+        .iter()
+        .any(|d| decode_hex(d).is_some_and(|d| d == digest.as_slice()))
 }
 
 #[cfg(test)]
@@ -1175,9 +1398,124 @@ mod tests {
             scan_binary(&bytes, None),
             vec![(text_at, Kind::PersonalPath)]
         );
-        // Not a PNG: no chunks to read.
+        // Without a signature there are no chunks to read.
         let (bytes, _) = png(&[(b"zTXt", vec![0; 4])]);
         assert!(compressed_text_chunks(&bytes[1..]).is_empty());
+    }
+
+    /// An icon file holds whole PNGs behind a header of its own.
+    #[test]
+    fn a_compressed_text_chunk_is_found_in_a_png_inside_another_file() {
+        let clean = png(&[ihdr(), idat(), iend()]).0;
+        let (tagged, offsets) = png(&[ihdr(), (b"iTXt", itxt(1, &[0x78, 0x9c])), iend()]);
+        let header: &[u8] = &[0, 0, 1, 0, 2, 0];
+        let file = [header, &clean, &tagged].concat();
+        let at = header.len() + clean.len() + offsets[1];
+        assert_eq!(scan_binary(&file, None), vec![(at, Kind::CompressedText)]);
+    }
+
+    #[test]
+    fn a_word_after_an_escape_is_read_without_it() {
+        let mut names = listing(&key("7c"), &["fixturecorp"]);
+        for escape in [
+            r"\n",
+            r"\t",
+            r"\\n",
+            r"\0",
+            r"\x1b[32m",
+            r"\x1b[1;32m",
+            r"\033[0m",
+            r"\e[K",
+            r"\u001b[32m",
+            r"\u{1b}[32m",
+            r"\x2f",
+            "\x1b[32m",
+            "%2F",
+            "%0a",
+        ] {
+            let line = format!("say \"{escape}fixturecorp\"");
+            assert!(names.names_any(&line), "{escape:?}");
+            assert!(!names.mask(&line).contains("fixturecorp"), "{escape:?}");
+            let line = format!("{escape}{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuv");
+            assert!(carries_secret(&line), "{escape:?}");
+            // The line is read as it is written too.
+            assert!(names.names_any(&format!("fixturecorp{escape}")));
+        }
+        assert_eq!(names.mask("docs/FixtureCorp.md"), "docs/***.md");
+        assert_eq!(names.mask("docs/%2Fplain.md"), "docs/%2Fplain.md");
+    }
+
+    #[test]
+    fn only_an_escape_is_replaced() {
+        for plain in [
+            "no escape",
+            r"C:\widget",
+            "100% widget",
+            r"\u{}",
+            r"\xg0",
+            "%2",
+            "\\",
+        ] {
+            assert_eq!(unescaped(plain), None, "{plain:?}");
+        }
+        assert_eq!(unescaped(r"a\nb%2Fc").as_deref(), Some("a b c"));
+        assert_eq!(unescaped(r"\u{457}ї%d0ї").as_deref(), Some(" ї ї"));
+        // At most three octal digits; a bracket that starts no sequence stays.
+        assert_eq!(unescaped(r"\0337").as_deref(), Some(" 7"));
+        assert_eq!(unescaped(r"\n[1, 2]").as_deref(), Some(" [1, 2]"));
+        // A run of backslashes that starts no escape is read once, however long.
+        let run = "\\".repeat(2_000_000);
+        assert_eq!(unescaped(&run), None);
+        assert_eq!(unescaped(&format!(r"{run} \n")), Some(format!("{run}  ")));
+    }
+
+    #[test]
+    fn utf16_text_is_scanned_as_text() {
+        let mut names = listing(&key("3a"), &["fixturecorp"]);
+        let secret = format!("token {}{}", "ghp_", "0123456789abcdefghijklmnopqrstuv");
+        let text = format!("first line\n{secret}\nowner/FixtureCorp-runner\n");
+        let second = 2 * "first line\n".len();
+        let third = second + 2 * (secret.len() + 1);
+        let little: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (mark, bytes) in [
+            (&[0xff, 0xfe][..], &little),
+            (&[0xfe, 0xff][..], &big),
+            (&[][..], &little),
+            (&[][..], &big),
+        ] {
+            let file = [mark, bytes].concat();
+            assert!(is_binary(&file));
+            assert_eq!(
+                scan_binary(&file, Some(&mut names)),
+                vec![
+                    (mark.len() + second, Kind::Credential),
+                    (mark.len() + third, Kind::PrivateName),
+                ],
+                "{mark:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_is_a_finding_unless_it_was_checked() {
+        for start in COMPRESSED.iter().copied().chain([&b"BZh91AY&SY"[..]]) {
+            let file = [start, b" the rest"].concat();
+            assert!(is_binary(&file), "{start:?}");
+            assert_eq!(scan_binary(&file, None), vec![(0, Kind::CompressedFile)]);
+        }
+        for text in ["BZh is how bzip2 starts", "a %PDF- in the middle", ""] {
+            assert!(!is_binary(text.as_bytes()), "{text}");
+        }
+        let font = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ui/src/theme/fonts/Inter-Regular.woff2"
+        );
+        let mut font = std::fs::read(font).expect("a tracked font");
+        assert!(is_compressed(&font));
+        assert!(scan_binary(&font, None).is_empty());
+        font.push(0);
+        assert_eq!(scan_binary(&font, None), vec![(0, Kind::CompressedFile)]);
     }
 
     #[test]

@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 pub mod control;
 pub mod egress;
 pub mod lfs;
+pub mod limits;
 pub mod npm;
 pub mod store;
 
@@ -401,9 +402,8 @@ pub fn builtin<L: lfs::Upstream, N: npm::Upstream>(
 /// The address a request arrived on: the service's own end of the connection.
 /// The service has one address per job network it is connected to, so this
 /// names the network, and through the sync's [`SyncEntry::addr`], the
-/// container. Served with `into_make_service_with_connect_info::<Peer>()`; a
-/// router driven without it (a unit test) sees no peer, and its requests are
-/// [`UNATTRIBUTED`].
+/// container. [`limits::serve`] tells each request it; a router driven without
+/// it (a unit test) sees no peer, and its requests are [`UNATTRIBUTED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     pub local: Option<SocketAddr>,

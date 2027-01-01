@@ -91,6 +91,44 @@ pub enum GithubError {
     Refused(String),
 }
 
+impl GithubError {
+    /// Whether GitHub may have acted on the write that ended in this error: it was
+    /// sent, and the answer was lost, could not be read, or was a server error. A
+    /// refusal (any other status) and a request that never left are definite.
+    pub(crate) fn may_have_landed(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_connect() && !e.is_builder(),
+            Self::Decode(_) | Self::Unexpected(_) => true,
+            Self::Status { status, .. } => (500..600).contains(status),
+            Self::Token(_) | Self::StaleCache(_) | Self::Refused(_) => false,
+        }
+    }
+}
+
+/// The body of `resp`, refused once it is over `max` bytes: at once when the
+/// declared length says so, and otherwise by counting the bytes as they arrive.
+/// Nothing decompresses on faber's client, and `chunk` yields what is kept in
+/// memory either way. `what` names the body in the error.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    what: &str,
+    max: usize,
+) -> Result<Vec<u8>, GithubError> {
+    let too_large =
+        || GithubError::Unexpected(format!("{what} is larger than the {max} bytes faber reads"));
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > max - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Refuse a runner request whose repo is not `owner/repo`, or whose runner name
 /// (when there is one) is not faber's own `faber-{job_id}-{ts}`.
 ///
@@ -207,9 +245,9 @@ pub struct MinimalRepo {
     pub full_name: String,
     #[serde(default)]
     pub fork: bool,
-    /// Repo visibility. faber services **private repos only** — it mints runners
-    /// that execute the repo's code on the host, so a public repo's queue (fork
-    /// PRs, drive-by contributions) must never reach a runner. Defaults to `false`
+    /// Repo visibility. faber services **private repos only**, unless `[gate]
+    /// allow_public_repos` is on — it mints runners that execute the repo's code
+    /// on the host, and anyone can queue a public repo's jobs. Defaults to `false`
     /// (public) when the field is absent, so a payload that omits it fails
     /// **closed** — refused, never silently serviced.
     #[serde(default)]
@@ -245,6 +283,10 @@ pub struct WorkflowRun {
     pub name: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    /// How a completed run ended (`success`, `failure`, …); `null` until then. The
+    /// retry sweep picks failed runs out of the unfiltered listing by it.
+    #[serde(default)]
+    pub conclusion: Option<String>,
     /// Who *first* caused the run to exist. On a re-run this stays the original
     /// triggerer — so for trust decisions prefer [`Self::triggering_actor`].
     #[serde(default)]
@@ -1910,23 +1952,21 @@ impl Github {
     }
 
     /// Workflow runs for `owner/repo` created at or after `since_ms`, whatever
-    /// their status, newest first.
+    /// their status, newest first, read from the listing with **no filter**.
     ///
-    /// The job-start search's wide listing (ADR-0059 §2): a run GitHub lists
-    /// under neither `queued` nor `in_progress` can still hold a job that has
-    /// just started, and [`Self::runs_with_status`] cannot find it. `since_ms`
-    /// is cut to the hour, so searches minutes apart ask the same URL and the
-    /// ETag cache answers the repeats.
-    pub async fn runs_created_since(
+    /// GitHub's filtered listings (`status`, `created`, `branch`) can leave out a
+    /// run that is not finished, for hours, while this one still shows it
+    /// (rejifald/faber#128). So whatever looks for runs reads this listing beside
+    /// [`Self::runs_with_status`]. The window is applied here, never as a
+    /// `created` filter, which would bring the blind spot back: pages are read
+    /// until one holds a run older than `since_ms`, or to [`LIST_PAGES`]. A run
+    /// with no readable `created_at` is kept.
+    pub async fn runs_since(
         &self,
         owner_repo: &str,
         since_ms: u64,
     ) -> Result<Vec<WorkflowRun>, GithubError> {
-        const HOUR_MS: u64 = 3_600_000;
-        let since = crate::config::rfc3339_utc(since_ms - since_ms % HOUR_MS);
-        // `>=`, percent-encoded, as GitHub's `created` filter spells a floor.
-        let first =
-            format!("repos/{owner_repo}/actions/runs?created=%3E%3D{since}&per_page={PAGE_SIZE}");
+        let first = format!("repos/{owner_repo}/actions/runs?per_page={PAGE_SIZE}");
         let mut out = Vec::new();
         for n in 1..=LIST_PAGES {
             let page: RunsPage = self
@@ -1935,9 +1975,16 @@ impl Github {
                     Scope::of(owner_repo, Permission::ActionsRead),
                 )
                 .await?;
-            let last = last_page(page.workflow_runs.len());
-            out.extend(page.workflow_runs);
-            if last {
+            let listed = page.workflow_runs.len();
+            let before = out.len();
+            out.extend(page.workflow_runs.into_iter().filter(|run| {
+                run.created_at
+                    .as_deref()
+                    .and_then(crate::retry::parse_rfc3339_to_ms)
+                    .is_none_or(|created| created >= since_ms)
+            }));
+            let reached_window_end = out.len() - before < listed;
+            if reached_window_end || last_page(listed) {
                 break;
             }
         }
@@ -2200,13 +2247,20 @@ impl Github {
         owner: &str,
         topic: &str,
     ) -> Result<Vec<String>, GithubError> {
+        // Both are text in the `q` parameter, so neither may end it or add one.
+        // The topic keeps a literal `+`: a host may already run on one with a
+        // qualifier written into it (`faber+archived:false`), and encoding it
+        // would leave that host discovering nothing after an update. A save can
+        // no longer set such a topic.
+        let owner_q = escape_ref(owner);
+        let topic_q = escape_ref(topic).replace("%2B", "+");
         let mut out: Vec<String> = Vec::new();
         let mut total = None;
         for n in 1..=SEARCH_PAGES {
             let page: SearchPage = self
                 .get(
                     &format!(
-                        "search/repositories?q=user:{owner}+topic:{topic}\
+                        "search/repositories?q=user:{owner_q}+topic:{topic_q}\
                          &per_page={SEARCH_PAGE_SIZE}&page={n}"
                     ),
                     None,
@@ -2881,14 +2935,16 @@ impl Github {
     /// envelope: the contents API only inlines (base64) files up to 1 MB and
     /// returns `encoding: "none"` with an empty body above that, so a large
     /// monorepo lockfile would read as unreadable. The raw type streams the file
-    /// directly for any size up to 100 MB. Not ETag-cached (drift checks are
-    /// infrequent and the raw body isn't a JSON envelope), so it always reflects
-    /// the ref's current bytes.
+    /// directly for any size up to 100 MB. The file is the repo's to write and
+    /// the body is held in memory, so one over `max_bytes` is an error. Not
+    /// ETag-cached (drift checks are infrequent and the raw body isn't a JSON
+    /// envelope), so it always reflects the ref's current bytes.
     pub async fn get_file_at_ref(
         &self,
         owner_repo: &str,
         path: &str,
         at: &str,
+        max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, GithubError> {
         let base_url = contents_url(&self.base, owner_repo, path);
         // Build the request directly (not via `request`, which pins the JSON
@@ -2923,7 +2979,7 @@ impl Github {
             });
         }
         self.observe(scope, status.as_u16(), false, "");
-        Ok(Some(resp.bytes().await?.to_vec()))
+        Ok(Some(read_capped(resp, path, max_bytes).await?))
     }
 
     /// Post a commit status on `sha`. Drift detection uses this to surface a
@@ -3052,6 +3108,16 @@ impl Github {
         let exhausted = rate_limit_exhausted(&resp);
         let text = match resp.text().await {
             Ok(text) => text,
+            // A refusal is an answer even when its body is cut short: it must not
+            // read as one that was lost ([`GithubError::may_have_landed`]).
+            Err(e) if !status.is_success() => {
+                self.audit_write(write, status.as_str()).await;
+                return Err(GithubError::Status {
+                    status: status.as_u16(),
+                    url,
+                    body: format!("(body not read: {})", with_causes(&e)),
+                });
+            }
             Err(e) => {
                 let e = GithubError::from(e);
                 self.audit_write(write, &write_result(&e)).await;
@@ -3240,6 +3306,7 @@ mod tests {
             workflow_id: 1,
             name: None,
             status: None,
+            conclusion: None,
             actor: None,
             triggering_actor: None,
             repository: MinimalRepo {
@@ -3884,6 +3951,71 @@ mod tests {
         Box::leak(format!(r#"{{"total_count":0,"jobs":[{}]}}"#, jobs.join(",")).into_boxed_str())
     }
 
+    /// A page of `count` runs of the unfiltered listing, ids from `from`, all
+    /// created at `created_at`.
+    fn runs_page(from: u64, count: u64, created_at: &str) -> String {
+        (from..from + count)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{id},"event":"push","status":"queued","created_at":"{created_at}","repository":{{"full_name":"owner/demo","private":true}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn runs_body(runs: &str) -> &'static str {
+        Box::leak(format!(r#"{{"workflow_runs":[{runs}]}}"#).into_boxed_str())
+    }
+
+    /// The unfiltered listing is read back to the window and no further: the
+    /// first page holding an older run is the last one asked for, though it is
+    /// full, and the older run is not returned.
+    #[tokio::test]
+    async fn the_unfiltered_run_listing_stops_at_the_page_that_passes_the_window() {
+        let since = crate::retry::parse_rfc3339_to_ms("2026-03-02T00:00:00Z").unwrap();
+        let crossing = format!(
+            "{},{}",
+            runs_page(101, 99, "2026-03-02T00:00:00Z"),
+            runs_page(200, 1, "2026-03-01T23:59:59Z")
+        );
+        let (addr, seen) = spawn_scripted_api(vec![
+            (200, runs_body(&runs_page(1, 100, "2026-03-02T09:00:00Z"))),
+            (200, runs_body(&crossing)),
+            (200, runs_body(&runs_page(201, 100, "2026-03-01T09:00:00Z"))),
+        ])
+        .await;
+        let gh = Github::at(format!("http://{addr}"));
+        let runs = gh.runs_since("owner/demo", since).await.expect("runs");
+        assert_eq!(runs.len(), 199);
+        assert_eq!(runs.last().map(|r| r.id), Some(199));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /repos/owner/demo/actions/runs?per_page=100",
+                "GET /repos/owner/demo/actions/runs?per_page=100&page=2",
+            ],
+            "no filter is sent, and no page past the window is read"
+        );
+    }
+
+    /// A repository with more runs in the window than [`LIST_PAGES`] hold costs
+    /// that many requests and no more.
+    #[tokio::test]
+    async fn the_unfiltered_run_listing_reads_at_most_the_page_cap() {
+        let pages = (0..u64::from(LIST_PAGES) + 2)
+            .map(|n| {
+                let page = runs_page(n * 100 + 1, 100, "2026-03-02T09:00:00Z");
+                (200, runs_body(&page))
+            })
+            .collect();
+        let (addr, seen) = spawn_scripted_api(pages).await;
+        let gh = Github::at(format!("http://{addr}"));
+        let runs = gh.runs_since("owner/demo", 0).await.expect("runs");
+        assert_eq!(seen.lock().unwrap().len(), LIST_PAGES as usize);
+        assert_eq!(runs.len(), LIST_PAGES as usize * PAGE_SIZE);
+    }
+
     /// #66: a job past the 100th in its run is found. The listing reads on while
     /// pages come back full, and page 1 is the request it always was.
     #[tokio::test]
@@ -3907,6 +4039,38 @@ mod tests {
         let gh = Github::at(format!("http://{addr}"));
         assert_eq!(gh.run_jobs("owner/demo", 7).await.expect("jobs").len(), 4);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Whatever the owner and topic hold, the search has one `q`, and they stay
+    /// inside it. A `+` in the topic is sent as it is, so a qualifier already
+    /// written into a config keeps working.
+    #[tokio::test]
+    async fn the_topic_search_sends_the_topic_as_text() {
+        let (addr, seen) = spawn_scripted_api(vec![(200, search_body(0, false, 0..0))]).await;
+        let gh = Github::at(format!("http://{addr}"));
+        gh.repos_with_topic("own&er", "x&q=user:other+y#z %20")
+            .await
+            .expect("answer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /search/repositories?q=user:own%26er\
+                 +topic:x%26q%3Duser%3Aother+y%23z%20%2520&per_page=100&page=1"
+            ]
+        );
+
+        let (addr, seen) = spawn_scripted_api(vec![(200, search_body(0, false, 0..0))]).await;
+        let gh = Github::at(format!("http://{addr}"));
+        gh.repos_with_topic("owner", "faber+archived:false")
+            .await
+            .expect("answer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /search/repositories?q=user:owner\
+                 +topic:faber+archived%3Afalse&per_page=100&page=1"
+            ]
+        );
     }
 
     /// A whole answer comes back whole, one page or several.
@@ -4262,6 +4426,39 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// A repo file is the repo's to write and is held in memory, so one over
+    /// the caller's limit is refused: by its declared length, and by count when
+    /// none is declared.
+    #[tokio::test]
+    async fn get_file_at_ref_refuses_a_file_over_the_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn answering(response: &'static str) -> Github {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    read_request_head(&mut sock).await;
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+            Github::at(base)
+        }
+
+        const DECLARED: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678";
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n";
+        for response in [DECLARED, CHUNKED] {
+            let gh = answering(response).await;
+            let at_limit = gh.get_file_at_ref("owner/demo", "f", "main", 8).await;
+            assert_eq!(at_limit.unwrap().as_deref(), Some(&b"12345678"[..]));
+            let over = gh.get_file_at_ref("owner/demo", "f", "main", 7).await;
+            assert!(matches!(over, Err(GithubError::Unexpected(_))), "{over:?}");
+        }
     }
 
     /// The updater's client never sends a credential (ADR-0027): not a token

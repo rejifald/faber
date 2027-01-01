@@ -43,7 +43,9 @@ pub const MACOS_VM_MIB: u64 = 8 * 1024;
 
 /// What a macOS VM job is charged against free disk, MiB. The golden image is
 /// about 40 GB, but a clone grows only by what its job writes, so this is the
-/// ramp charge of ADR-0032 §1 sized for a macOS build: that of a dind job.
+/// ramp charge of ADR-0032 §1 sized for a macOS build: that of a dind job. A job
+/// that writes more than this meets the critical floor, which stops it
+/// ([`crate::freeze`]; ADR-0024, amendment 2026-12-25).
 pub const MACOS_VM_DISK_CHARGE_MIB: u64 = 10 * 1024;
 
 /// How long an `Open` stays good without a new judgement, ms. The checker writes

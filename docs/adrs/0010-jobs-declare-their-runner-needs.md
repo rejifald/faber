@@ -20,6 +20,14 @@ residuals this closes, and takes up the sentence it left open — "labels cannot
 partition a pool whose jobs' `runs-on` faber does not author". They can, if the
 job authors them.
 
+**Amended 2026-12-25 by
+[ADR-0070](0070-a-repo-orders-its-own-jobs-and-a-run-s-runner-serves-only-that-run.md).**
+One label in this namespace is not a need: `faber.run-<run id>` ties a job's runner to
+the job's own workflow run. It names no tool and asks nothing of the image, so §3 and §4
+never judge it, and it works on every backend and with `[runner_image]` off. A run label
+that names another run, or is malformed, gets no runner. `run` is therefore not a tool or
+service name.
+
 ## Context
 
 [ADR-0008](0008-on-demand-runner-image-variants.md) made the runner image a

@@ -60,7 +60,8 @@ use crate::config::FileConfig;
 /// `faber grant …`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum GrantCommand {
-    /// Let a profile's VM jobs reach one IPv4 network on one port. Root only.
+    /// Let a profile's VM jobs reach one IPv4 network on one port, and with them
+    /// the jobs of every other profile in the same kind of VM. Root only.
     Add {
         /// The profile whose jobs get the grant, as config.toml names it.
         #[arg(long)]
@@ -282,6 +283,29 @@ pub fn parse_resolver_args(args: &[String]) -> Result<Vec<Ipv4Addr>, GrantsError
         .collect()
 }
 
+/// The other profiles a grant to `profile` reaches: those a VM slot can run beside
+/// it (ADR-0026). The wall sees a VM's address, not the profile of its job. The
+/// plan is setup's, from the last time it ran, so the config's own lists count too:
+/// a profile added since runs in the same VMs.
+fn also_reached<'a>(
+    plan: Option<&'a NetworkPlan>,
+    config: &'a ConfigFacts,
+    profile: &str,
+) -> Vec<&'a str> {
+    let slots = plan.into_iter().flat_map(|p| &p.networks);
+    let mut others: Vec<&str> = slots
+        .flat_map(|n| &n.slots)
+        .map(|s| &s.profiles)
+        .chain([&config.vm_profiles, &config.docker_profiles])
+        .filter(|together| together.iter().any(|p| p == profile))
+        .flat_map(|together| together.iter().map(String::as_str))
+        .filter(|p| *p != profile)
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    others
+}
+
 /// The steps in the module docs, from step 2, against `host`. Nothing is
 /// written unless every check and the render succeed.
 pub(crate) fn apply_change(host: &mut dyn GrantHost, change: &Change) -> Result<Done> {
@@ -360,6 +384,15 @@ pub(crate) fn apply_change(host: &mut dyn GrantHost, change: &Change) -> Result<
         }
     }
     let mut lines = vec![said];
+    if let Change::Add { req, .. } = change {
+        let others = also_reached(plan.as_ref(), &config, &req.profile);
+        if !others.is_empty() {
+            lines.push(format!(
+                "this also reaches the jobs of: {} (same kind of VM)",
+                others.join(", ")
+            ));
+        }
+    }
     let reload = match &stored {
         Some(s) => {
             host.write_stored(s)
@@ -974,6 +1007,33 @@ mod tests {
 
     fn written(f: &Fake) -> Grants {
         Grants::parse(f.grants.as_deref().unwrap_or("")).unwrap()
+    }
+
+    #[test]
+    fn an_add_names_the_other_profiles_it_reaches() {
+        let mut f = fake();
+        let p = f.plan.as_mut().unwrap();
+        for slot in p.networks.iter_mut().flat_map(|n| &mut n.slots) {
+            if slot.profiles.iter().any(|p| p == "macos-vm") {
+                slot.profiles.push("macos-heavy".into());
+            }
+        }
+        let done = apply_change(&mut f, &add("macos-vm", "10.0.0.5/32", "5432/tcp")).unwrap();
+        assert_eq!(
+            done.lines[1],
+            "this also reaches the jobs of: macos-heavy (same kind of VM)"
+        );
+        // One the config gained since setup last ran is named as well, once each.
+        f.config.vm_profiles = vec!["macos-vm".into(), "macos-heavy".into(), "macos-new".into()];
+        let done = apply_change(&mut f, &add("macos-vm", "10.0.0.6/32", "5432/tcp")).unwrap();
+        assert!(
+            done.lines[1].contains("jobs of: macos-heavy, macos-new ("),
+            "{:?}",
+            done.lines
+        );
+        // Alone in its VMs, there is nothing to add.
+        let done = apply_change(&mut fake(), &add("macos-vm", "10.0.0.5/32", "5432/tcp")).unwrap();
+        assert!(!done.lines.iter().any(|l| l.contains("also reaches")));
     }
 
     #[test]

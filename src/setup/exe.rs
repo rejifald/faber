@@ -1,6 +1,6 @@
 //! The root invariant, applied to the binary running as root (ADR-0025):
 //! `sudo faber setup` and `sudo faber uninstall` refuse to run a faber that
-//! `_faber` or `_faber_vm` could have written.
+//! one of faber's accounts ([`FABER_ACCOUNTS`]) could have written.
 //!
 //! A binary is only as trustworthy as every directory above it: whoever can
 //! write one of them can rename the binary away and put another in its place.
@@ -9,7 +9,9 @@
 //!
 //! - owned by one of faber's accounts, or
 //! - writable by one of them: world-writable, or group-writable by a group
-//!   either account belongs to.
+//!   one of those accounts belongs to. `_faber_mac`'s primary group is
+//!   `staff`, so where that account exists a directory `staff` can write is
+//!   refused.
 //!
 //! A world-writable directory with the sticky bit, such as `/tmp`, is the one
 //! exception: there, only an entry's owner may rename or remove it, which the
@@ -19,6 +21,7 @@
 //! [`verdict`] is the rule as a pure function of those facts, so its truth
 //! table is tested without any real accounts. [`chain_of`] gathers the facts.
 
+use crate::platform::layout::FABER_ACCOUNTS;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -32,8 +35,8 @@ pub struct PathFacts {
     pub mode: u32,
 }
 
-/// The accounts root must not trust: `_faber` and `_faber_vm`'s uids, and
-/// every group either belongs to. Includes ids setup is about to create, so a
+/// The accounts root must not trust: the uids of [`FABER_ACCOUNTS`], and every
+/// group any of them belongs to. Includes ids setup is about to create, so a
 /// file left behind by a deleted account that once held the same id counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Untrusted {
@@ -70,7 +73,11 @@ pub fn verdict(chain: &[PathFacts], untrusted: &Untrusted) -> Result<(), String>
         }
         if f.mode & GROUP_WRITE != 0 && untrusted.gids.contains(&f.gid) {
             return Err(format!(
-                "{shown} is writable by group {}, which one of faber's accounts belongs to",
+                "{shown} is group-writable (mode {:o}), and one of faber's accounts ({}) \
+                 belongs to its group {}, so that account could replace what root is about to \
+                 use; take the group's write access away (`chmod g-w`)",
+                f.mode & 0o7777,
+                FABER_ACCOUNTS.join(", "),
                 f.gid
             ));
         }
@@ -132,7 +139,7 @@ pub fn resolved(exe: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("cannot resolve this binary, {}", exe.display()))
 }
 
-/// Refuse to go on, as root, from a binary `_faber` or `_faber_vm` could have
+/// Refuse to go on, as root, from a binary faber's accounts could have
 /// replaced: the one check every root command makes before anything else
 /// (`sudo faber upgrade-cli`, `sudo faber grant`, the wall's root checker).
 #[cfg(any(target_os = "macos", target_os = "linux"))]

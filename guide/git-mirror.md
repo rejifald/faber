@@ -30,6 +30,12 @@ git_mirror = true
 - **Docker profiles only.** `faber check-config` and the settings save refuse it
   on any other profile; a daemon that boots on one anyway warns and ignores it.
 - **Restart-applied**, like `cache_volume`.
+- **Every job of the profile can read its repo's whole history,** whatever the
+  workflow's `permissions:` say, and recently force-pushed commits with it. To keep a
+  job you narrow on purpose, such as one with `permissions: {}`, off the mirror, put
+  in its `runs-on` a label that a profile without the key carries and no
+  `git_mirror` profile does. A separate profile alone is not enough: GitHub gives a
+  queued job to any runner whose labels cover its `runs-on`.
 - **Not beside dind.** `faber check-config` and the settings save refuse it while
   any docker profile grants dind, and a daemon that boots on that anyway leaves the
   mirror off. See [Not beside dind](#not-beside-dind).
@@ -159,7 +165,18 @@ it does, faber keeps both away from dind:
   every git mirror (`org.faber.kind=git-mirror`), every leftover refresh
   credential (`git-auth`) and `faber-mirror-auth` (`mirror-auth`), found by those
   labels and never by name, each once no container mounts it. A mirror is a cache:
-  turned back on, it clones again.
+  turned back on, it clones again. A mirror container an earlier config started
+  with the token is removed too, also when `[mirror.lfs]` or all of `[mirror]` has
+  since been taken out of the file, and without waiting for the jobs that use it.
+- **No dind job starts beside the token.** From boot until the engine is known to
+  hold no copy of the token, a job that would get dind waits, and its row on the
+  dashboard says so. Jobs without dind never wait for this. On an engine that never
+  held one it takes a few Docker listings. A credential volume that Docker will not
+  delete is emptied instead, and the wait ends. If faber can do neither, or a
+  container that runs with the token cannot be removed, dind jobs keep waiting, a
+  notice on the dashboard names what is left, and faber tries again every few
+  seconds. `faber run --once` tries once, for at most two minutes, and then starts
+  no dind job in its cycle and logs why.
 
 ### Grants from before the marker
 
@@ -192,8 +209,11 @@ root job could read it, so treat it as read.
 1. **Let this release delete what the token touched.** Once this release runs,
    both mirrors are off and faber deletes the volumes listed above. *Check:* on a
    Mac set up with `sudo faber setup`, a few minutes after the daemon starts
-   (the engine must be in service first), this prints nothing. A volume that
-   stays listed means the mirrors are still on: the engine has no marker.
+   (the engine must be in service first), this prints nothing. A `git-mirror` that
+   stays listed is still mounted by a job from before the restart, and goes after
+   it. A `git-auth` or `mirror-auth` that stays listed is one Docker will not delete:
+   the daemon's log names it and says whether faber emptied it. If the log says
+   nothing about it, the mirrors are still on: the engine has no marker.
 
    ```sh
    sudo -H -u _faber sh -c 'for kind in git-mirror git-auth mirror-auth; do

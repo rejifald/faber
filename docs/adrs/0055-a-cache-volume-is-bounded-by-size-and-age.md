@@ -14,7 +14,9 @@ accepted (2026-10-29). Amends [ADR-0005](0005-persistent-per-repo-build-cache-vo
 and §4 of [ADR-0024](0024-a-full-disk-stops-admission-not-docker.md): bounding a
 cache volume is no longer only the consumer's job, and an absent key no longer
 means "faber never deletes inside a cache volume". Found under
-[#423](https://github.com/rejifald/faber-legacy/issues/423).
+[#423](https://github.com/rejifald/faber-legacy/issues/423). Amended 2026-12-25 by the
+addendum of [ADR-0024](0024-a-full-disk-stops-admission-not-docker.md): a volume whose
+entries faber repeatedly cannot list or measure is removed whole.
 
 ## Context
 

@@ -556,7 +556,7 @@ fn load_error(body: &[u8]) -> Option<String> {
         .find_map(|v| {
             v.get("error")
                 .and_then(|e| e.as_str())
-                .map(|e| e.chars().take(300).collect())
+                .map(|e| crate::untrusted::for_log(e, 300))
         })
 }
 
@@ -573,10 +573,7 @@ impl ImageEngine for SocketEngine {
             (404, _) => Ok(false),
             (code, body) => Err(format!(
                 "the engine answered {code}: {}",
-                String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
+                crate::untrusted::for_log(&String::from_utf8_lossy(&body), 200)
             )),
         }
     }
@@ -597,10 +594,7 @@ impl ImageEngine for SocketEngine {
             },
             (code, body) => Err(format!(
                 "the engine answered {code}: {}",
-                String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
+                crate::untrusted::for_log(&String::from_utf8_lossy(&body), 200)
             )),
         }
     }
@@ -972,6 +966,11 @@ mod tests {
             Some("boom")
         );
         assert_eq!(load_error(b"{\"stream\":\"Loaded image: a:1\"}\n"), None);
+        // The engine's words end up in a log line, and stay on it.
+        assert_eq!(
+            load_error(br#"{"error":"boom\nnext line"}"#).as_deref(),
+            Some("boom\\nnext line")
+        );
     }
 
     /// A stub Docker on a Unix socket: the real client against real bytes.

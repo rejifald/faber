@@ -18,6 +18,7 @@ import {
   appUpdateRows,
   applyAttention,
   canDismiss,
+  cliCopyRows,
   daemonRows,
   DISMISS,
   RESTORE_ALL,
@@ -321,7 +322,7 @@ export function Popover({
     // ADR-0064: acknowledged trust changes fold into one row, and dismissed rows leave the list
     // (and its tally) for the "N dismissed" line under it.
     const { active: attention, dismissed } = applyAttention(
-      [...daemonRows(s, now), ...updateRows(s.update), ...appUpdateRows(snap.app_update), ...trustRows(s, snap.trust_shrank, now)],
+      [...daemonRows(s, now), ...updateRows(s.update), ...cliCopyRows(s.cli_copy), ...appUpdateRows(snap.app_update), ...trustRows(s, snap.trust_shrank, now)],
       s.attention,
     );
     const { shown, hidden } = foldRows(attention);

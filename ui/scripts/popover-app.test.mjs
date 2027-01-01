@@ -210,6 +210,14 @@ test('a snapshot the screen cannot draw shows the fallback, and the next one dra
   assert.match(text(), /demo\/PR-2741/);
 });
 
+test('a snapshot with a CLI copy behind the daemon draws the CLI’s line (ADR-0034)', async () => {
+  app.replies.get_snapshot = fx.cliBehind;
+  await mount();
+  assert.match(text(), /CLI 0\.3\.12 < daemon 0\.3\.13: run sudo faber upgrade-cli/);
+  await push(fx.idle);
+  assert.doesNotMatch(text(), /upgrade-cli/);
+});
+
 test('the update wait shows what the app saved until the snapshot moves, then the snapshot', async () => {
   const at = (floor) => ({ ...fx.idle, app_update: { floor_secs: floor } });
   app.replies.get_snapshot = at(3600);

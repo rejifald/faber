@@ -852,8 +852,11 @@ impl Watch {
             .then_some(StartDecision::Refuse(Reason::NoVerdict))
     }
 
-    /// Decide what to do about this runner, given what was seen of it `now`
-    /// (epoch ms).
+    /// Decide what to do about this runner, given what was seen of it `now`:
+    /// elapsed milliseconds on a monotonic clock, with no fixed origin. A watch
+    /// only ever subtracts one `now` from another, so its caller must count
+    /// every one from the same origin, and never pass the time of day, which
+    /// can step.
     pub fn step(
         &mut self,
         now: u64,
@@ -2524,43 +2527,61 @@ mod tests {
         let root = std::env::temp_dir().join(format!("faber-hook-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        // Loaded before every hook: a watchdog, so a hook that waits far past
+        // its deadline ends with its parent alive and fails its case instead
+        // of hanging the test.
+        let watchdog = root.join("watchdog.cjs");
+        std::fs::write(
+            &watchdog,
+            "setTimeout(() => process.exit(3), 60_000).unref();\n",
+        )
+        .unwrap();
         // Run the hook as the worker would, with `deliver` written into its
         // verdict directory once it waits. The shell is the hook's parent: it
-        // prints `survived` only if the hook let it live.
+        // prints `survived` only if the hook let it live. `clock` is loaded
+        // before the hook, to stand in for a wall clock that steps.
+        let run_script = |name: &str, script: String, clock: &str, deliver: Option<Delivery>| {
+            let dir = root.join(name);
+            let hook = root.join(format!("{name}.js"));
+            std::fs::write(&hook, script.replace(VERDICT_DIR, dir.to_str().unwrap())).unwrap();
+            let preload = root.join(format!("{name}-clock.cjs"));
+            std::fs::write(&preload, clock).unwrap();
+            let archive = root.join(format!("{name}.tar"));
+            let deliver_cmd = match deliver {
+                Some(d) => {
+                    std::fs::write(&archive, d.archive()).unwrap();
+                    format!(
+                        "(while [ ! -d '{dir}' ]; do sleep 0.05; done; sleep 0.2; \
+                         tar -xf '{tar}' -C '{dir}') &",
+                        dir = dir.display(),
+                        tar = archive.display()
+                    )
+                }
+                None => String::new(),
+            };
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "{deliver_cmd} node -r '{}' -r '{}' '{}'; echo survived",
+                    watchdog.display(),
+                    preload.display(),
+                    hook.display()
+                ))
+                .env("GITHUB_RUN_ID", "70")
+                .env("GITHUB_RUN_ATTEMPT", "2")
+                .output()
+                .unwrap()
+        };
+        let plan = |outcome, deadline_ms| {
+            HookPlan {
+                outcome,
+                deadline: Duration::from_millis(deadline_ms),
+            }
+            .script()
+        };
         let run =
             |name: &str, outcome: DeadlineOutcome, deadline_ms: u64, deliver: Option<Delivery>| {
-                let dir = root.join(name);
-                let script = HookPlan {
-                    outcome,
-                    deadline: Duration::from_millis(deadline_ms),
-                }
-                .script()
-                .replace(VERDICT_DIR, dir.to_str().unwrap());
-                let hook = root.join(format!("{name}.js"));
-                std::fs::write(&hook, script).unwrap();
-                let archive = root.join(format!("{name}.tar"));
-                let deliver_cmd = match deliver {
-                    Some(d) => {
-                        std::fs::write(&archive, d.archive()).unwrap();
-                        format!(
-                            "(while [ ! -d '{dir}' ]; do sleep 0.05; done; sleep 0.2; \
-                         tar -xf '{tar}' -C '{dir}') &",
-                            dir = dir.display(),
-                            tar = archive.display()
-                        )
-                    }
-                    None => String::new(),
-                };
-                std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!(
-                        "{deliver_cmd} node '{}'; echo survived",
-                        hook.display()
-                    ))
-                    .env("GITHUB_RUN_ID", "70")
-                    .env("GITHUB_RUN_ATTEMPT", "2")
-                    .output()
-                    .unwrap()
+                run_script(name, plan(outcome, deadline_ms), "", deliver)
             };
         let allow = |run_id| Delivery {
             decision: StartDecision::Allow,
@@ -2593,6 +2614,47 @@ mod tests {
         let o = run("late-allow", DeadlineOutcome::Allow, 300, None);
         assert!(survived(&o), "{o:?}");
         assert!(String::from_utf8_lossy(&o.stdout).contains("(unverified)"));
+
+        // A wall clock that steps by an hour after it is first read changes
+        // neither end of the wait. Forward: an allow delivered in time still
+        // lets the job on. Back: the deadline still comes.
+        let stepped = |by_ms: i64| {
+            format!(
+                "const real = Date.now; let reads = 0; \
+                 Date.now = () => real() + (reads++ === 0 ? 0 : {by_ms});\n"
+            )
+        };
+        let hour = 60 * 60 * 1000;
+        let o = run_script(
+            "clock-forward",
+            plan(DeadlineOutcome::Refuse, 10_000),
+            &stepped(hour),
+            Some(allow(70)),
+        );
+        assert!(survived(&o), "{o:?}");
+        assert!(o.stdout.starts_with(b"survived"), "{o:?}");
+        let o = run_script(
+            "clock-back",
+            plan(DeadlineOutcome::Refuse, 300),
+            &stepped(-hour),
+            None,
+        );
+        assert!(!survived(&o), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).contains("(no verdict)"));
+
+        // A policy whose deadline is not a number stops the job, whatever the
+        // outcome at a deadline would have been.
+        for (name, deadline) in [("word", r#""soon""#), ("null", "null")] {
+            let script = plan(DeadlineOutcome::Allow, 300);
+            let broken = script.replace(
+                r#""deadline_ms":300"#,
+                &format!(r#""deadline_ms":{deadline}"#),
+            );
+            assert_ne!(broken, script);
+            let o = run_script(&format!("deadline-{name}"), broken, "", None);
+            assert!(!survived(&o), "{name}: {o:?}");
+            assert!(String::from_utf8_lossy(&o.stdout).contains("(no verdict)"));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

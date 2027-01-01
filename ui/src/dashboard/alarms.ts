@@ -1,8 +1,8 @@
 // Everything on the daemon that needs attention, worst first: the dashboard's attention list.
 // It composes the popover's producers (popover/attention.ts, untouched) and adds the notices the
-// inline page showed that the popover folds away or lacks: the credential, the gate, the dind
-// wall and label rule, every missing image, the mirrors, the update's other phases, and the
-// speed-up hints, which only the dashboard shows (ADR faber-says-when-a-faster-way-to-run-jobs-is-off). Rows are
+// inline page showed that the popover folds away or lacks: the credential, the dind wall and label
+// rule, every missing image, the mirrors, the update's other phases, and the speed-up hints,
+// which only the dashboard shows (ADR faber-says-when-a-faster-way-to-run-jobs-is-off). Rows are
 // data; daemon and GitHub text stays in string parts, which React sets as text, never as markup.
 import { applyAttention, daemonRows, mirrorParts, retireIdent, rowIdent, sortRows, trustRows, updateRows } from '../popover/attention';
 import type { AttentionRow, Part, Severity } from '../popover/attention';
@@ -98,11 +98,6 @@ function credentialAlarms(s: DaemonState): Alarm[] {
   return out;
 }
 
-function gateAlarms(s: DaemonState): Alarm[] {
-  if (!s.gate?.allow_public_repos) return [];
-  return [alarm('gate-public', 'warn', [{ strong: 'Public repos allowed' }, ' — the one gate setting that widens what this machine runs.'])];
-}
-
 function noticeAlarms(s: DaemonState): Alarm[] {
   const seen = new Map<string, number>();
   return (s.notices || []).map((n) => {
@@ -183,13 +178,13 @@ function retirementAlarms(s: DaemonState): Alarm[] {
     .map((r) => {
       const a: Alarm = {
         ...alarm(`retire:${r.profile}`, r.urgent ? 'bad' : 'warn', [
-          { strong: `Runner retiring: ${r.profile}` },
+          { strong: `${r.unconfirmed ? 'Runner may be retiring' : 'Runner retiring'}: ${r.profile}` },
           ` — ${r.message || `actions/runner ${r.runner_version ?? ''} stops on ${r.cutoff ?? ''}`}`,
         ]),
         ident: retireIdent(r),
       };
       // Past its cutoff the runner takes no job; before it, it does.
-      return r.days_remaining < 0 ? blocking(a) : a;
+      return r.days_remaining < 0 && !r.unconfirmed ? blocking(a) : a;
     });
 }
 
@@ -373,7 +368,6 @@ export function dashboardAlarms(s: DaemonState, now: number): Alarm[] {
     ...retirementAlarms(s),
     ...gitMirrorAlarms(s),
     ...dindAlarms(s),
-    ...gateAlarms(s),
     ...encroachAlarms(s),
     ...warningAlarms(s),
     ...noticeAlarms(s),
