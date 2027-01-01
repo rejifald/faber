@@ -213,7 +213,20 @@ test('a snapshot the screen cannot draw shows the fallback, and the next one dra
 test('a snapshot with a CLI copy behind the daemon draws the CLI’s line (ADR-0034)', async () => {
   app.replies.get_snapshot = fx.cliBehind;
   await mount();
-  assert.match(text(), /CLI 0\.3\.12 < daemon 0\.3\.13: run sudo faber upgrade-cli/);
+  const title = [...document.querySelectorAll('p')].find((n) => n.textContent === 'CLI 0.3.12 < daemon 0.3.13');
+  assert.ok(title, 'the head is the row’s title');
+  assert.ok([...document.querySelectorAll('p')].some((n) => n.textContent === 'Run sudo faber upgrade-cli'), 'and the rest its line');
+  assert.equal(
+    title.closest('[title]').getAttribute('title'),
+    'CLI 0.3.12 < daemon 0.3.13: run sudo faber upgrade-cli',
+    'the hover title keeps the row’s words',
+  );
+  const before = app.calls.length;
+  await click(document.querySelector('button[aria-label="Dismiss"]'));
+  assert.ok(
+    JSON.stringify(sentSince(before)).includes(JSON.stringify(fx.cliBehind.state.cli_copy.line)),
+    'dismissed by the daemon’s whole line',
+  );
   await push(fx.idle);
   assert.doesNotMatch(text(), /upgrade-cli/);
 });
@@ -285,15 +298,16 @@ test('job groups fold at the gauge column into compact lines and "Show N more", 
   await push({ ...fx.running, state: { ...fx.running.state, inflight: groups } });
   await flush();
 
-  // 288 px of room under the 300 px gauge column (less the jobs column's 12 px padding): two
-  // 101 px groups, the 6 px hairline, two 21 px compact lines and the 22 px more row.
+  // 300 px of room beside the 300 px gauge column (the jobs column has no padding): two groups of
+  // 101 px (100 and the hairline under each), the compact box's 8 px, three 20 px lines and the
+  // 21 px more row.
   assert.equal(document.querySelectorAll('[data-group]').length, 2);
-  assert.equal(document.querySelectorAll('[data-compact]').length, 2);
+  assert.equal(document.querySelectorAll('[data-compact]').length, 3);
   const more = document.querySelector('[data-more]');
-  assert.match(more.textContent, /Show 16 more/);
+  assert.match(more.textContent, /Show 15 more/);
   assert.equal(
     more.querySelector('button').getAttribute('aria-label'),
-    'Show 16 more: 16 running',
+    'Show 15 more: 15 running',
     'the button names its tally in words',
   );
   assert.equal(document.querySelector('[data-group]').dataset.group, 'demo/PR-3000', 'the oldest group shows first');
@@ -318,7 +332,7 @@ test('job groups fold at the gauge column into compact lines and "Show N more", 
   assert.deepEqual(sentSince(mark), [['show_panel', undefined]], 'Open panel opens the panel');
   assert.ok(byText('button', 'Show fewer'), 'and does not close the list');
   await click(byText('button', 'Show fewer'));
-  assert.equal(document.querySelectorAll('[data-compact]').length, 2, 'Show fewer folds it again');
+  assert.equal(document.querySelectorAll('[data-compact]').length, 3, 'Show fewer folds it again');
 
   // Two groups fit in full: no fold, still two columns.
   await push({ ...fx.running, state: { ...fx.running.state, inflight: groups.slice(0, 2) } });
@@ -343,7 +357,7 @@ test('a folded runner failure takes the first compact line, and the tally says w
   assert.match(first.getAttribute('aria-label'), /^demo\/PR-3319, .*runner failed/, 'worst first');
   assert.equal(
     document.querySelector('[data-more] button').getAttribute('aria-label'),
-    'Show 16 more: 16 running',
+    'Show 15 more: 15 running',
     'the runner failure is a compact line, so the tally holds the rest',
   );
   assert.equal(document.querySelector('[data-group]').dataset.group, 'demo/PR-3300', 'groups shown in full keep their order');
@@ -398,7 +412,7 @@ test('an open fold closes when the window loses focus, and when nothing is folde
   assert.equal(document.querySelectorAll('[data-compact]').length, 18);
   await act(async () => window.dispatchEvent(new window.Event('blur')));
   await flush();
-  assert.equal(document.querySelectorAll('[data-compact]').length, 2, 'blur folds it');
+  assert.equal(document.querySelectorAll('[data-compact]').length, 3, 'blur folds it');
   assert.ok(document.querySelector('[data-more]'));
 
   await click(document.querySelector('[data-more] button'));
@@ -432,19 +446,20 @@ test('the attention list folds past three rows into "Show N more" with a severit
 });
 
 test('an open gate makes the gauge column taller, so the jobs fold later', async () => {
-  const groups = Array.from({ length: 20 }, (_, i) => fx.job({ pr: 3200 + i, elapsed_s: 600 - i }));
+  // Thirty, so that even with the gate open they cannot all fit as compact lines.
+  const groups = Array.from({ length: 30 }, (_, i) => fx.job({ pr: 3200 + i, elapsed_s: 600 - i }));
   await mount();
   await push({ ...fx.running, state: { ...fx.running.state, inflight: groups } });
   await flush();
   assert.equal(document.querySelectorAll('[data-group]').length, 2, 'shut: two groups in full');
 
-  // 202 px more room: two more 101 px groups in full, and the same two compact lines.
+  // 202 px more room: two more 101 px groups in full, and the same three compact lines.
   await click(document.querySelector('[data-gauges] button[aria-label^="Memory"]'));
   await flush();
   await flush();
   assert.equal(document.querySelectorAll('[data-group]').length, 4);
-  assert.equal(document.querySelectorAll('[data-compact]').length, 2);
-  assert.match(document.querySelector('[data-more]').textContent, /Show 14 more/);
+  assert.equal(document.querySelectorAll('[data-compact]').length, 3);
+  assert.match(document.querySelector('[data-more]').textContent, /Show 23 more/);
 
   await click(document.querySelector('[data-gauges] button[aria-label^="Memory"]'));
   await flush();
@@ -453,10 +468,10 @@ test('an open gate makes the gauge column taller, so the jobs fold later', async
 });
 
 test('the fold settles when a compact line is taller than the guess', async () => {
-  // A 200 px first group in 258 px of room: after it, the hairline and the more row leave 29 px,
-  // one compact line at the 23 px guess but none at the real 31. Without the remembered height
-  // the fold flips 1, 0, 1 … until React gives up and the error boundary shows the fallback.
-  Object.assign(layout, { compact: 30, gauges: 270, tall: { group: 'demo/PR-3100', height: 200 } });
+  // A 200 px first group in 258 px of room: after it and its hairline, the compact box's padding
+  // and the more row leave 28 px, one compact line at the
+  // 26 px guess but none at the real 30. Without the remembered height the fold flips 1, 0, 1 … until React gives up and the error boundary shows the fallback.
+  Object.assign(layout, { compact: 30, gauges: 258, tall: { group: 'demo/PR-3100', height: 200 } });
   try {
     const groups = Array.from({ length: 20 }, (_, i) => fx.job({ pr: 3100 + i, elapsed_s: 600 - i }));
     await mount();
@@ -552,4 +567,56 @@ test('the ⋯ menu lists Settings… with ⌘, and it sends open_settings', asyn
   const mark = app.calls.length;
   await click(item);
   assert.deepEqual(sentSince(mark), [['open_settings', undefined]]);
+});
+
+/**
+ * The popover with every kind of row at once, in two columns: attention rows and dismissed ones,
+ * a gate open, VM rows, a job group open and a fold line.
+ */
+async function mountLedger() {
+  const { state } = fx.busyBeyondCap;
+  const budget = { ...state.budget, vm: fx.running.state.budget.vm, oom_held: fx.dismissed.state.budget.oom_held };
+  await mount();
+  await push({ ...fx.busyBeyondCap, state: { ...state, budget, trust_bypasses_7d: 2, attention: fx.dismissed.state.attention } });
+  await flush();
+  await click(document.querySelector('[data-gauges] button[aria-label^="Memory"]'));
+  await click(document.querySelector('[data-group] button'));
+  await flush();
+  assert.ok(document.querySelector('[data-columns]'), 'the wide layout');
+  assert.ok(document.querySelector('[data-gauges] button[aria-expanded="true"]'), 'a gate is open');
+  assert.ok(document.querySelector('[data-group] button[aria-expanded="true"]'), 'a job group is open');
+  return document.querySelector('section');
+}
+
+test('the card is one ground', async () => {
+  const card = await mountLedger();
+  assert.ok(card.classList.contains('bg-ground'));
+  const tinted = /^(bg-red-soft|bg-amber-soft|bg-row-hover|bg-row-press|data-panel-open:bg-)/;
+  const nodes = [...card.querySelectorAll('*')];
+  const has = (n) => [...n.classList].some((c) => tinted.test(c));
+  assert.ok(nodes.some((n) => has(n) && n.classList.contains('rounded-full')), 'attention rows draw their marks');
+  const filled = nodes.filter((n) => has(n) && !n.classList.contains('rounded-full')).map((n) => n.getAttribute('class'));
+  assert.deepEqual(filled, []);
+});
+
+test('a row that opens carries a chevron', async () => {
+  const card = await mountLedger();
+  // The ⋯ trigger opens a menu and "Show changes" is a button inside a row: neither is a row.
+  const rows = [...card.querySelectorAll('button[aria-expanded]')].filter(
+    (b) => b.getAttribute('aria-label') !== 'More' && !/^(Show|Hide) changes$/.test(b.textContent),
+  );
+  const fold = card.querySelector('[data-more] button');
+  const dismissed = rows.find((b) => /dismissed$/.test(b.textContent));
+  const gates = rows.filter((b) => b.closest('[data-gauges]') && !b.closest('[data-dim]') && /^(Slots|Memory|CPU|Disk)/.test(b.getAttribute('aria-label')));
+  const groups = rows.filter((b) => b.closest('[data-group]'));
+  const vms = rows.filter((b) => b.closest('[data-gauges]') && !gates.includes(b));
+  assert.ok(gates.length && groups.length && vms.length && fold && dismissed, 'each kind of row is drawn');
+
+  for (const row of rows) {
+    const line = row === fold || row === dismissed || /^Show \d+ more/.test(row.getAttribute('aria-label') ?? '');
+    const chevron = row.querySelector(line ? 'svg.lucide-chevron-right' : 'svg.lucide-chevron-down');
+    assert.ok(chevron, `${row.getAttribute('aria-label') ?? row.textContent} has a chevron`);
+    // A disclosure's chevron turns with its row's open state.
+    if (!line) assert.ok(chevron.closest('[class*="group-data-panel-open/disclosure:rotate-180"]'));
+  }
 });

@@ -38,6 +38,8 @@ export const AllWaiting: Story = { args: { group: find(waiting, 'site') } };
 export const AllWaitingOpen: Story = { args: { group: find(waiting, 'site'), open: true } };
 
 export const Frozen: Story = { args: { group: find(pausedFrozen, 'demo/PR-2741') } };
+/** Open, each frozen job's line and node say so. */
+export const FrozenOpen: Story = { args: { group: find(pausedFrozen, 'demo/PR-2741'), open: true } };
 /** One job passed and one failed beside the running ones: both are done, the same muted pip, first. */
 export const Done: Story = { parameters: { still: true }, args: { group: find(finished, 'demo/PR-2760') } };
 /** The open group lists each finished job as done; CI's own verdict is only in its hover title. */
@@ -48,6 +50,8 @@ export const DoneOnly: Story = { parameters: { still: true }, args: { group: fin
 export const CiFailedIsDone: Story = { parameters: { still: true }, args: { group: find(finished, 'demo/PR-2763') } };
 /** Only a lingering fault is left: the row stays, red line naming the job, age since it ended. */
 export const FaultOnly: Story = { args: { group: find(finished, 'demo/PR-2764') } };
+/** Open, the fault's job line reads red, its node a fault ring. */
+export const FaultOpen: Story = { args: { group: find(finished, 'demo/PR-2764'), open: true } };
 export const OverflowBar: Story = { args: { group: find(busyOverflow, 'demo/PR-2750') } };
 export const Hover: Story = { parameters: { force: { hover: 'button' } }, args: { group: find(busy, 'demo/PR-2738') } };
 export const Open: Story = { args: { group: find(busy, 'demo/PR-2741'), open: true } };

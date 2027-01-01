@@ -1,10 +1,11 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
+import { DisclosureChevron } from '../kit';
 import { budget } from '../popover/fixtures';
 import { gaugeModels, type GaugeModel } from '../popover/gauges';
 import { StoryCard } from '../popover/StoryCard';
 import { GaugeBar } from './GaugeBar';
 
-// GaugeBar's @states, from the same model the screen builds (popover/gauges.ts), in the 240 px
+// GaugeBar's @states, from the same model the screen builds (popover/gauges.ts), in the 280 px
 // gauge column's inset.
 
 const meta = { title: 'Blocks/GaugeBar', component: GaugeBar } satisfies Meta<typeof GaugeBar>;
@@ -17,7 +18,7 @@ const gauge = (key: GaugeModel['key'], gate: string | null = null, parked = fals
 
 const column = (...gauges: GaugeModel[]) => (
   <StoryCard>
-    <div className="flex w-gauge-col flex-col px-xl py-lg">
+    <div className="flex w-gauge-col flex-col gap-lg px-xl py-lg">
       {gauges.map((g) => (
         <GaugeBar key={`${g.key}-${g.caption}`} gauge={g} />
       ))}
@@ -27,7 +28,7 @@ const column = (...gauges: GaugeModel[]) => (
 
 /** Memory, CPU and disk, none binding: each with its fit mark. */
 export const Default: Story = { render: () => column(gauge('mem'), gauge('cpu'), gauge('disk')) };
-/** Memory binds: its name marked "binds" in strong ink, and the bar filled in ink. */
+/** Memory binds: its name marked "binds", semibold, and the bar filled in ink. */
 export const Binding: Story = { render: () => column(gauge('mem', 'memory')) };
 /** Memory sized at p75 binds, with a double-digit figure: the name gives way, "binds" stays. */
 export const BindingLongCaption: Story = {
@@ -38,7 +39,7 @@ export const BindingLongCaption: Story = {
 };
 /** Memory binds while claims wait at it: amber. */
 export const BindingWhileWaiting: Story = { render: () => column(gauge('mem', 'memory', true)) };
-/** CPU not in `auto`: faint, its figure ending "not gated". */
+/** CPU not in `auto`: muted over a faint fill, its figure ending "not gated". */
 export const NotGated: Story = {
   render: () => column(gauge('cpu', null, false, budget({ cpu: { mode: 'off', budget_mcpu: 8000, reserved_mcpu: 3000 } }))),
 };
@@ -50,11 +51,21 @@ export const SlotsBinding: Story = { render: () => column(gauge('slots', 'ceilin
 export const NoFitMark: Story = {
   render: () => column(gauge('mem', null, false, budget({ headroom: null, reserved_mib: 4000 }))),
 };
+/** The caption line ends in what `end` holds, here the chevron of a row that opens. */
+export const WithAnEndMark: Story = {
+  render: () => (
+    <StoryCard>
+      <div className="flex w-gauge-col flex-col px-xl py-lg">
+        <GaugeBar gauge={gauge('mem', 'memory')} end={<DisclosureChevron />} />
+      </div>
+    </StoryCard>
+  ),
+};
 /** The loading frame: empty tracks under the captions. */
 export const Loading: Story = {
   render: () => (
     <StoryCard>
-      <div className="flex w-gauge-col flex-col px-xl py-lg">
+      <div className="flex w-gauge-col flex-col gap-lg px-xl py-lg">
         {['Memory', 'CPU', 'Disk'].map((p) => (
           <GaugeBar key={p} placeholder={p} />
         ))}

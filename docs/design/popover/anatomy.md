@@ -7,6 +7,14 @@ Reference: [`./reference/`](reference/) (frozen 2026-10-17; each artboard in `-d
 Re-rendered on 2026-11-03 from the Storybook stories, with illustrative data; the frozen originals
 stay with the legacy repository.
 
+**Superseded for the popover's look on 2026-12-31 (owner):** the card's ground, its rows, their
+fills, type and spacing are now given by [`ledger/anatomy.md`](ledger/anatomy.md) and the
+artboards beside it, with two decisions recorded:
+[one ground, ruled by hairlines](../decisions/the-popover-is-one-ground-ruled-by-hairlines.md) and
+[a row that opens carries a chevron](../decisions/a-row-that-opens-carries-a-chevron.md). This
+file still holds for the pips (§ 5 Pip strip), the daemon fields behind them and the reasons
+recorded in § 2 that the ledger does not reverse.
+
 **Built** in React in `ui/` (ADR-0042), as `ui/src/screens/Popover.tsx` and its blocks, with a
 story per state, every pip included. The done pip reads `outcomes[].conclusion`,
 which the daemon change in § 5 added under
@@ -457,7 +465,7 @@ builder plus its `.po-*` class.
 2. Attention band rows: full bleed across both columns, no gap between them, a hairline
    under the last.
 3. The columns, with a hairline under them:
-   - **gauge column**, 240 px (`w-gauge-col`), a hairline on its right: the gate rows, full
+   - **gauge column**, 240 px (`w-gauge-col`; 280 px since 2026-12-31, ledger anatomy § 8), a hairline on its right: the gate rows, full
      bleed to the column, 1 px apart, 6 px above and below the stack; then, when any,
      "Other hosts" and the peer rows; then the VMs line. An open gate makes the column taller,
      and the jobs column folds at its new height.

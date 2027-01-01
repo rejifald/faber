@@ -1,8 +1,9 @@
-import { Ellipsis, ExternalLink, Info, Pause, Play, RotateCw, TriangleAlert } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { AttentionRow } from '../blocks/AttentionRow';
+import { Ellipsis, ExternalLink, Pause, Play, RotateCw } from 'lucide-react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { AttentionRow, rowGlyph } from '../blocks/AttentionRow';
 import { CompactGroup } from '../blocks/CompactGroup';
 import { DismissedList } from '../blocks/DismissedList';
+import { FactList } from '../blocks/FactList';
 import { FoldToggle } from '../blocks/FoldToggle';
 import { GateRow } from '../blocks/GateRow';
 import { GaugeBar } from '../blocks/GaugeBar';
@@ -28,6 +29,7 @@ import {
   severityTally,
   trustRows,
   updateRows,
+  type AttentionIcon,
   type Severity,
 } from '../popover/attention';
 import { baseVersion } from '../popover/format';
@@ -38,19 +40,25 @@ import type { Inflight, Invoke, Snapshot } from '../popover/types';
 import { vmSection } from '../popover/vms';
 import { CARD_MAX, commands, fitJobs, send, settlePending, startPending, type Command, type Pending } from '../popover/wiring';
 
-/** The fold line's height before it is first drawn: an `sm` control and its gap. */
-const MORE_ROW_GUESS = 21;
-/** A compact line's height before one is drawn: `small` text, 2 px top and bottom, and its gap (22 + 1 in Storybook). */
-const COMPACT_GUESS = 23;
-/** The jobs column's own padding, top and bottom (`py-xs`): not room for the groups. */
-const JOBS_PADDING = 12;
-/** The hairline and gap over the compact lines (`border-t`, `pt-2xs`, and the column's 1 px gap). */
-const FOLD_DIVIDER = 6;
+// The fold's figures, in px (anatomy § 6.8): each stands for the classes named beside it, as the
+// jobs column draws them. Change a class there and its figure here, or the column folds a row
+// early or late.
+/** The fold line before it is first drawn: a `RowButton` of `py-xs` (6 + 6) around one `small` line (18). */
+const MORE_ROW_GUESS = 30;
+/** A compact line before one is drawn: `py-2xs` (4 + 4) around one `small` line (18). No gap between lines. */
+const COMPACT_GUESS = 26;
+/** The jobs column's own padding, top and bottom: it has none (no `py-*`), so all its height is room. */
+const JOBS_PADDING = 0;
+/** What the compact lines' box adds to its lines: `py-2xs` (4 + 4). */
+const FOLD_DIVIDER = 8;
+/** The inset hairline (`hr`, 1 px) under each group shown in full: all that separates two rows.
+ * With nothing folded, the column's last group draws none. */
+const GROUP_RULE = 1;
 /** The severity marks the attention fold's tally draws, and their words. */
-const SEVERITY: Record<Severity, { icon: typeof Info; word: string }> = {
-  bad: { icon: TriangleAlert, word: 'problem' },
-  warn: { icon: TriangleAlert, word: 'warning' },
-  info: { icon: Info, word: 'notice' },
+const SEVERITY: Record<Severity, { icon: AttentionIcon; word: string }> = {
+  bad: { icon: 'alert', word: 'problem' },
+  warn: { icon: 'alert', word: 'warning' },
+  info: { icon: 'info', word: 'notice' },
 };
 const GAUGE_PLACEHOLDERS = ['Memory', 'CPU', 'Disk'];
 
@@ -224,7 +232,7 @@ export function Popover({
   const floorLabel = floor ? `App update wait: ${floor % 3600 === 0 ? `${floor / 3600} h` : `${Math.round(floor / 60)} min`}` : 'App update wait';
 
   const header = (
-    <header className="flex items-center gap-sm py-md pr-lg pl-xl">
+    <header className="flex items-center gap-sm border-b border-border py-md pr-lg pl-xl">
       <Mark variant="logo" size="lg" />
       <span className="text-title font-semibold text-fg-strong">faber</span>
       <span className="ml-auto">
@@ -303,21 +311,29 @@ export function Popover({
   } else if (!snap) {
     body = <Loading />;
   } else if (!online) {
+    // The address it tried and why it failed, each only when the snapshot has it.
+    const tried = [
+      ...(snap.base_url ? [{ label: 'Tried', value: snap.base_url }] : []),
+      ...(snap.error ? [{ label: 'Answer', value: snap.error, word: true }] : []),
+    ];
     body = (
-      <div className="flex flex-col items-center gap-2xs px-2xl pt-xs pb-2xl text-center">
-        <span className="mb-sm flex rounded-full bg-surface-2 p-lg text-muted">
-          <Mark variant="offline" size="lg" />
-        </span>
-        <p className="text-title font-semibold text-fg-strong">Daemon offline</p>
-        <p className="text-body text-muted">faber isn’t reachable right now.</p>
-        {/* The address it tried, then why it failed, each on its own line: joined, the reason wrapped mid-phrase. */}
-        <p className="mb-lg flex flex-col font-mono text-caption wrap-break-word text-faint">
-          {snap.base_url && <span>{snap.base_url}</span>}
-          {snap.error && <span>{snap.error}</span>}
-        </p>
-        <Button size="lg" variant="primary" icon={ExternalLink} onClick={() => void send(invoke, commands.openDashboard()).catch(() => {})}>
-          Open dashboard in browser
-        </Button>
+      <div className="flex flex-col gap-lg p-xl">
+        <div className="flex items-center gap-lg rounded-md bg-surface-2 p-lg">
+          <span className="flex size-4xl shrink-0 items-center justify-center rounded-full bg-ground text-muted">
+            <Mark variant="offline" size="lg" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-body font-semibold text-fg-strong">Daemon offline</p>
+            <p className="text-small text-muted">faber isn’t reachable right now.</p>
+          </div>
+        </div>
+        {tried.length > 0 && <FactList flush facts={tried} />}
+        {/* A box of its own, so the button is as wide as its label. */}
+        <div className="flex">
+          <Button size="lg" variant="primary" icon={ExternalLink} onClick={() => void send(invoke, commands.openDashboard()).catch(() => {})}>
+            Open dashboard in browser
+          </Button>
+        </div>
       </div>
     );
   } else {
@@ -359,7 +375,7 @@ export function Popover({
     if (openGate && !gauges.some((g) => g.key === openGate)) setOpenGate(null);
     const gates = gauges.length > 0 && (
       // Each gate opens in place to say what its bar is made of (popover.md § Hero).
-      <div className="flex flex-col gap-px py-xs">
+      <div className="flex flex-col py-2xs">
         {gauges.map((g) => (
           <GateRow
             key={g.key}
@@ -392,94 +408,112 @@ export function Popover({
         />
       </>
     );
+    // Labelled whenever VM rows sit above, so a peer is never read as one (vms/anatomy.md § 6).
+    const labelHosts = !idle || vms.rows.length > 0;
     const hosts = peers.length > 0 && (
       <>
         <hr className="mx-xl border-border" />
-        <div className="flex flex-col py-xs">
-          {/* Labelled whenever VM rows sit above, so a peer is never read as one (vms/anatomy.md § 6). */}
-          {(!idle || vms.rows.length > 0) && (
-            <p className="px-xl pt-xs pb-2xs text-caption font-semibold text-faint">Other hosts</p>
-          )}
+        {/* The label brings its own top padding; without it the box pads both ends. */}
+        <div className={`flex flex-col ${labelHosts ? 'pb-2xs' : 'py-2xs'}`}>
+          {labelHosts && <p className="px-xl pt-md pb-2xs text-small font-semibold text-muted">Other hosts</p>}
           {peers.slice(0, PEERS_MAX).map((p) => (
             <PeerRow key={p.key} peer={p} />
           ))}
-          {peers.length > PEERS_MAX && <p className="px-xl text-caption text-faint">{`+${peers.length - PEERS_MAX} more hosts`}</p>}
+          {peers.length > PEERS_MAX && <p className="px-xl text-caption text-muted">{`+${peers.length - PEERS_MAX} more hosts`}</p>}
         </div>
       </>
     );
 
+    const rule = <hr className="mx-xl border-border" />;
+    // A host can report no gate, VM or peer: then nothing sits between the list and the actions row.
+    const hasSide = Boolean(gates || machines || hosts);
     body = (
       <>
         {hasAttention && (
-          <div className="flex flex-col divide-y divide-bg border-b border-border">
+          // The actions row's own hairline is enough when nothing sits between them.
+          <div className={`flex flex-col ${wide || hasSide ? 'border-b border-border' : ''}`}>
             {/* Scrolls only when the open list would take the card past the window's cap (see the layout effect). */}
             {shown.length > 0 && (
               <ScrollArea ref={attentionList} id={attentionId} maxHeight={attentionOpen ? attentionMax : undefined}>
-                <div className="flex flex-col divide-y divide-bg">
-                {(attentionOpen ? attention : shown).map((r) => (
-                  <AttentionRow
-                    key={r.key}
-                    row={r}
-                    pending={busyIn(`row:${r.key}`)}
-                    error={live.has(`row:${r.key}`) ? errors[`row:${r.key}`] : undefined}
-                    onAction={(a) => run(`row:${r.key}`, a.label, commands.row(a), a.failHint)}
-                    onDismiss={canDismiss(r) ? () => run(`row:${r.key}`, DISMISS, commands.row(dismissAction(r))) : undefined}
-                  />
-                ))}
+                <div className="flex flex-col">
+                  {(attentionOpen ? attention : shown).map((r, i) => (
+                    <div key={r.key}>
+                      {i > 0 && rule}
+                      <AttentionRow
+                        row={r}
+                        stacked={!wide}
+                        pending={busyIn(`row:${r.key}`)}
+                        error={live.has(`row:${r.key}`) ? errors[`row:${r.key}`] : undefined}
+                        onAction={(a) => run(`row:${r.key}`, a.label, commands.row(a), a.failHint)}
+                        onDismiss={canDismiss(r) ? () => run(`row:${r.key}`, DISMISS, commands.row(dismissAction(r))) : undefined}
+                      />
+                    </div>
+                  ))}
                 </div>
               </ScrollArea>
             )}
             {hidden > 0 && (
-              <FoldToggle
-                count={hidden}
-                open={attentionOpen}
-                onOpenChange={setAttentionOpen}
-                controls={attentionId}
-                tally={severityTally(foldedRows).map(({ sev, count }) => ({
-                  key: sev,
-                  count,
-                  label: SEVERITY[sev].word,
-                  mark: (
-                    <span className={`flex ${MARK[sev]}`}>
-                      <Icon icon={SEVERITY[sev].icon} size="sm" />
-                    </span>
-                  ),
-                }))}
-              />
+              <>
+                {rule}
+                <FoldToggle
+                  place="attention"
+                  count={hidden}
+                  open={attentionOpen}
+                  onOpenChange={setAttentionOpen}
+                  controls={attentionId}
+                  tally={severityTally(foldedRows).map(({ sev, count }) => ({
+                    key: sev,
+                    count,
+                    label: SEVERITY[sev].word,
+                    mark: (
+                      <span className={`flex ${MARK[sev]}`}>
+                        <Icon icon={rowGlyph(sev, SEVERITY[sev].icon)} size="sm" />
+                      </span>
+                    ),
+                  }))}
+                />
+              </>
             )}
             {dismissed.length > 0 && (
-              <DismissedList
-                rows={dismissed}
-                open={dismissedOpen}
-                onOpenChange={setDismissedOpen}
-                pending={busyIn('dismissed')}
-                error={errors.dismissed}
-                onRestore={(key) => run('dismissed', key ?? RESTORE_ALL, commands.row(restoreAction(key)))}
-              />
+              <>
+                {shown.length > 0 && rule}
+                <DismissedList
+                  rows={dismissed}
+                  open={dismissedOpen}
+                  onOpenChange={setDismissedOpen}
+                  pending={busyIn('dismissed')}
+                  error={errors.dismissed}
+                  onRestore={(key) => run('dismissed', key ?? RESTORE_ALL, commands.row(restoreAction(key)))}
+                />
+              </>
             )}
           </div>
         )}
         {wide ? (
-          <div ref={columns} data-columns className={`flex ${hasAttention ? '' : 'border-t border-border'}`}>
+          <div ref={columns} data-columns className="flex">
             <div className="w-gauge-col shrink-0 border-r border-border">
-              <div ref={gaugeColumn} data-gauges>
+              <div ref={gaugeColumn} data-gauges className="pb-sm">
                 {gates}
                 {machines}
                 {hosts}
               </div>
             </div>
             {/* Its own height, not the row's: the fold reads what the groups take. */}
-            <div ref={groupBox} className="flex min-w-0 flex-1 flex-col gap-px self-start py-xs">
+            <div ref={groupBox} className="flex min-w-0 flex-1 flex-col self-start">
               {/* Open, the column scrolls at the height it folded at (measured below): it never grows. */}
               <ScrollArea id={jobsId} maxHeight={jobsOpen ? jobsMax : undefined} fades={jobsOpen}>
-                <div className="flex flex-col gap-px">
-                  {full.map((g) => (
-                    <div key={g.key} data-group={g.key}>
-                      <JobGroup group={g} open={openGroup === g.key} onOpenChange={(open) => setOpenGroup(open ? g.key : null)} />
-                    </div>
+                <div className="flex flex-col">
+                  {full.map((g, i) => (
+                    <Fragment key={g.key}>
+                      <div data-group={g.key}>
+                        <JobGroup group={g} open={openGroup === g.key} onOpenChange={(open) => setOpenGroup(open ? g.key : null)} />
+                      </div>
+                      {/* A hairline under every group but the column's last row. */}
+                      {(i < full.length - 1 || folded.length > 0) && rule}
+                    </Fragment>
                   ))}
-                  {folded.length > 0 && (
-                    <div data-folded className="flex flex-col gap-px border-t border-border pt-2xs">
+                  {folded.length > 0 && (jobsOpen || compact.length > 0) && (
+                    <div data-folded className="flex flex-col py-2xs">
                       {(jobsOpen ? folded : compact).map((g) => (
                         <div key={g.key} data-compact>
                           <CompactGroup group={g} />
@@ -493,6 +527,7 @@ export function Popover({
               {folded.length > 0 && (jobsOpen || rest > 0) && (
                 <div ref={jobsFooter} {...(jobsOpen ? {} : { 'data-more': '' })}>
                   <FoldToggle
+                    place="jobs"
                     count={jobsOpen ? folded.length : rest}
                     open={jobsOpen}
                     onOpenChange={setJobsOpen}
@@ -510,11 +545,13 @@ export function Popover({
             </div>
           </div>
         ) : (
-          <>
-            {gates}
-            {machines}
-            {hosts}
-          </>
+          hasSide && (
+            <div className="pb-sm">
+              {gates}
+              {machines}
+              {hosts}
+            </div>
+          )
         )}
         {/* Pause is a ghost, so the row insets it until its icon sits on the card's text column; Resume is filled, so its box starts there. */}
         <div className={`flex items-center justify-between border-t border-border py-xs pr-sm ${paused ? 'pl-xl' : 'pl-2xs'}`}>
@@ -565,12 +602,11 @@ export function Popover({
       return;
     }
     for (const n of Array.from(box.querySelectorAll<HTMLElement>('[data-group]'))) {
-      // Each group's height plus the 1 px gap before the next.
-      heights.current.set(n.dataset.group ?? '', n.offsetHeight + 1);
+      heights.current.set(n.dataset.group ?? '', n.offsetHeight + GROUP_RULE);
     }
     const measured = (which: 'compact' | 'more', selector: string, guess: number) => {
       const n = box.querySelector<HTMLElement>(selector);
-      if (n) rowHeights.current[which] = n.offsetHeight + 1;
+      if (n) rowHeights.current[which] = n.offsetHeight;
       return rowHeights.current[which] ?? guess;
     };
     const next = fitJobs({
@@ -581,6 +617,7 @@ export function Popover({
       compact: measured('compact', '[data-compact]', COMPACT_GUESS),
       more: measured('more', '[data-more]', MORE_ROW_GUESS),
       divider: FOLD_DIVIDER,
+      rule: GROUP_RULE,
     });
     if (next.full !== fold.full || next.compact !== fold.compact) setFold(next);
     if (wantJobsOpen.current && next.full < groupKeys.length) {
@@ -613,7 +650,7 @@ export function Popover({
           // Escape leaves the Limits view; with the ⋯ menu open it closes the menu first.
           if (e.key === 'Escape' && view === 'limits' && !isMenuOpen) setView('main');
         }}
-        className={`relative mx-auto ${wide ? 'w-popover-wide' : 'w-popover'} rounded-lg border border-border bg-bg font-sans text-body text-fg shadow-floating`}>
+        className={`relative mx-auto ${wide ? 'w-popover-wide' : 'w-popover'} rounded-lg border border-border bg-ground font-sans text-body text-fg shadow-floating`}>
         <Beak />
         {/* The Limits view replaces the whole card, header included, as drawn (settings/anatomy.md § 6). */}
         {view === 'main' && header}
@@ -627,7 +664,7 @@ export function Popover({
 function Beak() {
   return (
     <svg width={16} height={9} viewBox="0 0 16 9" aria-hidden className="absolute right-4xl bottom-full translate-y-px">
-      <path d="M0 9 L8 1 L16 9 Z" className="fill-bg" />
+      <path d="M0 9 L8 1 L16 9 Z" className="fill-ground" />
       <path d="M0 9 L8 1 L16 9" strokeWidth={1} className="fill-none stroke-border" />
     </svg>
   );
@@ -668,12 +705,12 @@ export interface PopoverFallbackProps {
 export function PopoverFallback({ invoke }: PopoverFallbackProps) {
   return (
     <div className="pt-lg">
-      <section aria-label="faber" className="mx-auto w-popover rounded-lg border border-border bg-bg font-sans text-body text-fg shadow-floating">
-        <header className="flex items-center gap-sm py-md pr-lg pl-xl">
+      <section aria-label="faber" className="mx-auto w-popover rounded-lg border border-border bg-ground font-sans text-body text-fg shadow-floating">
+        <header className="flex items-center gap-sm border-b border-border py-md pr-lg pl-xl">
           <Mark variant="logo" size="lg" />
           <span className="text-title font-semibold text-fg-strong">faber</span>
         </header>
-        <div className="flex flex-col gap-md px-xl pb-xl">
+        <div className="flex flex-col gap-md px-xl pt-md pb-xl">
           <p role="status" className="text-body text-muted">
             The popover could not draw the daemon’s latest state. It tries again with the next one.
           </p>

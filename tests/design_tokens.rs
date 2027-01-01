@@ -464,8 +464,8 @@ fn contrast(a: Rgba, b: Rgba) -> f64 {
 const TEXT: f64 = 4.5;
 const LARGE_OR_MARK: f64 = 3.0;
 
-/// The page surfaces anything can sit on.
-const SURFACES: &[&str] = &["bg", "surface", "surface-2"];
+/// The page surfaces anything can sit on, and `ground`, which the popover card's rows rest on.
+const SURFACES: &[&str] = &["bg", "ground", "surface", "surface-2"];
 
 /// Translucent row tints (`--row-hover`, `--row-press`), checked composited over `--bg`: the
 /// popover card, where list rows sit. Every role in [`ON_SURFACES`] must hold its tier on them.

@@ -13,10 +13,12 @@ How many stories show each entry. Counted per story file.
 
 | Entry | Group | Stories |
 | --- | --- | --- |
-| Button | Kit | 20 |
+| Button | Kit | 23 |
 | Checkbox | Kit | 5 |
+| ChevronGap | Kit | 10 |
 | Dialog | Kit | 4 |
-| Disclosure | Kit | 5 |
+| Disclosure | Kit | 10 |
+| DisclosureChevron | Kit | 10 |
 | Field | Kit | 8 |
 | Icon | Kit | 1 |
 | IconButton | Kit | 12 |
@@ -31,7 +33,7 @@ How many stories show each entry. Counted per story file.
 | PeakHistogram | Kit | 6 |
 | PhaseBar | Kit | 5 |
 | Popover | Kit | 4 |
-| RowButton | Kit | 4 |
+| RowButton | Kit | 5 |
 | RowDisclosure | Kit | 4 |
 | RunStrip | Kit | 5 |
 | SampleBars | Kit | 3 |
@@ -51,7 +53,7 @@ How many stories show each entry. Counted per story file.
 | Tooltip | Kit | 5 |
 | TooltipProvider | Kit | 5 |
 | AttentionCard | Blocks | 11 |
-| AttentionRow | Blocks | 13 |
+| AttentionRow | Blocks | 15 |
 | BudgetRail | Blocks | 5 |
 | ClassDetail | Blocks | 9 |
 | CodeBlock | Blocks | 2 |
@@ -64,13 +66,13 @@ How many stories show each entry. Counted per story file.
 | DismissedList | Blocks | 5 |
 | EmptyProfiles | Blocks | 2 |
 | FacetList | Blocks | 4 |
-| FactList | Blocks | 3 |
+| FactList | Blocks | 5 |
 | FieldRow | Blocks | 21 |
-| FoldToggle | Blocks | 8 |
+| FoldToggle | Blocks | 9 |
 | GateRow | Blocks | 5 |
-| GaugeBar | Blocks | 9 |
+| GaugeBar | Blocks | 10 |
 | HostCard | Blocks | 6 |
-| JobGroup | Blocks | 13 |
+| JobGroup | Blocks | 15 |
 | KeyValueList | Blocks | 5 |
 | LimitRow | Blocks | 7 |
 | ListField | Blocks | 8 |
@@ -102,8 +104,8 @@ How many stories show each entry. Counted per story file.
 | Maintenance | Screens | 11 |
 | Memory | Screens | 9 |
 | Overview | Screens | 12 |
-| Popover | Screens | 50 |
-| PopoverFallback | Screens | 50 |
+| Popover | Screens | 52 |
+| PopoverFallback | Screens | 52 |
 | Settings | Screens | 58 |
 
 ## Kit
@@ -114,17 +116,17 @@ Base UI parts wrapped once, sized from the control ladder. Screens import these 
 
 A labelled button on the control ladder, wrapping Base UI's Button.
 
-- **Use when:** any action with a visible label. `primary` for a surface's one main action; `link` for secondary and rarely used actions; the outlined `secondary` for neutral tool buttons only; `ghost` inside dense rows; `row` for a whole row that is one button; `danger` for a confirmed destructive action, such as Remove in a confirmation row; `tone="danger"` on a secondary for an action that starts a destructive flow, such as Remove before its confirmation. For an icon alone use IconButton; for a choice of options use Menu or Select; never a raw `<button>` (ADR-0042 § 2).
+- **Use when:** any action with a visible label. `primary` for a surface's one main action; `link` for secondary and rarely used actions; the outlined `secondary` for neutral tool buttons only; `tonal`, a quiet fill with no border, for a row's one action on the card's ground; `ghost` inside dense rows; `row` for a whole row that is one button; `danger` for a confirmed destructive action, such as Remove in a confirmation row; `tone="danger"` on a secondary for an action that starts a destructive flow, such as Remove before its confirmation. For an icon alone use IconButton; for a choice of options use Menu or Select; never a raw `<button>` (ADR-0042 § 2).
 - **States:** default, hover, pressed, focus-visible, disabled, loading
 - **Source:** `src/kit/Button.tsx`
-- **Stories:** 20
+- **Stories:** 23
 
 | Prop | Type | Description |
 | --- | --- | --- |
 | `children` | `ReactNode` | The visible label. |
 | `size?` | `Size` | The ladder step (ADR-0039 § 2): `sm` inline on a row, `md` in menus and forms, `lg` a surface's own actions. |
-| `variant?` | `ButtonVariant` | How loud it is: `primary` for the one main action of a surface; `link` for secondary and rarely used actions; `secondary` (outlined, the default) for neutral tool buttons only; `ghost` in dense rows; `danger` for a confirmed destructive action. |
-| `tone?` | `ButtonTone` | `danger` makes the label red on a secondary, ghost or link button, for an action that starts a destructive flow; ignored on primary and danger. |
+| `variant?` | `ButtonVariant` | How loud it is: `primary` for the one main action of a surface; `link` for secondary and rarely used actions; `secondary` (outlined, the default) for neutral tool buttons only; `tonal` for a row's one action on the card's ground; `ghost` in dense rows; `danger` for a confirmed destructive action. |
+| `tone?` | `ButtonTone` | `danger` makes the label red on a secondary, ghost or link button, for an action that starts a destructive flow; ignored on the other variants. |
 | `icon?` | `LucideIcon` | A lucide icon drawn before the label, sized by the step. |
 | `disabled?` | `boolean` | Disables it, only while a sibling action in the same place runs; any other "can't now" stays live and says why on press. It stays focusable. |
 | `loading?` | `boolean` | Shows a spinner in place of the icon and ignores presses, keeping its label, look and focus. |
@@ -150,6 +152,15 @@ An on/off box with its label, wrapping Base UI's Checkbox. The label is part of 
 | `disabled?` | `boolean` | Shows it but refuses changes, only while a sibling action in the same place runs. |
 | `name?` | `string` | The form field name it submits under. |
 
+### ChevronGap
+
+An empty box of the chevron's size, hidden from assistive tech.
+
+- **Use when:** at the end of a row that does not open, so ages line up down a column of rows that do.
+- **States:** default
+- **Source:** `src/kit/Disclosure.tsx`
+- **Stories:** 10
+
 ### Dialog
 
 A short form that must be answered before an action runs, wrapping Base UI's Dialog. It is modal: focus moves to the first field, Escape or a press on the backdrop closes it and focus returns to where it was.
@@ -171,12 +182,12 @@ A short form that must be answered before an action runs, wrapping Base UI's Dia
 
 ### Disclosure
 
-A row that opens in place to show what is under it, wrapping Base UI's Collapsible. Drawn as a Mail-style list row (#369): full bleed, a neutral lift on hover (`row-hover`), a stronger one while pressed (`row-press`), and the open row and its content share the hover tint as one block. Its parent sets no side padding; the row's own 16 px lines its text up with the card's. The focus ring is drawn inside the row, since a full-bleed row has no room outside it.
+A row that opens in place to show what is under it, wrapping Base UI's Collapsible. Drawn as a ledger row: full bleed, no fill at rest or while open, a neutral fill on hover (`surface-2`) and a stronger one while pressed (`border-soft`). Its parent sets no side padding; the row's own 16 px lines its text up with the card's. The focus ring is drawn inside the row, since a full-bleed row has no room outside it. The block puts `DisclosureChevron` at the end of the summary's first line, and `ChevronGap` at the end of a row beside it that does not open.
 
 - **Use when:** a list row whose detail is a few lines more of the same thing: a job group and its jobs. For actions use Menu; for a page section use the surface's own heading.
 - **States:** closed, hover, pressed, open, focus-visible
 - **Source:** `src/kit/Disclosure.tsx`
-- **Stories:** 5
+- **Stories:** 10
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -185,7 +196,17 @@ A row that opens in place to show what is under it, wrapping Base UI's Collapsib
 | `title?` | `string` | Free text shown on hover: identity strings too long for the row. |
 | `open` | `boolean` | Whether the content shows. Controlled: the screen keeps one open at a time. |
 | `onOpenChange` | `(open: boolean) => void` | Called with the new state when the row is pressed. |
-| `children` | `ReactNode` | What opens under the row, on the same fill. |
+| `density?` | `keyof typeof densities` | The row's height: `tight` for a one-line fact, `normal` (the default) or `loose` for a row that leads a list. |
+| `children` | `ReactNode` | What opens under the row. It brings its own padding. |
+
+### DisclosureChevron
+
+The mark of a row that opens: down while it is shut, turned up while it is open. It reads the state of the `Disclosure` trigger around it. Decorative: the trigger's `aria-expanded` says it.
+
+- **Use when:** at the end of a `Disclosure` summary's first line. A row that does not open takes `ChevronGap`.
+- **States:** closed, open
+- **Source:** `src/kit/Disclosure.tsx`
+- **Stories:** 10
 
 ### Field
 
@@ -427,12 +448,12 @@ A button that opens a small panel of read-only content, wrapping Base UI's Popov
 
 ### RowButton
 
-A full-bleed one-line row that does something when pressed, on the grid of the list lines around it: `small` muted text, no fill, no radius and no accent, a neutral lift on hover (`row-hover`) and a stronger one while pressed (`row-press`), the focus ring drawn inside it. Its marks keep their own colours on every state.
+A full-bleed one-line row that does something when pressed, on the grid of the list lines around it: `small` medium text, no fill, no radius and no accent, a neutral fill on hover (`surface-2`) and a stronger one while pressed (`border-soft`), the focus ring drawn inside it. Its marks keep their own colours on every state.
 
 - **Use when:** the line that ends a folded list ("Show 11 more", "Open panel"). For a row that opens detail under itself use Disclosure; for a button inside a card use Button.
-- **States:** default, hover, pressed, focus-visible
+- **States:** default, normal density, hover, pressed, focus-visible
 - **Source:** `src/kit/RowButton.tsx`
-- **Stories:** 4
+- **Stories:** 5
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -442,6 +463,7 @@ A full-bleed one-line row that does something when pressed, on the grid of the l
 | `expanded?` | `boolean` | Set when the row opens or closes something: whether that is open now. |
 | `controls?` | `string` | The id of what `expanded` opens. |
 | `grow?` | `boolean` | Takes the room left in its flex row, so a sibling sits at the end. |
+| `density?` | `keyof typeof densities` | The row's height: `tight` (the default) for a line inside a card, `normal` for a popover list's last line. |
 
 ### RowDisclosure
 
@@ -778,12 +800,12 @@ One active issue on the dashboard that needs the operator, as a card: a tinted b
 
 ### AttentionRow
 
-One active issue in the popover's attention list: a full-bleed band tinted by severity (red, amber, neutral), its glyph, the issue in one or two sentences, clamped at three lines with the whole text on hover, and its inline actions on the `sm` step.
+One active issue in the popover's attention list: a row on the card's ground with a round mark for its severity (red, amber, neutral), its title, a line clamped at three lines with the whole text on hover, and its inline actions on the `md` step, the first a quiet filled button and the rest text buttons. They sit at the row's end, or under the line when `stacked`.
 
 - **Use when:** the popover's attention list, one per active issue, worst first (popover.md). Not for the healthy state: a healthy popover shows no row. An action with `confirm` asks in place first: its question and consequence, Cancel and the confirmed action, where the actions were. Focus moves to Cancel, Escape cancels, and either answer hands focus back to the action that asked. A row that does not stop jobs carries a quiet Dismiss (×) at its end (ADR-0064). A row with `details` (acknowledged trust changes) opens in place to list them.
-- **States:** bad, warn, info, with actions, action pending, action failed, confirming, dismissable, dismiss pending, dismiss failed, with details, details open
+- **States:** bad, warn, info, title only, with actions, stacked with actions, action pending, action failed, confirming, dismissable, dismiss pending, dismiss failed, with details, details open
 - **Source:** `src/blocks/AttentionRow.tsx`
-- **Stories:** 13
+- **Stories:** 15
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -793,6 +815,7 @@ One active issue in the popover's attention list: a full-bleed band tinted by se
 | `onAction?` | `(action: RowAction) => void` | Runs an action; the screen tracks it as pending until it settles. |
 | `onDismiss?` | `() => void` | Hides the row (ADR-0064); only a row that does not stop jobs gets it. Pending as `Dismiss`. |
 | `defaultDetailsOpen?` | `boolean` | Whether a row with `details` starts open (a story's open state). |
+| `stacked?` | `boolean` | Puts the actions under the line, for the 308 px card; otherwise they sit at the row's end. |
 
 ### BudgetRail
 
@@ -944,7 +967,7 @@ A dense table of rows, one per job or per run: left-aligned text, right-aligned 
 
 ### DismissedList
 
-The attention rows the operator dismissed while their cause is still active (ADR-0064 § 2), folded into one quiet line, "N dismissed", so nothing disappears silently. Pressed, it opens in place to list each row's words, muted, with its severity mark and Restore; with more than one, Restore all ends the list. No fill, radius or accent: a line of the list it ends.
+The attention rows the operator dismissed while their cause is still active (ADR-0064 § 2), folded into one quiet line, "N dismissed", so nothing disappears silently. Pressed, it opens in place to list each row's words, muted, with its severity mark and Restore; with more than one, Restore all ends the list. No fill, radius or accent: a line of the list it ends. On the popover it sits on the attention rows' grid: chevron and glyphs in the mark's column, words where the titles start. In a card (the dashboard) it keeps the tighter grid of the card's lines.
 
 - **Use when:** after the attention rows (popover) or the alarm cards (dashboard rail, Memory's warnings), only while a dismissed row is still active. Never counted in a severity tally.
 - **States:** collapsed, open, restore pending, restore failed, in a card
@@ -995,13 +1018,14 @@ The filter column of a list: groups of values, each with a count, any number of 
 The term and value lines under an open popover row: the term muted on the left, the value right-aligned, figures in mono and words in the body face. Popover density: tighter than the dashboard's KeyValueList.
 
 - **Use when:** inside an open GateRow or VmRow, listing what the row is made of. For the dashboard's facts use KeyValueList.
-- **States:** default, with a word value, long label
+- **States:** default, with a word value, long label, flush, flush with a long word value
 - **Source:** `src/blocks/FactList.tsx`
-- **Stories:** 3
+- **Stories:** 5
 
 | Prop | Type | Description |
 | --- | --- | --- |
 | `facts` | `Fact[]` | The facts, in order. |
+| `flush?` | `boolean` | No side or top padding, for a list whose parent already sets it: the offline block. |
 
 ### FieldRow
 
@@ -1026,12 +1050,12 @@ One field of the Settings form: its label and hint, a `live` or `restart` tag (o
 
 ### FoldToggle
 
-The last line of a list the popover folds. Collapsed it reads "Show N more" and tallies what is folded, one still mark and count per kind, so a failure is never only a number; pressed, the list opens in place and the line reads "Show fewer". Open in the jobs column it also offers "Open panel ↗". No fill, radius or accent: a row on the grid of the lines it ends. Never wraps.
+The last line of a list the popover folds. Collapsed it reads "Show N more" and tallies what is folded, one still mark and count per kind, so a failure is never only a number; pressed, the list opens in place and the line reads "Show fewer". Open in the jobs column it also offers "Open panel ↗". No fill, radius or accent: a row on the grid of the lines it ends, the attention rows' columns or the job rows' (`place`). Never wraps.
 
 - **Use when:** the end of a folded list: after the compact job lines (tally of pips), and after the third attention row, only when two or more are folded (tally of severities).
 - **States:** collapsed, collapsed with a runner failure folded, collapsed with severities, open, open with panel link, hover, pressed, focus-visible
 - **Source:** `src/blocks/FoldToggle.tsx`
-- **Stories:** 8
+- **Stories:** 9
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1041,6 +1065,7 @@ The last line of a list the popover folds. Collapsed it reads "Show N more" and 
 | `tally?` | `FoldTally[]` | What is folded, one entry per kind present, in the order drawn. Collapsed only. |
 | `onPanel?` | `() => void` | Open only: adds "Open panel ↗" at the right, which opens the panel window and does not toggle. |
 | `controls?` | `string` | The id of the list this opens, for `aria-controls`. |
+| `place?` | `'attention' \| 'jobs'` | The list this ends, which sets its columns: `attention` puts the chevron in the rows' mark column and the tally at the row's end; `jobs` (the default) starts the chevron on the text column and ends the tally where the pips do. |
 
 ### GateRow
 
@@ -1061,17 +1086,18 @@ One gate as a row that opens in place, like a job group: its bar is the row, and
 
 ### GaugeBar
 
-One gate in force as a row: its name, marked "binds" on the gate that limits the next job, its real figures ("5.5 / 8.0 GiB"), and a 6 px bar under them. The binding gate's caption and bar are strong ink, and amber only while something waits there, so colour on a gauge always means a job waits; a CPU gate not in `auto` is faint. Slots draw one segment per slot. A tick marks where the next typical job would no longer fit, cut out of the fill once the fill passes it. It has no padding of its own: the gate row that holds it sets that.
+One gate in force as a row: its name, marked "binds" on the gate that limits the next job, its real figures ("5.5 / 8.0 GiB"), and a 6 px bar under them. The binding gate's name is semibold and its bar ink, both amber only while something waits there, so colour on a gauge always means a job waits; a CPU gate not in `auto` is muted, its bar faint. Slots draw one segment per slot. A tick marks where the next typical job would no longer fit, cut out of the fill once the fill passes it. It has no padding of its own: the gate row that holds it sets that.
 
 - **Use when:** the summary of a GateRow, one per gate in force (popover.md § Hero); alone, the loading frame.
-- **States:** default, binding, binding while something waits, not gated, slots, slots binding, no fit mark, loading
+- **States:** default, binding, binding while something waits, not gated, slots, slots binding, no fit mark, with an end mark, loading
 - **Source:** `src/blocks/GaugeBar.tsx`
-- **Stories:** 9
+- **Stories:** 10
 
 | Prop | Type | Description |
 | --- | --- | --- |
 | `gauge?` | `GaugeModel` | The gate: its caption, figures, fill, fit mark and whether it binds. Omit for the loading frame's empty track. |
 | `placeholder?` | `string` | The loading frame's caption, shown over an empty track before the first snapshot. |
+| `end?` | `ReactNode` | Drawn after the value on the caption line: the chevron of the row that opens. |
 
 ### HostCard
 
@@ -1091,12 +1117,12 @@ Which host this dashboard is, whether it is healthy, and the other hosts in its 
 
 ### JobGroup
 
-One PR (or one workflow of a repo) in the popover: name, a pip per job and the age, with a line under it when a job is frozen or only runner faults are left. Waiting has no line: the clock pips say it waits, and the open row's job lines say why. Pressing it lists its jobs under it: name, step `i/n` (or why it waits, or how it finished), and elapsed.
+One PR (or one workflow of a repo) in the popover: name, a pip per job and the age, with a line under it when a job is frozen or only runner faults are left. Waiting has no line: the clock pips say it waits, and the open row's job lines say why. Pressing it lists its jobs under it on a rail, each job's pip as its node: name, step `i/n` (or why it waits, or how it finished), and elapsed.
 
 - **Use when:** the popover's job list, one per group, live groups first (popover/anatomy.md § 6).
 - **States:** running, mixed, all waiting, frozen, done, fault only, overflow bar, hover, open
 - **Source:** `src/blocks/JobGroup.tsx`
-- **Stories:** 13
+- **Stories:** 15
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1255,7 +1281,7 @@ A dashboard section: its heading line and the card that holds its content.
 
 ### PeerRow
 
-Another host minting runners from the same pool: `peer <instance>`, its runners as the job row's strip (a turning arc per busy runner, then a grey ring per idle one; the count and a bar past six) and when it was last seen. A peer not seen for five minutes turns amber and says `not seen` instead of pips. With no runner, `no runners`. Not pressable: there is nothing under it to open. The label says the counts in words.
+Another host minting runners from the same pool: `peer <instance>`, its runners as the job row's strip (a turning arc per busy runner, then a grey ring per idle one; the count and a bar past six) and when it was last seen. A peer not seen for five minutes turns amber and says `not seen` instead of pips. With no runner, `no runners`. Not pressable: there is nothing under it to open, so outside `dense` it ends in an empty chevron box that lines its age up with the VM rows'. The label says the counts in words.
 
 - **Use when:** the popover, under the "Other hosts" label while busy; when idle, only while stale. `dense` in the dashboard HostCard's popup.
 - **States:** fresh, all idle, stale, many runners, no runners, older daemon, dense
@@ -1463,7 +1489,7 @@ The header of a view pushed in place of another: back, title, an optional status
 
 ### VmRow
 
-One virtual machine this host runs, as a row that opens in place like a gate: an icon for its status (serving, idle, booting, stopping, unmanaged; a dashed ring while the list is stale), its kind, what it serves (`3 jobs`, a job name; nothing otherwise, the icon says the rest) and its age. No slot number: it is the supervisor's index and means nothing to a reader. Pressing it lists its state in words when it is settling, stopping or unmanaged, what it was given (CPU, memory) and, for Linux, its free disk. With none of those known it does not open. The job name is GitHub's text, set as a text node on one line.
+One virtual machine this host runs, as a row that opens in place like a gate: an icon for its status (serving, idle, booting, stopping, unmanaged; a dashed ring while the list is stale), its kind, what it serves (`3 jobs`, a job name; nothing otherwise, the icon says the rest), its age and a chevron. No slot number: it is the supervisor's index and means nothing to a reader. Pressing it lists its state in words when it is settling, stopping or unmanaged, what it was given (CPU, memory) and, for Linux, its free disk. With none of those known it does not open and has no chevron. The job name is GitHub's text, set as a text node on one line.
 
 - **Use when:** the popover's Virtual machines section, one row per VM that is not stopped.
 - **States:** serving Linux, serving macOS, idle, booting, stopping, unmanaged, open, no spec, long job name, dim
@@ -1621,7 +1647,7 @@ The tray popover (popover.md, popover/anatomy.md): does faber need me? The heade
 - **Use when:** the Tauri popover window, through `ui/popover/main.tsx`, which feeds it snapshots.
 - **States:** loading, idle, idle with a VM up, idle with a stale peer, an issue and no jobs, running, waiting, finished, busy, busy overflow, folded into compact lines, folded past the compact lines, a folded group open, folded list open, attention list open, a gate open, a gate open while jobs wait, a gate open while idle, a VM open, paused and frozen, attention rows, dismissed rows, dismissed rows open, all dismissed, trust changes acknowledged, mirror down, mirror passing through, mirror image missing, macOS jobs held, macOS VM supervisor not running, action failed, two actions in flight, VMs stale, menu open, limits view, offline
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 50
+- **Stories:** 52
 
 | Prop | Type | Description |
 | --- | --- | --- |
@@ -1648,7 +1674,7 @@ What the popover shows when a snapshot it cannot draw arrives: the header, one l
 - **Use when:** only as the popover entry's error fallback (`PopoverApp`).
 - **States:** default
 - **Source:** `src/screens/Popover.tsx`
-- **Stories:** 50
+- **Stories:** 52
 
 | Prop | Type | Description |
 | --- | --- | --- |

@@ -97,6 +97,8 @@ export interface JobsRoom {
   more: number;
   /** The hairline and gap over the compact lines. */
   divider: number;
+  /** The hairline counted in each height that the column's last group does not draw. */
+  rule?: number;
 }
 
 /** Compact lines a fold keeps room for before the more row, so folded groups still read as rows. */
@@ -110,7 +112,7 @@ export const COMPACT_MIN = 2;
  * row, and compact lines fill what is left. Infinity means all. An open group stays in full: the
  * room grows to hold it, up to the cap. The first group always shows in full.
  */
-export function fitJobs({ heights, room, cap, openIndex, compact, more, divider }: JobsRoom): { full: number; compact: number } {
+export function fitJobs({ heights, room, cap, openIndex, compact, more, divider, rule = 0 }: JobsRoom): { full: number; compact: number } {
   const known = heights.filter((h): h is number => h !== undefined);
   const guess = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 0;
   const h = heights.map((x) => x ?? guess);
@@ -120,7 +122,8 @@ export function fitJobs({ heights, room, cap, openIndex, compact, more, divider 
   let r = room;
   if (openIndex >= 0) r = Math.max(r, sum(openIndex + 1) + (openIndex < n - 1 ? tail : 0));
   r = Math.min(r, cap);
-  if (sum(n) <= r) return { full: Infinity, compact: Infinity };
+  // With every group in full, the last one ends the column and draws no hairline.
+  if (sum(n) - rule <= r) return { full: Infinity, compact: Infinity };
   const least = Math.max(1, openIndex + 1);
   for (let k = n - 1; k >= least; k--) {
     if (sum(k) + divider + (n - k) * compact <= r) return { full: k, compact: Infinity };

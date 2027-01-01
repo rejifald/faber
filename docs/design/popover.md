@@ -16,6 +16,15 @@ jobs run**, the gauges as **bars** instead of rings, a peer as a **runner
 count** with no mark (since 2026-10-31, a pip per runner), and folded job groups as **compact lines**. Its layout is
 § Layout below and [popover/anatomy.md](popover/anatomy.md) § 2 and § 6.
 
+A fourth pass was decided by the owner on 2026-12-31: **the ledger look**. The card is one
+white ground (the darkest tone in dark) ruled by hairlines, an attention row is a title and a
+line beside a round severity mark instead of a tinted band, and a row that opens ends in a
+chevron. What the popover shows and in which order did not change. Its spec is
+[popover/ledger/anatomy.md](popover/ledger/anatomy.md), with its artboards, and the two
+decisions are recorded:
+[one ground, ruled by hairlines](decisions/the-popover-is-one-ground-ruled-by-hairlines.md) and
+[a row that opens carries a chevron](decisions/a-row-that-opens-carries-a-chevron.md).
+
 The popover is what opens when the operator left-clicks faber's menu-bar icon.
 This page says what it is for and what it shows. Change it before changing the
 popover's content, so the next addition is weighed against the job rather than
@@ -65,7 +74,7 @@ and the part between the attention list and the actions row splits in two:
 └───────────────────────────────────────────────┘
 ```
 
-- The **left column** (240 px) holds this host's gauges, then its virtual
+- The **left column** (280 px since 2026-12-31; was 240) holds this host's gauges, then its virtual
   machines (§ Virtual machines), then the other hosts.
 - The **right column** holds the job groups. **Jobs never make the card
   taller:** the groups fold at the left column's height. The first groups
@@ -133,7 +142,13 @@ amber before neutral, otherwise in source order). At most three are shown; a
 "Show N more" line with a count per severity opens the rest in place, and the
 card grows to hold them ([popover/fold.md](popover/fold.md), owner 2026-10-31).
 
-A row that does not stop jobs carries a quiet Dismiss (an `sm` ghost ×, labelled "Dismiss")
+A row is drawn as a **title and a line** (owner, 2026-12-31): the row's bold head is the title,
+without its colon, and the rest of its words the line under it, in muted ink, clamped at three
+lines with the whole text in the hover title. The cut is made where the row is drawn; the
+row's words, and so what a dismissal remembers, are unchanged. A round mark at the row's start
+carries the severity.
+
+A row that does not stop jobs carries a quiet Dismiss (an `md` ghost ×, labelled "Dismiss")
 at its end ([ADR-0064](../adrs/0064-a-warning-that-does-not-stop-jobs-can-be-dismissed.md)).
 Dismissed rows still active leave the list and its tally, and fold into one quiet line under
 it, "N dismissed", which opens in place to list them, each with Restore (and Restore all for
@@ -374,8 +389,9 @@ host still holds.
 
 ### Offline
 
-When the daemon is offline, the popover collapses to the badge, the URL it
-tried and "Open dashboard in browser". The header and its ⋯ menu stay, so
+When the daemon is offline, the popover collapses to a status block (the offline mark,
+"Daemon offline" and one line), the URL it tried and the answer it got as two label and value
+rows, and "Open dashboard in browser", left-aligned at its label's width. The header and its ⋯ menu stay, so
 Quit, Start at login and the panel are still reachable; the menu shows the
 app's own version, since the daemon's is unknown.
 

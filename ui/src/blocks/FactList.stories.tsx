@@ -30,3 +30,31 @@ export const WithAWordValue: Story = {
 export const LongLabel: Story = {
   args: { facts: [{ label: 'Reserved for jobs already running on this host', value: '6.0 GiB' }] },
 };
+/** No side padding of its own: the parent's inset places it, as in the offline block. */
+export const Flush: Story = {
+  args: {
+    flush: true,
+    facts: [
+      { label: 'Tried', value: '127.0.0.1:7878' },
+      { label: 'Answer', value: 'connection refused', word: true },
+    ],
+  },
+  render: (args) => (
+    <StoryCard inset={false}>
+      <div className="p-xl">
+        <FactList {...args} />
+      </div>
+    </StoryCard>
+  ),
+};
+/** A long error from the daemon wraps beside its term and stays inside the card. */
+export const FlushLongWord: Story = {
+  ...Flush,
+  args: {
+    flush: true,
+    facts: [
+      { label: 'Tried', value: '127.0.0.1:7878' },
+      { label: 'Answer', value: 'error sending request for url (http://127.0.0.1:7878/api/state): connection refused', word: true },
+    ],
+  },
+};

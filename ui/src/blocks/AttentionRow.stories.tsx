@@ -4,9 +4,10 @@ import { click } from '../../.storybook/play';
 import { StoryCard } from '../popover/StoryCard';
 import { AttentionRow } from './AttentionRow';
 
-// AttentionRow's @states (bad, warn, info, with actions, action pending, action failed,
-// confirming, dismissable, dismiss pending, dismiss failed, with details, details open), on the card as the
-// screen places them: full bleed, no inset.
+// AttentionRow's @states (bad, warn, info, title only, with actions, stacked with actions, action
+// pending, action failed, confirming, dismissable, dismiss pending, dismiss failed, with details,
+// details open), on the card as the screen places them: full bleed, no inset, the actions stacked
+// on the 308 px card and at the row's end on the 620 px one.
 
 const bad: Row = {
   key: 'unhealthy',
@@ -15,7 +16,8 @@ const bad: Row = {
   parts: [{ strong: 'Can’t reach GitHub' }, ' — retrying each cycle. Last: ', { mono: 'GET /repos/owner/demo: 502' }],
 };
 const warn: Row = { key: 'paused', sev: 'warn', icon: 'pause', parts: [{ strong: 'Paused' }, ' — nothing new starts. Running jobs finish.'] };
-const info: Row = { key: 'app-updated', sev: 'info', icon: 'info', parts: [{ strong: 'Updated to 0.3.13' }] };
+const info: Row = { key: 'macos-cap', sev: 'info', icon: 'info', parts: [{ strong: 'macOS VMs at the cap of 2' }, ' — a third job waits.'] };
+const titleOnly: Row = { key: 'app-updated', sev: 'info', icon: 'info', parts: [{ strong: 'Updated to 0.3.13' }] };
 const staged: Row = {
   key: 'upd-staged',
   sev: 'warn',
@@ -85,26 +87,34 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const onCard = (node: React.ReactNode) => <StoryCard inset={false}>{node}</StoryCard>;
+const onWideCard = (node: React.ReactNode) => (
+  <div className="w-popover-wide rounded-lg border border-border bg-ground font-sans text-body text-fg">{node}</div>
+);
 
 export const Bad: Story = { render: (args) => onCard(<AttentionRow {...args} />) };
 export const Warn: Story = { args: { row: warn }, render: (args) => onCard(<AttentionRow {...args} />) };
 export const Info: Story = { args: { row: info }, render: (args) => onCard(<AttentionRow {...args} />) };
-export const WithActions: Story = { args: { row: staged }, render: (args) => onCard(<AttentionRow {...args} />) };
+export const TitleOnly: Story = { args: { row: titleOnly }, render: (args) => onCard(<AttentionRow {...args} />) };
+/** On the 620 px card the actions sit at the row's end. */
+export const WithActions: Story = { args: { row: staged }, render: (args) => onWideCard(<AttentionRow {...args} />) };
+/** On the 308 px card they sit under the line. */
+export const StackedWithActions: Story = { args: { row: staged, stacked: true }, render: (args) => onCard(<AttentionRow {...args} />) };
 /** The pressed action shows loading; its sibling waits, disabled, until it settles. */
-export const ActionPending: Story = { args: { row: staged, pending: 'Install now' }, render: (args) => onCard(<AttentionRow {...args} />) };
+export const ActionPending: Story = { args: { row: staged, pending: 'Install now', stacked: true }, render: (args) => onCard(<AttentionRow {...args} />) };
 export const ActionFailed: Story = {
-  args: { row: hold, error: 'Clearing a repo hold needs sudo. Run: sudo faber repo-hold clear owner/demo' },
+  args: { row: hold, stacked: true, error: 'Clearing a repo hold needs sudo. Run: sudo faber repo-hold clear owner/demo' },
   render: (args) => onCard(<AttentionRow {...args} />),
 };
 /** An action that grants more than faber would asks in place first: Cancel (focused), then Pin. */
 export const Confirming: Story = {
-  args: { row: oomHeld },
+  args: { row: oomHeld, stacked: true },
   render: (args) => onCard(<AttentionRow {...args} />),
   play: (context) => click(context, 'button', '[role="alertdialog"]'),
 };
 /** A confirm label too long for the row's width drops under Cancel and stays inside the card. */
 export const ConfirmingLongLabel: Story = {
   args: {
+    stacked: true,
     row: {
       ...hold,
       actions: [
@@ -124,12 +134,12 @@ export const ConfirmingLongLabel: Story = {
   play: (context) => click(context, 'button', '[role="alertdialog"]'),
 };
 /** A row that does not stop jobs carries a quiet Dismiss (×) at its end (ADR-0064). */
-export const Dismissable: Story = { args: { row: refused, onDismiss: () => {} }, render: (args) => onCard(<AttentionRow {...args} />) };
+export const Dismissable: Story = { args: { row: refused, stacked: true, onDismiss: () => {} }, render: (args) => onCard(<AttentionRow {...args} />) };
 /** Dismissing: the × spins until the daemon answers. */
-export const DismissPending: Story = { args: { row: refused, onDismiss: () => {}, pending: 'Dismiss' }, render: (args) => onCard(<AttentionRow {...args} />) };
+export const DismissPending: Story = { args: { row: refused, stacked: true, onDismiss: () => {}, pending: 'Dismiss' }, render: (args) => onCard(<AttentionRow {...args} />) };
 /** Dismiss failed: the daemon's answer under the words, the × ready to press again. */
 export const DismissFailed: Story = {
-  args: { row: refused, onDismiss: () => {}, error: 'faber answered 503' },
+  args: { row: refused, stacked: true, onDismiss: () => {}, error: 'faber answered 503' },
   render: (args) => onCard(<AttentionRow {...args} />),
 };
 /** Acknowledged trust changes, folded into one quiet row that opens to list them. */
