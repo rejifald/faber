@@ -758,6 +758,31 @@ The menu-bar app and the CLI copy follow on their own terms
   `sudo faber upgrade-cli` copies the daemon's binary, checks the copy against its
   signed release, and asks before installing it. `sudo faber setup` runs it first.
 
+### Moving from v0.4.0 to v0.5.0
+
+v0.5.0 carries security fixes, so update every Mac. Before it does, check these. Any of
+them can change what a host or a workflow does.
+
+- **A service named `run` is refused** ([Tie a runner to its run](#tie-a-runner-to-its-run)).
+  Rename it first: an update that fails the new config check is not installed.
+- **Docker runners wait for faber's verdict when a job starts,** and a refused job stops
+  before its first step. A runner image of your own must
+  [let the hook run](#what-the-image-must-do).
+- **A profile's `env` can't name `RUNNER_JITCONFIG` or `ACTIONS_RUNNER_HOOK_JOB_STARTED`.**
+  `faber check-config` refuses it, and a daemon that boots with one leaves it out.
+- **More changes take `sudo`:** the discovery `topic`, adding a repo to `[host] dind_repos`
+  or removing the key, and shortening the job-start deadline.
+- **`faber auth set` has no `--expires`.** The token's expiry comes from GitHub only, so a
+  script that passes the option fails.
+- **With `disk_admission_floor_gib` set, a macOS VM job can be stopped** when free space
+  is critically low, and faber does not retry it.
+- **`install.sh` installs a verified release** and builds nothing. `--ref` and `--dir`
+  stop it; [build from source](manual-update.md) instead.
+
+After the update, run `sudo faber upgrade-cli`, then `sudo faber setup`. Updates replace
+the binaries but not what only setup writes, such as the job that reloads the macOS VM
+supervisor when it has been unloaded.
+
 ### A Mac on a build older than v0.4.0
 
 v0.4.0 is the first release from this repository. An older build may refuse every
