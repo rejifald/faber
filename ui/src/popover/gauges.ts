@@ -19,7 +19,7 @@ export interface GaugeModel {
   mark?: number | null;
   /** CPU not in `auto`: drawn faint, as a gate that holds nothing. */
   off?: boolean;
-  /** The binding gate: `ok` takes the accent, `warn` (something waits) amber; its caption gains "binds". */
+  /** The binding gate: `ok` is strong ink, `warn` (something waits) amber; its caption gains "binds". */
   bind?: 'ok' | 'warn';
   /** The facts in words, for a screen reader and the hover title. */
   aria: string;

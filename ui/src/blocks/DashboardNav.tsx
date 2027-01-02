@@ -17,7 +17,7 @@ export interface DashboardNavItem {
   /** What the count is: a `number` (mono, the default) or a `word` such as "Paused" (the sans face). Stated, never guessed from the text. */
   countKind?: 'number' | 'word';
   /** `amber` or `red` turns the count loud; omit for a quiet count. On the selected row every
-   * count takes the row's accent text: faint and red fail contrast on the accent wash. */
+   * count takes the ink: faint fails contrast on the row's neutral fill. */
   countTone?: 'amber' | 'red';
   /** The count in words ("7 faults"), added to the link's accessible name. */
   countLabel?: string;
@@ -93,15 +93,15 @@ export function DashboardNav({ items, selected, mode, onSelect, version, host, f
                   }
                   aria-current={isSelected ? current : undefined}
                   aria-label={i.countLabel ? `${i.label}, ${i.countLabel}` : undefined}
-                  className={`${link} ${isSelected ? 'bg-accent-soft font-semibold text-accent-text' : 'text-fg hover:bg-border-soft'}`}
+                  className={`${link} ${isSelected ? 'bg-border font-semibold text-fg-strong' : 'text-fg hover:bg-border-soft'}`}
                 >
-                  <span className={isSelected ? '' : 'text-muted'}>
+                  <span className={isSelected ? 'text-accent-text' : 'text-muted'}>
                     <Icon icon={i.icon} />
                   </span>
                   {i.label}
                   {i.count !== undefined && (
                     <span
-                      className={`ml-auto ${i.countKind === 'word' ? 'font-sans' : 'font-mono'} text-caption ${isSelected ? 'text-accent-text' : i.countTone ? countTone[i.countTone] : 'font-normal text-faint'}`}
+                      className={`ml-auto ${i.countKind === 'word' ? 'font-sans' : 'font-mono'} text-caption ${isSelected ? 'text-fg' : i.countTone ? countTone[i.countTone] : 'font-normal text-faint'}`}
                     >
                       {i.count}
                     </span>

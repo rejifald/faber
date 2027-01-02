@@ -323,6 +323,12 @@ never copy them elsewhere. Every pull request that changes UI (a screen, block, 
 component, token, copy, icon or navigation) is reviewed against them before it merges,
 and one with open design-review changes does not merge.
 
+A design decision, with its reasons, what was considered and where else the old shape
+lived, is recorded in [`docs/design/decisions/`](docs/design/decisions/README.md), one
+file per decision. The guidelines state the rule and link the record, and an accepted
+record binds a review as a guideline does. Read the record before changing a rule it
+decides, and write one, with its sweep, when a change adopts a new direction.
+
 ## Issue and pull request numbers
 
 A bare `#123` in text that came with the code from the earlier repository refers to

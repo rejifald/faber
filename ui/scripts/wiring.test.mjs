@@ -169,6 +169,9 @@ test('the jobs column folds at the gauge column: full groups, then compact lines
   const height = ({ full, compact }, heights) =>
     heights.slice(0, full).reduce((a, b) => a + b, 0) + base.divider + compact * base.compact + base.more;
   // Everything fits: nothing folds.
+  // The column's last group draws no hairline, so its 1 px is not counted against the room.
+  assert.deepEqual(w.fitJobs({ ...base, heights: [101, 101], room: 201, rule: 1 }), { full: Infinity, compact: Infinity });
+  assert.notEqual(w.fitJobs({ ...base, heights: [101, 101], room: 200, rule: 1 }).full, Infinity);
   assert.deepEqual(w.fitJobs({ ...base, heights: [40, 40], room: 200 }), { full: Infinity, compact: Infinity });
   // Six 40 px groups in 200 px: three in full and three compact lines show them all, with no more row.
   assert.deepEqual(w.fitJobs({ ...base, heights: Array(6).fill(40), room: 200 }), { full: 3, compact: Infinity });

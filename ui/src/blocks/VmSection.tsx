@@ -24,8 +24,8 @@ export interface VmSectionProps {
  */
 export function VmSection({ rows, asOf, dim, openKey = null, onOpenChange }: VmSectionProps) {
   return (
-    <section aria-label="Virtual machines" className="flex flex-col gap-px py-xs">
-      <p className="flex items-baseline justify-between gap-sm px-xl pt-2xs pb-3xs text-caption text-faint">
+    <section aria-label="Virtual machines" className="flex flex-col pb-2xs">
+      <p className="flex items-baseline justify-between gap-sm px-xl pt-md pb-2xs text-small text-muted">
         <span className="font-semibold">Virtual machines</span>
         {asOf && <span className="font-mono whitespace-nowrap">{asOf}</span>}
       </p>

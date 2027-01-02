@@ -1,4 +1,4 @@
-import { Button, Disclosure } from '../kit';
+import { Button, Disclosure, DisclosureChevron } from '../kit';
 import type { GateFact, GaugeModel } from '../popover/gauges';
 import { FactList } from './FactList';
 import { GaugeBar } from './GaugeBar';
@@ -28,18 +28,27 @@ export function GateRow({ gauge, facts, open, onOpenChange, onAdjust }: GateRowP
   const figures = facts.filter((f) => !f.waits && f.value);
   const waits = facts.filter((f) => f.waits);
   return (
-    <Disclosure summary={<GaugeBar gauge={gauge} />} label={gauge.aria} open={open} onOpenChange={onOpenChange}>
+    <Disclosure
+      density="normal"
+      summary={<GaugeBar gauge={gauge} end={<DisclosureChevron />} />}
+      label={gauge.aria}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
       <FactList facts={figures.map((f) => ({ label: f.label, value: f.value ?? '' }))} />
       {/* A wait line is a sentence, not a term with a value: it sits after the list. */}
       {waits.map((f) => (
-        <p key={f.label} className="truncate px-xl pt-3xs text-small text-amber">
+        <p key={f.label} className="truncate px-xl pt-2xs text-small font-medium text-amber">
           {f.label}
         </p>
       ))}
-      <span className="flex px-sm pt-2xs">
-        <Button size="sm" variant="link" onClick={onAdjust}>
-          Adjust limits
-        </Button>
+      <span className="flex px-xl pt-2xs pb-xs">
+        {/* Pulled out by the link button's own padding, so its label starts where the terms do. */}
+        <span className="-ml-md flex">
+          <Button size="md" variant="link" onClick={onAdjust}>
+            Adjust limits
+          </Button>
+        </span>
       </span>
     </Disclosure>
   );

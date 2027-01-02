@@ -44,8 +44,11 @@ All by the owner on 2026-10-31.
 - **Both close when the popover closes** (owner, 2026-10-31): each open starts at the glance
   view. Open gates and job groups keep their current behaviour.
 - **Look:** the line has no fill, no radius and no accent. It is a row on the same grid as a
-  compact line (jobs) or an attention row's padding (attention), `text-small`, `text-muted`, with
-  the row-hover and row-press tints.
+  compact line (jobs) or an attention row's padding (attention), `text-small`, with a
+  `surface-2` fill on hover and `border-soft` while pressed. Since 2026-12-31 its classes are
+  given by [`ledger/anatomy.md`](ledger/anatomy.md) § 5 (FoldToggle, RowButton): medium weight in
+  `text-fg`, `py-xs`, and in the attention list the chevron sits under the rows' marks. Where
+  the token lines below differ, the ledger anatomy wins.
 
 - **The tally's counts are `text-muted`; only its marks carry colour** (owner, 2026-10-31,
   #450 design review). The attention tally draws red and amber issues with the same
@@ -132,7 +135,7 @@ a tally that only opens the panel (direction A); dropping compact lines for a pl
   "Open panel". A 24 px fade (`--bg` to transparent) shows at the top once scrolled and at the
   bottom while more is below. The column's height does not change when it opens.
 - **Attention list, collapsed:** three rows, then `FoldToggle` with the severity tally, at
-  the attention band's horizontal padding, on `--bg`, above the band's hairline.
+  the attention rows' horizontal padding, on the card's ground, above the block's hairline.
 - **Attention list, open:** every row, then the open `FoldToggle` ("Show fewer", no panel link).
   The card grows. When it would pass `maxHeight`, the attention rows (not the toggle) get a
   `max-height` and scroll.

@@ -19,7 +19,7 @@ const meta = {
     ),
   },
   render: (args) => (
-    <div className="flex w-popover flex-col rounded-lg border border-border bg-bg font-sans text-body text-fg">
+    <div className="flex w-popover flex-col rounded-lg border border-border bg-ground font-sans text-body text-fg">
       <RowButton {...args} />
     </div>
   ),
@@ -28,6 +28,8 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {};
+/** The popover's fold lines and its dismissed line. */
+export const Normal: Story = { args: { density: 'normal' } };
 export const Hover: Story = { parameters: { force: { hover: 'button' } } };
 export const Pressed: Story = { parameters: { force: { pressed: 'button' } } };
 export const FocusVisible: Story = { parameters: { force: { 'focus-visible': 'button' } } };

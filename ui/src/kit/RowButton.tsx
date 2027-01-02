@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react';
 import { cx, focusRingInset } from './ladder';
 
+/** The row's vertical padding per density: 2 and 6 px. */
+const densities = { tight: 'py-3xs', normal: 'py-xs' } as const;
+
 export interface RowButtonProps {
   /** What the row says: text and small marks, on one line. */
   children: ReactNode;
@@ -14,19 +17,21 @@ export interface RowButtonProps {
   controls?: string;
   /** Takes the room left in its flex row, so a sibling sits at the end. */
   grow?: boolean;
+  /** The row's height: `tight` (the default) for a line inside a card, `normal` for a popover list's last line. */
+  density?: keyof typeof densities;
 }
 
 /**
  * A full-bleed one-line row that does something when pressed, on the grid of the list lines
- * around it: `small` muted text, no fill, no radius and no accent, a neutral lift on hover
- * (`row-hover`) and a stronger one while pressed (`row-press`), the focus ring drawn inside it.
+ * around it: `small` medium text, no fill, no radius and no accent, a neutral fill on hover
+ * (`surface-2`) and a stronger one while pressed (`border-soft`), the focus ring drawn inside it.
  * Its marks keep their own colours on every state.
  *
  * @useWhen the line that ends a folded list ("Show 11 more", "Open panel"). For a row that opens
  * detail under itself use Disclosure; for a button inside a card use Button.
- * @states default, hover, pressed, focus-visible
+ * @states default, normal density, hover, pressed, focus-visible
  */
-export function RowButton({ children, onClick, label, expanded, controls, grow = false }: RowButtonProps) {
+export function RowButton({ children, onClick, label, expanded, controls, grow = false, density = 'tight' }: RowButtonProps) {
   return (
     <button
       type="button"
@@ -35,8 +40,9 @@ export function RowButton({ children, onClick, label, expanded, controls, grow =
       aria-controls={controls}
       onClick={onClick}
       className={cx(
-        'group/row flex min-w-0 items-center gap-sm px-xl py-3xs text-left text-small whitespace-nowrap text-muted',
-        'cursor-default select-none hover:bg-row-hover active:bg-row-press',
+        'group/row flex min-w-0 items-center gap-sm px-xl text-left text-small font-medium whitespace-nowrap text-fg',
+        densities[density],
+        'cursor-default select-none hover:bg-surface-2 active:bg-border-soft',
         grow && 'flex-1',
         focusRingInset,
       )}

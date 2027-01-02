@@ -60,8 +60,8 @@ export function FacetList({ groups, selected, onChange }: FacetListProps) {
                   >
                     {i.tone && <StatusDot tone={i.tone} />}
                     <span className="min-w-0 flex-1 truncate text-left">{i.label}</span>
-                    {/* Faint fails contrast on the accent wash, so an on row's count takes the accent text. */}
-                    <span className="font-mono text-caption font-normal text-faint group-data-pressed/toggle:text-accent-text">{i.count}</span>
+                    {/* Faint fails contrast on the on row's fill, so its count takes the ink. */}
+                    <span className="font-mono text-caption font-normal text-faint group-data-pressed/toggle:text-fg">{i.count}</span>
                   </ToggleRow>
                 );
               })}
