@@ -248,8 +248,9 @@ impl Seen {
     }
 }
 
-const UNMANAGED: &str = "an older launcher runs it that this supervisor cannot speak to; it is \
-                         left alone until it exits";
+/// Another release's: an older one, or after a rollback a newer one.
+const UNMANAGED: &str = "another release's launcher runs it, and this supervisor cannot speak to \
+                         it; it is left alone until it exits";
 
 /// A bring-up that did not reach service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,7 +803,7 @@ impl OffSink for std::sync::Arc<crate::limiter::Limiter> {
 /// - `in_service`: `Some` with no job left stops it. Jobs left, or `None` (Docker
 ///   unread, which is not "none", ADR-0011 §5), wait [`EngineTimeouts::watch`]
 ///   and pass again; the sink is told what is left.
-/// - `unmanaged`: an older launcher runs it, left alone until it exits.
+/// - `unmanaged`: another release's launcher runs it, left alone until it exits.
 /// - Any other state serves no Docker, so no job can run in it: stopped at once.
 /// - A stop not confirmed leaves the VM counted, and is tried again after the
 ///   driver's back-off.

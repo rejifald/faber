@@ -188,7 +188,9 @@ only, until the agent takes it, and never logged.
 
 The version is recorded in the child's claim marker and never changes for its life. A
 supervisor adopts only versions in `supportedChildProtocols` (`Sources/Proto.swift`); a
-release that drops one says so, and children on it finish as `unmanaged`.
+release that drops one says so, and children on it finish as `unmanaged`. Children may start
+on a new version only once every release a host can roll back to reads it: see *The
+versioning rule* in [docs/vm-supervisor-protocol.md](../docs/vm-supervisor-protocol.md).
 
 ## The guest agent
 

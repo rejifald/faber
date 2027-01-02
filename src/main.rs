@@ -1168,6 +1168,24 @@ async fn cli() -> anyhow::Result<()> {
                     }
                 }
 
+                // A rollback restores files, not the running supervisor: one
+                // still on the other build refuses every VM start (ADR-0026).
+                // Off probation this asks it, once, onto the launcher on disk;
+                // on probation it does nothing. In a task of its own, because
+                // it waits for launchd.
+                if let Some(paths) = update_paths.clone() {
+                    let handle = update_handle.clone();
+                    tokio::spawn(async move {
+                        faber::update::restart_skewed_supervisors(
+                            on_probation,
+                            &paths,
+                            env!("FABER_VERSION"),
+                            &handle,
+                        )
+                        .await;
+                    });
+                }
+
                 // ADR-0028 addendum B: the week's allowed trust-widening changes,
                 // seeded from the audit log the orchestrator just opened, so a
                 // restart cannot take one off the notice.
