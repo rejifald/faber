@@ -18,9 +18,10 @@ export interface ToggleRowProps {
 
 /**
  * A whole row that switches on and off, wrapping Base UI's Toggle: a filter value in a list of
- * several that may all be on at once. On, it rests on the accent wash in accent text, as the
- * dashboard nav's selected row does; children that colour themselves should follow the
- * `data-pressed` state (a count turns `text-accent-text`, since faint fails on the wash).
+ * several that may all be on at once. On, it rests on a neutral fill in strong, semibold ink, as
+ * the dashboard nav's selected row does, never on the accent
+ * (decisions/the-accent-is-a-mark-never-a-surface.md); children that colour themselves should
+ * follow the `data-pressed` state (a count turns `text-fg`, since faint fails on the fill).
  *
  * @useWhen one of many independent filter values in a column (Activity's facets). For one choice
  * among a few use SegmentedControl; for a setting use Switch.
@@ -33,8 +34,9 @@ export function ToggleRow({ pressed, onPressedChange, children, size = 'md', wei
       onPressedChange={(next) => onPressedChange(next)}
       className={cx(
         buttonClass(size, 'row', false),
-        'group/toggle w-full data-pressed:bg-accent-soft data-pressed:text-accent-text',
-        weight === 'regular' && 'font-normal!',
+        'group/toggle w-full data-pressed:bg-border data-pressed:text-fg-strong',
+        // A regular row turns semibold when on: the fill alone is what a hovered off row shows.
+        weight === 'regular' && 'font-normal! data-pressed:font-semibold!',
       )}
     >
       {children}

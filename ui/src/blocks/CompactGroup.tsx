@@ -1,5 +1,5 @@
+import { ChevronGap } from '../kit';
 import { worstPip, type Group } from '../popover/groups';
-import { Pipe } from './Pipe';
 import { PipStrip } from './PipStrip';
 
 export interface CompactGroupProps {
@@ -19,18 +19,14 @@ export interface CompactGroupProps {
 export function CompactGroup({ group }: CompactGroupProps) {
   const pip = worstPip(group);
   return (
-    <div role="group" aria-label={group.label} title={group.title} className="flex items-center gap-sm px-xl py-3xs text-small">
+    <div role="group" aria-label={group.label} title={group.title} className="flex items-center gap-sm px-xl py-2xs text-small">
       <span className="min-w-0 flex-1 truncate text-muted">
         {group.name}
-        {group.workflow && (
-          <>
-            <Pipe />
-            {group.workflow}
-          </>
-        )}
+        {group.workflow && ` ${group.workflow}`}
       </span>
       {pip && <PipStrip pips={[pip]} />}
-      <span className="w-age shrink-0 text-right font-mono text-caption whitespace-nowrap text-faint">{group.age}</span>
+      <span className="w-age shrink-0 text-right font-mono text-small whitespace-nowrap text-muted">{group.age}</span>
+      <ChevronGap />
     </div>
   );
 }

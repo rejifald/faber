@@ -488,8 +488,8 @@ takes `scripts/*.test.mjs`):
   bypass).
 - **Props:** `field`, `value`, `profile?`, `pending?` (the narrowed value, unsaved), `onNarrow`,
   `onUndo`.
-- **States:** at rest; narrowing pending (`bg-accent-soft`, "<old> → <new>", "Unsaved. Narrows, no
-  sudo needed.", *Undo*); command copied ("Copied", 2 s, `role="status"`).
+- **States:** at rest; narrowing pending (`bg-surface-2`, "<old> → <new>", "Unsaved. Narrows, no
+  sudo needed." in `text-accent-text`, *Undo*); command copied ("Copied", 2 s, `role="status"`).
 - **A11y:** the command is a `code` element; the copy `IconButton` is labelled "Copy command".
 - **Content:** the command comes from `sudoCmd`, never built by string concatenation in the
   component. A command wraps onto as many lines as it needs, breaking anywhere; it is never cut
@@ -507,8 +507,8 @@ takes `scripts/*.test.mjs`):
   `remove` (a remove `IconButton` on every item, the add command below); `remove-keep-one`
   (as remove, and removing the last item is refused with the amber note of `Trust.png`, states);
   `add` (an add row, no remove buttons, the remove command below).
-- **States:** default; item removed, unsaved (`bg-accent-soft`, struck through, "Removed",
-  *Undo*); item added, unsaved (`bg-accent-soft`, "Added", *Undo*); invalid entry (red border,
+- **States:** default; item removed, unsaved (`bg-surface-2`, struck through, "Removed",
+  *Undo*); item added, unsaved (`bg-surface-2`, "Added", *Undo*); invalid entry (red border,
   `item.error` with `item.example`); duplicate ("<item> is already listed", amber); empty (the
   field's own empty line, then the add row if it has one); every item removed (amber note when
   that refuses everything, Events).
@@ -563,7 +563,9 @@ takes `scripts/*.test.mjs`):
 - **What:** `config.toml` as text, the last nav item.
 - **Fidelity:** as drawn in `Raw.png`: title, a hint, the path in mono, then a bordered editor
   with a line-number gutter (`bg-surface-2`, `text-muted`, right-aligned) and the text in mono
-  12 px with 20 px lines; changed lines tinted `bg-accent-soft`, an error line `bg-red-soft`.
+  12 px with 20 px lines; a changed line lifted in `bg-surface-2` with its number in
+  `text-accent-text`, semibold (the accent is a mark, never a surface: the tint was
+  `bg-accent-soft` as drawn), an error line `bg-red-soft`.
 - **Build:** a kit-styled `textarea` (a new kit part `TextArea`, `mono`, no wrap, spellcheck
   off, tab inserts two spaces) beneath an `aria-hidden` overlay that draws the tints, with the
   gutter scrolling with it. No highlighting library.

@@ -16,7 +16,7 @@ const meta = { title: 'Kit/Button', component: Button, args: { children: 'Pause'
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const VARIANTS: ButtonVariant[] = ['primary', 'secondary', 'ghost', 'link', 'row', 'danger'];
+const VARIANTS: ButtonVariant[] = ['primary', 'secondary', 'tonal', 'ghost', 'link', 'row', 'danger'];
 const SIZES: Size[] = ['sm', 'md', 'lg'];
 
 const everyVariant = (props: Partial<Parameters<typeof Button>[0]> = {}) =>
@@ -43,6 +43,16 @@ export const Default: Story = { render: () => <>{everyVariant()}</> };
 
 export const HoverPrimary = forced('hover', 'primary');
 export const HoverSecondary = forced('hover', 'secondary');
+/** A row's one action on the card's ground: a quiet fill, no border; `link` buttons follow it. */
+export const Tonal: Story = {
+  render: () => (
+    <>
+      <Button variant="tonal">Reconcile</Button>
+      <Button variant="link">Details</Button>
+    </>
+  ),
+};
+export const HoverTonal = forced('hover', 'tonal');
 export const HoverGhost = forced('hover', 'ghost');
 export const HoverRow = forced('hover', 'row');
 export const HoverLink = forced('hover', 'link');
@@ -59,6 +69,7 @@ export const HoverDanger = forced('hover', 'danger');
 
 export const PressedPrimary = forced('pressed', 'primary');
 export const PressedSecondary = forced('pressed', 'secondary');
+export const PressedTonal = forced('pressed', 'tonal');
 export const PressedGhost = forced('pressed', 'ghost');
 export const PressedLink = forced('pressed', 'link');
 

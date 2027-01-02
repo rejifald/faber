@@ -13,10 +13,13 @@ end hold for any user interface (§ General rules); a faber rule that departs fr
 and gives the reason (§ Overrides of the general rules).
 
 A design review reads this file on every UI PR, and each heading below becomes a row of the
-review.
+review. It also reads every accepted [design decision record](decisions/README.md) (DDR) whose
+**applies-to** names a surface the PR touches.
 
 Each rule says **why** and how it is **enforced**: `test` or `review`. Its source is an ADR, a
-design doc, or an owner decision with its date.
+design doc, a DDR, or an owner decision with its date. A rule decided in a DDR is stated here in
+a line or two and links its record, which holds the reasoning, what was considered, and the
+sweep.
 
 faber has two surfaces:
 
@@ -64,8 +67,17 @@ faber has two surfaces:
   then the gauges, then jobs, then one quiet line each for everything else. In two columns the
   gauges lead the left column and jobs fill the right one, so the order still reads left to
   right. Change `popover.md` before changing what the popover shows. Its look is specified by
-  [`popover/anatomy.md`](popover/anatomy.md). *Source:* owner, 2026-10-17 and 2026-10-26.
+  [`popover/ledger/anatomy.md`](popover/ledger/anatomy.md) (owner, 2026-12-31); the pips, the
+  fold and the daemon fields behind them stay as [`popover/anatomy.md`](popover/anatomy.md) and
+  [`popover/fold.md`](popover/fold.md) give them. *Source:* owner, 2026-10-17 and 2026-10-26.
   *Enforced:* review.
+- **The popover is one ground, ruled by hairlines**
+  ([DDR](decisions/the-popover-is-one-ground-ruled-by-hairlines.md)). Every row rests on
+  `ground`; a full-bleed hairline parts the card's regions and an inset one the rows of a list;
+  no row, band or opened row has a fill of its own. Words are sans and values mono, and two
+  facts side by side are parted by weight. *Source:* owner, 2026-12-31. *Enforced:* the kit's
+  `Disclosure` and `RowButton`, test (`ui/scripts/popover-app.test.mjs`), and review for where
+  the hairlines sit.
 - **Jobs never make the popover taller.** In two columns the job groups fold at the gauge
   column's height: the first groups in full, then one compact line per further group, then
   "Show N more", which opens the rest in place without making the column taller
@@ -76,6 +88,14 @@ faber has two surfaces:
   One exception: while a dismissed row's cause is still active, its "N dismissed" line stays,
   even with every other row gone ([ADR-0064](../adrs/0064-a-warning-that-does-not-stop-jobs-can-be-dismissed.md)
   § 2: nothing disappears silently). *Source:* owner, 2026-11-01 (#483 design review).
+- **Each fact appears once per surface**
+  ([DDR](decisions/each-fact-appears-once-per-surface.md)). A dashboard screen states a fact and
+  offers an action once: when the shell and the view inside it would both show it, the view
+  keeps it. So the sidebar's update card is not drawn on a view that offers the update itself,
+  Maintenance in its Updates tile and Overview in its alarm until that is dismissed. A nav count
+  is the way to a fact, not a second copy. *Why:* with an update ready, Maintenance and Overview
+  each drew Install now twice. *Source:* owner, 2026-12-25. *Enforced:* test
+  (`ui/scripts/dashboard.test.mjs`) for the update; review for anything new in the shell.
 
 ## Navigation
 
@@ -94,7 +114,8 @@ faber has two surfaces:
   and the front door's one list of view paths (`src/control.rs`).
 
 - **Left-click on the menu-bar icon opens the popover.** It closes on blur. Its **⋯** menu
-  holds the panel, the dashboard, Start at login, and Quit. *Source:* `popover.md`.
+  holds Limits, Settings, the panel, the dashboard in the browser, Start at login, the app's
+  update wait, and Quit. *Source:* `popover.md`.
 - **The ⋯ menu is HTML drawn as a macOS menu, not a native `NSMenu`,** because a native menu
   takes key focus and the popover closes on blur. Escape or a click outside closes it.
   ⌘⇧F and ⌘Q work with the menu closed. *Source:* `popover.md`, owner 2026-10-17.
@@ -116,7 +137,7 @@ faber has two surfaces:
 - **Contrast meets WCAG AA:** 4.5:1 for text, 3:1 for large text and UI marks (focus rings,
   tab underlines, checkboxes, status dots, note markers), in both themes and on every page
   surface. Accent-coloured text, focus rings, tab underlines and checkboxes use
-  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the gauge arc, the budget
+  `--accent-text`. `--accent` is held to 3:1 as a mark and fill (the budget
   bar, the primary behind `--accent-ink`, the logo); it is too light for text.
   *Why:* the dashboard's light mode put amber links on the page at 2.69:1. *Source:* owner,
   2026-10-18. *Enforced:* test (`tests/design_tokens.rs`, over the token pairs in
@@ -135,9 +156,29 @@ faber has two surfaces:
 - **A genuine one-off** (a mask stop, a fully transparent fade stop) carries
   `/* design-tokens: allow (<reason>) */` on the same line. The test rejects a marker without
   a reason.
-- **The binding ring takes the accent, or amber while something waits.** Attention rows are
-  coloured by severity: red, then amber, then neutral. *Source:* `popover.md`. *Enforced:*
-  review.
+- **Colour on a gauge means a job waits**
+  ([DDR](decisions/colour-on-a-gauge-means-a-job-waits.md)). The binding gate's caption and
+  bar are strong ink, and amber only while a claim is parked there. No gauge takes the accent,
+  and the fit mark is cut out of a fill that passes it. *Why:* the accent is amber, so "binds"
+  and "something waits" were one hue, and an idle card's one coloured mark read as a warning.
+  *Source:* owner, 2026-12-25 (was: the accent, or amber while something waits). *Enforced:*
+  test (`ui/scripts/popover.test.mjs`).
+- **The accent is a mark, never a surface**
+  ([DDR](decisions/the-accent-is-a-mark-never-a-surface.md)). It colours a word, an icon, a
+  link, a ring, an underline, a bar's fill and the one filled primary, and never fills a row, a
+  card or a region. A row that is selected, on, or changed and unsaved rests on a neutral fill
+  (`--border` for the nav's selected row and an on filter row, `--surface-2` for an unsaved row
+  in Settings) and may carry the accent on a mark inside it. A count on such a fill takes the
+  ink. Severity washes, the filled primary and an accent `StatusBadge` are not bound. *Why:* the
+  accent is amber, so a row washed in it read as a row that warns. *Source:* owner, 2026-12-25
+  (was: the accent wash on the selected nav row, dashboard O11, and on unsaved rows).
+  *Enforced:* test (`ui/scripts/design-rules.test.mjs`; `tests/design_tokens.rs` for the
+  contrast on the fills).
+- **Attention rows are marked by severity:** red, then amber, then neutral, on a 24 px round
+  mark at the row's start whose glyph differs by shape too (an octagon for what stops jobs, a
+  triangle for a warning). The row itself is never tinted
+  ([DDR](decisions/the-popover-is-one-ground-ruled-by-hairlines.md)). *Source:* `popover.md`,
+  owner 2026-12-31. *Enforced:* the `AttentionRow` block, and review.
 
 ## Scales
 
@@ -152,7 +193,7 @@ faber has two surfaces:
   to this ADR's tables. The vanilla surfaces are not on the scale yet.
 - **A layout size is named in the theme, with its one use,** since a class cannot carry a raw
   value: `--width-popover` (the 308 px card), `--width-popover-wide` (the 620 px two-column
-  card), `--width-gauge-col` (its 240 px gauge column), `--height-gauge` (a gauge bar's 6 px
+  card), `--width-gauge-col` (its 280 px gauge column), `--height-gauge` (a gauge bar's 6 px
   track), `--width-age` (the popover's 30 px age column), and the dashboard's `--width-sidebar`,
   `--width-rail`, `--height-rail`, `--width-spark` and `--height-spark`. The full list, each with
   its one use, is `ui/src/theme/theme.css`. ADR-0038 § 6 leaves widths and
@@ -194,6 +235,11 @@ faber has two surfaces:
 
 - **Pause/Resume is the popover's one button.** Reconcile is a small secondary control,
   because the daemon reconciles on its own. *Source:* `popover.md`. *Enforced:* review.
+- **A menu's items are regular weight**
+  ([DDR](decisions/menu-items-are-regular-weight.md)). Weight never marks one item among the
+  others: the danger tone, the check and the faint shortcut do. *Why:* every item was semibold,
+  the weight the card keeps for what it wants read first. *Source:* owner, 2026-12-25.
+  *Enforced:* test (`ui/scripts/popover-app.test.mjs`, over the kit's `Menu`).
 - **Every control sizes from one ladder, the kit's `size` prop** ([ADR-0039](../adrs/0039-every-control-sizes-from-one-ladder.md), ADR-0042,
   owner 2026-10-18). `sm` is 20 px, for inline row actions and chips. `md` is 26 px, for menu
   items, the ⋯ button, tabs and inputs. `lg` is 32 px, for a surface's own actions. Each step
@@ -220,7 +266,9 @@ faber has two surfaces:
   show both.
 - **Button variants:** `primary` for a surface's one main action; `link` (link-tone text, no
   fill or border, the step's full tap height) for secondary and rarely used actions; the
-  outlined `secondary` for neutral tool buttons only; `ghost` inside dense rows; `row` for a
+  outlined `secondary` for neutral tool buttons only; `tonal` (a quiet `surface-2` fill, no
+  border) for a row's one action on the popover's ground (owner 2026-12-31); `ghost` inside
+  dense rows; `row` for a
   whole row that is one button, such as a settings profile row, whose hover fill (the border
   role) must show on the background it sits on (owner 2026-10-22, #342 design review);
   `danger` for a confirmed destructive action, such as Remove in a confirmation row (owner
@@ -238,12 +286,19 @@ faber has two surfaces:
   it in Button's use line.
 - **A list line that is pressed is a `RowButton`, off the ladder.** The last line of a folded
   popover list ("Show N more", "Show fewer", "Open panel") is a line of that list, not a
-  control beside it: it takes the list's own grid (`px-xl`, `py-3xs`, `text-small`), full
-  bleed, no fill or radius at rest, and the row-hover and row-press tints, so it sizes like the
-  compact lines it ends rather than from a ladder step. Button's `row` variant stays for a
+  control beside it: it takes the list's own grid (`px-xl`, `text-small`, and `py-3xs` or, in
+  the popover since 2026-12-31, `py-xs`), full bleed, no fill or radius at rest, a `surface-2`
+  fill on hover and `border-soft` while pressed, so it sizes like the lines it ends rather
+  than from a ladder step. Button's `row` variant stays for a
   whole row that is one button and sits on the ladder (a settings profile row). *Source:*
   owner 2026-10-31 (popover/fold.md, #450 design review). *Enforced:* review; the catalogue
   states it in RowButton's use line.
+- **A row of buttons wraps and never shares equal widths**
+  ([DDR](decisions/a-row-of-buttons-wraps-and-never-shares-equal-widths.md)). When two or more
+  buttons do not fit on one line, the last ones move to the next line inside the row's own box,
+  keeping the row's alignment; each button keeps the width of its own label. *Why:* a
+  confirmation's label longer than today's ran past the popover card's edge. *Source:* owner,
+  2026-12-25. *Enforced:* test (`ui/scripts/design-rules.test.mjs`).
 
 ## Icons
 
@@ -285,14 +340,27 @@ faber has two surfaces:
   row, owner, 2026-11-28. *Enforced:* test (`ui/scripts/dashboard.test.mjs`) and review: a new
   hint is asked "is the figure this host's, does the row name what the fix accepts, and does
   its cause already have a row?".
+- **Every screen ships four states** ([DDR](decisions/every-screen-ships-four-states.md)): a
+  view that reads data draws loading, ready, empty and failed. Loading is a line that says what
+  is being read, never a skeleton. Failed says what could not be read, in the daemon's words,
+  with Retry beside it. A view drawn from the polled state takes the shell's connecting and
+  stale states as its own, and the next poll as its retry. *Why:* a failed Jobs read was a red
+  line with nothing to press. *Source:* owner, 2026-12-25. *Enforced:* test
+  (`ui/scripts/design-rules.test.mjs`, `ui/scripts/reads.test.mjs`) and the catalogue check.
+- **An empty view says whether it is off, new or quiet**
+  ([DDR](decisions/an-empty-view-says-whether-it-is-off-new-or-quiet.md)), in a sentence with a
+  verb: what is turned off and where to turn it on, what will show here and when, or which range
+  or filter matched nothing and what to try. A filter that matches nothing says it is the
+  filter. *Source:* owner, 2026-12-25. *Enforced:* test (`ui/scripts/jobs.test.mjs`) for the
+  Jobs tables; review for a new table's line.
 - **Every state has a story.** The React kit's stories run in Storybook (`npm run storybook`
   in `ui/`, [ADR-0043](../adrs/0043-stories-run-in-storybook.md)), with Theme and Text size
   switches in the toolbar. Each state in a part's `@states` docstring has its own story, and
   `npm run catalog:check` fails on an entry without one. *Enforced:* catalogue check and review.
   The popover's screen has a story per state. The frozen references in
-  [`popover/reference/`](popover/reference/) hold for its rows and marks; since the two-column
-  card (owner, 2026-10-26, #368) the stories win for its layout, since the frozen references draw the
-  308 px card with rings. There is no visual regression yet.
+  [`popover/ledger/reference/`](popover/ledger/reference/) (owner, 2026-12-31) hold for its
+  look and layout, and those in [`popover/reference/`](popover/reference/) for its pips only.
+  There is no visual regression yet.
 - **A forced state lands on one control** (owner 2026-10-18): the one a pointer or the keyboard
   would be on, never a whole row. A hover story forces one unselected tab, and a highlighted-item
   story highlights one menu or select item. A part whose variants draw hover or pressed
@@ -322,6 +390,12 @@ They are stated here so that this file is complete.
   action. Every action is reachable by a press, never only by a swipe. *Why:* buttons on every
   row repeat one choice per row and hide the content; opening the row is the choice.
   *Source:* owner, 2026-10-16. *Enforced:* review. faber's attention rows override it (below).
+- **A row that opens carries a chevron**
+  ([DDR](decisions/a-row-that-opens-carries-a-chevron.md)). Down while shut, up while open, at
+  the row's end; a fold line leads with one. Open is never shown by a fill alone, and a row
+  that does not open beside rows that do keeps the chevron's width empty (`ChevronGap`).
+  *Source:* owner, 2026-12-31 (was, in the popover: a fill and no chevron, 2026-10-17).
+  *Enforced:* the kit's `DisclosureChevron`, test (`ui/scripts/popover-app.test.mjs`), review.
 - **Show the options on real screens before asking.** A visual question (layout, navigation,
   colour, borders, spacing) goes to the owner with each option rendered on the real screens,
   side by side, never in text only. *Why:* an option that reads well in words can look wrong
@@ -334,12 +408,32 @@ They are stated here so that this file is complete.
   facts". The panel and the inline dashboard it covered are deleted (ADR-0054), so the rule
   now holds everywhere.
 - **Attention rows carry their own inline buttons** (owner 2026-10-28, with the Pin button, #414). A popover
-  attention row is a full-bleed band, not a card, and its fix is one press away, so its actions
-  (Release, Clear, Pin, Acknowledge) sit in the row on the `sm` step instead of in a surface's
-  action row. Dismiss is a quiet `sm` ghost × at the row's end, never in its action row
+  attention row is a full-bleed row, not a card, and its fix is one press away, so its actions
+  (Release, Clear, Pin, Acknowledge) sit in the row on the `md` step instead of in a surface's
+  action row: the first `tonal`, any other `link`, at the row's end on the 620 px card and under
+  its line on the 308 px one (owner 2026-12-31; was the `sm` step). Dismiss is a quiet `md`
+  ghost × at the row's end, never in its action row
   ([ADR-0064](../adrs/0064-a-warning-that-does-not-stop-jobs-can-be-dismissed.md), 2026-11-01).
   An action that grants more than faber would on its own asks in the row first (`confirm`):
   Cancel, then the action, focus on Cancel.
+
+## Needs a look
+
+Screens that still carry a shape a later decision left behind, each waiting on the owner's call.
+
+- **The Limits view's failed-save row and footer** (`ui/src/blocks/LimitRow.tsx`,
+  `ui/src/screens/LimitsView.tsx`): a whole row tinted red and a grey footer band, inside the
+  popover, which [is one ground](decisions/the-popover-is-one-ground-ruled-by-hairlines.md) since
+  2026-12-31. The view was outside that change.
+  [faber#278](https://github.com/rejifald/faber/issues/278).
+- **The dashboard's table rows, host card and profile rows** (`ui/src/kit/RowDisclosure.tsx`,
+  `ui/src/blocks/HostCard.tsx`, `ui/src/blocks/ProfileRow.tsx`): each draws its chevron another way
+  than [a row that opens](decisions/a-row-that-opens-carries-a-chevron.md) does. Whether they take
+  that shape, or the record names the popover only, is undecided.
+  [faber#277](https://github.com/rejifald/faber/issues/277).
+- **The dashboard and Settings** keep cards on the grey page, tinted table rows and banners
+  (`DataTable`, `RowDisclosure`, `Notice`, `ConfirmRow`). Whether they take the popover's
+  ground-and-hairline look is undecided; the popover's decision does not name them.
 
 ## Considered and not adopted
 

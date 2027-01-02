@@ -5,7 +5,7 @@ import { cx, focusRing, iconSize, ladder, square, type PassThrough, type Size } 
 import { spinner } from './Spinner';
 
 /** How loud a button is. */
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'link' | 'row' | 'danger';
+export type ButtonVariant = 'primary' | 'secondary' | 'tonal' | 'ghost' | 'link' | 'row' | 'danger';
 
 /** The label's colour role: `danger` reads red on a secondary, ghost or link button. */
 export type ButtonTone = 'default' | 'danger';
@@ -14,6 +14,8 @@ export type ButtonTone = 'default' | 'danger';
 export const variants: Record<ButtonVariant, string> = {
   primary: 'bg-accent text-accent-ink hover:brightness-105 active:brightness-95',
   secondary: 'bg-surface-2 text-fg border border-border-control hover:bg-border-soft active:bg-border',
+  // A quiet fill with no border: a row's one action on the card's ground.
+  tonal: 'bg-surface-2 text-fg-strong hover:bg-border-soft active:bg-border',
   ghost: 'bg-transparent text-fg hover:bg-surface-2 active:bg-border-soft',
   // Text in the link tone, no fill or border, still the step's full height to tap.
   link: 'bg-transparent text-accent-text hover:underline underline-offset-2',
@@ -62,9 +64,9 @@ export interface ButtonProps extends PassThrough<HTMLButtonElement> {
   children: ReactNode;
   /** The ladder step (ADR-0039 § 2): `sm` inline on a row, `md` in menus and forms, `lg` a surface's own actions. */
   size?: Size;
-  /** How loud it is: `primary` for the one main action of a surface; `link` for secondary and rarely used actions; `secondary` (outlined, the default) for neutral tool buttons only; `ghost` in dense rows; `danger` for a confirmed destructive action. */
+  /** How loud it is: `primary` for the one main action of a surface; `link` for secondary and rarely used actions; `secondary` (outlined, the default) for neutral tool buttons only; `tonal` for a row's one action on the card's ground; `ghost` in dense rows; `danger` for a confirmed destructive action. */
   variant?: ButtonVariant;
-  /** `danger` makes the label red on a secondary, ghost or link button, for an action that starts a destructive flow; ignored on primary and danger. */
+  /** `danger` makes the label red on a secondary, ghost or link button, for an action that starts a destructive flow; ignored on the other variants. */
   tone?: ButtonTone;
   /** A lucide icon drawn before the label, sized by the step. */
   icon?: LucideIcon;
@@ -83,6 +85,7 @@ export interface ButtonProps extends PassThrough<HTMLButtonElement> {
  *
  * @useWhen any action with a visible label. `primary` for a surface's one main action; `link`
  * for secondary and rarely used actions; the outlined `secondary` for neutral tool buttons only;
+ * `tonal`, a quiet fill with no border, for a row's one action on the card's ground;
  * `ghost` inside dense rows; `row` for a whole row that is one button; `danger` for a confirmed destructive action, such as Remove in a confirmation row; `tone="danger"` on a secondary for an action that starts a destructive flow, such as Remove before its confirmation. For an icon alone use IconButton; for a choice of options use Menu or
  * Select; never a raw `<button>` (ADR-0042 § 2).
  * @states default, hover, pressed, focus-visible, disabled, loading

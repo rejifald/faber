@@ -13,6 +13,12 @@
 - [README](README.md): what faber is, who it suits, features, safety.
 - [Operating guide](guide/operating.md): the trust boundary, the runner image,
   configuration, updating, and diagnosing problems.
+- [Workflows on faber](guide/workflows.md): what a workflow can ask of faber (services,
+  mirrors, caches, run labels), what a job must not assume, and where a run's time is
+  recorded.
+- [Experts for AI agents](agents/README.md): `faber-adopter` moves a repository's
+  workflows onto faber; `faber-workflow-reviewer` reviews workflows that already run
+  there and says where their time goes.
 - [Linux host](guide/linux-host.md): what faber runs on a Linux machine today, what
   isolation it lacks there, and how to set one up.
 - [Guide index](guide/README.md): every page and script for people running faber.

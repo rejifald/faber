@@ -74,6 +74,8 @@ const online = (state: DaemonState, over: Partial<Snapshot> = {}): Snapshot => (
   online: true,
   base_url: BASE_URL,
   app_version: '0.3.13',
+  // The app always sends its own update wait; a day is its default (the ⋯ menu shows it).
+  app_update: { floor_secs: 24 * 3600 },
   state: { healthy: true, paused: false, update: { current: '0.3.13' }, ...state },
   ...over,
 });

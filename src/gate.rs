@@ -208,6 +208,17 @@ impl BypassClass {
         }
     }
 
+    /// Read [`Self::as_str`] back, as the audit log holds it.
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            BypassClass::Trust,
+            BypassClass::Policy,
+            BypassClass::ThirdParty,
+        ]
+        .into_iter()
+        .find(|c| c.as_str() == s)
+    }
+
     /// Whether the code that ran may be hostile: every class but policy. These
     /// are the bypasses `enforce` answers, the ones a queued job pauses minting
     /// for, and the ones `record` warns about.

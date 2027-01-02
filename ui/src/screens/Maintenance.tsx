@@ -47,7 +47,7 @@ function Row({ title, text, tone, note, actions, error, command }: RowProps) {
         {text && <span className="text-small text-muted wrap-anywhere">{text}</span>}
         {note && <span className="text-caption text-faint wrap-anywhere">{note}</span>}
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-sm">{actions}</div>}
+      {actions && <div className="flex max-w-full shrink-0 flex-wrap items-center gap-sm">{actions}</div>}
       <p role="status" className="basis-full text-caption text-red empty:hidden">
         {error}
       </p>

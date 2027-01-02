@@ -46,9 +46,9 @@ export function ScrollArea({ children, maxHeight, fades = false, id, ref }: Scro
       >
         {children}
       </div>
-      {fades && edge.top && <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-3xl bg-linear-to-b from-bg to-transparent" />}
+      {fades && edge.top && <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-3xl bg-linear-to-b from-ground to-transparent" />}
       {fades && edge.bottom && (
-        <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-3xl bg-linear-to-t from-bg to-transparent" />
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-3xl bg-linear-to-t from-ground to-transparent" />
       )}
     </div>
   );
