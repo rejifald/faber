@@ -113,6 +113,15 @@ impl RanJob {
         }
     }
 
+    /// The job it was minted for, with GitHub's word that it ran.
+    #[cfg(test)]
+    pub(crate) fn confirmed(minted_for: u64, class: Class) -> Self {
+        Self {
+            minted_for,
+            ran: Ran::Minted(class),
+        }
+    }
+
     /// The answer an `outcome` line carries, from its `job_id`, `executed_job_id`
     /// and `job_unknown`: the one place those three fields are read. A line does
     /// not say whether GitHub confirmed the minted job, so that one reads back as
