@@ -4,7 +4,7 @@
 
 export { Button, type ButtonProps, type ButtonVariant } from './Button';
 export { Checkbox, type CheckboxProps } from './Checkbox';
-export { Disclosure, type DisclosureProps } from './Disclosure';
+export { ChevronGap, Disclosure, DisclosureChevron, type DisclosureProps } from './Disclosure';
 export { Field, Input, type FieldProps, type InputProps } from './Field';
 export { Icon, type IconProps } from './Icon';
 export { IconButton, type IconButtonProps } from './IconButton';

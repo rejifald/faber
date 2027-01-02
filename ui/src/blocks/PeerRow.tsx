@@ -1,3 +1,4 @@
+import { ChevronGap } from '../kit';
 import type { PeerRowModel } from '../popover/peers';
 import { PipStrip } from './PipStrip';
 
@@ -13,7 +14,8 @@ export interface PeerRowProps {
  * row's strip (a turning arc per busy runner, then a grey ring per idle one; the count and a bar
  * past six) and when it was last seen. A peer not seen for five minutes turns amber and says
  * `not seen` instead of pips. With no runner, `no runners`. Not pressable: there is nothing under
- * it to open. The label says the counts in words.
+ * it to open, so outside `dense` it ends in an empty chevron box that lines its age up with the
+ * VM rows'. The label says the counts in words.
  *
  * @useWhen the popover, under the "Other hosts" label while busy; when idle, only while stale.
  * `dense` in the dashboard HostCard's popup.
@@ -26,17 +28,18 @@ export function PeerRow({ peer, dense = false }: PeerRowProps) {
       aria-label={peer.label}
       className={`flex items-center ${dense ? 'gap-lg px-sm py-2xs text-caption' : 'gap-sm px-xl py-xs text-body'}`}
     >
-      <span className={`min-w-0 flex-1 truncate font-medium ${peer.stale ? 'text-amber' : 'text-muted'}`}>{peer.name}</span>
+      <span className={`min-w-0 flex-1 truncate font-medium ${peer.stale ? 'text-amber' : dense ? 'text-muted' : 'text-fg-strong'}`}>{peer.name}</span>
       {peer.pips.length > 0 ? (
         <PipStrip pips={peer.pips} />
       ) : (
-        <span className={`shrink-0 ${dense ? '' : 'text-small'} whitespace-nowrap ${peer.stale ? 'text-amber' : 'text-faint'}`}>
+        <span className={`shrink-0 ${dense ? '' : 'text-small'} whitespace-nowrap ${peer.stale ? 'text-amber' : dense ? 'text-faint' : 'text-muted'}`}>
           {peer.stale ? 'not seen' : 'no runners'}
         </span>
       )}
-      <span className={`w-age shrink-0 text-right font-mono text-caption ${peer.stale ? 'text-amber' : 'text-faint'}`}>
+      <span className={`w-age shrink-0 text-right font-mono ${dense ? 'text-caption' : 'text-small'} ${peer.stale ? 'text-amber' : dense ? 'text-faint' : 'text-muted'}`}>
         {peer.age}
       </span>
+      {!dense && <ChevronGap />}
     </div>
   );
 }

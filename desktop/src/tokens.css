@@ -15,6 +15,7 @@
 
   /* light (default) */
   --bg: #f4f5f7;
+  --ground: #ffffff;      /* what a floating card's rows rest on: the popover card (popover/ledger/anatomy.md) */
   --surface: #ffffff;
   --surface-2: #f0f2f5;
   --elevate: #ffffff;
@@ -52,6 +53,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0c1014;
+    --ground: #0c1014;
     --surface: #151a21;
     --surface-2: #1a2029;
     --elevate: #191f27;

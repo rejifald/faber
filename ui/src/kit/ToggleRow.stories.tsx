@@ -4,7 +4,7 @@ import { ToggleRow } from './ToggleRow';
 
 // One story per state in ToggleRow's @states. Hover and focus are forced on the first row.
 
-const count = 'ml-auto font-mono text-caption font-normal text-faint group-data-pressed/toggle:text-accent-text';
+const count = 'ml-auto font-mono text-caption font-normal text-faint group-data-pressed/toggle:text-fg';
 
 function Live({ on = false, weight }: { on?: boolean; weight?: 'regular' | 'semibold' }) {
   const [pressed, setPressed] = useState(on);

@@ -99,7 +99,7 @@ export function ListField({ field, items, loaded, onChange, profile, empty = 'No
           {rows.map((r, i) => (
             <li
               key={`${r.state === 'added' ? 'a' : 'l'}:${r.text}`}
-              className={`flex items-center gap-sm border-b border-border-soft px-md py-2xs last:border-b-0 ${r.state === 'kept' ? '' : 'bg-accent-soft'}`}
+              className={`flex items-center gap-sm border-b border-border-soft px-md py-2xs last:border-b-0 ${r.state === 'kept' ? '' : 'bg-surface-2'}`}
             >
               <span className={`min-w-0 flex-1 font-mono text-small wrap-anywhere ${r.state === 'removed' ? 'text-muted line-through' : 'text-fg-strong'}`}>{r.text}</span>
               {r.state === 'kept' && removable && <IconButton icon={X} label={`Remove ${r.text}`} data-remove="" onClick={() => remove(i)} />}

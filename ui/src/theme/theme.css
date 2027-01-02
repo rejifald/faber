@@ -60,7 +60,7 @@
      with its one use. Not spacing: `w-popover` exists, `p-popover` does not. */
   --width-popover: 308px;      /* the tray popover's one-column card: POPOVER_W − 2 × POPOVER_SIDE in desktop/src-tauri/src/lib.rs */
   --width-popover-wide: 620px; /* the two-column card while job groups show (popover.md § Two columns): POPOVER_W_WIDE − 2 × POPOVER_SIDE */
-  --width-gauge-col: 240px;    /* the two-column card's gauge column (popover/anatomy.md § 6) */
+  --width-gauge-col: 280px;    /* the two-column card's gauge column, wide enough for its longest caption line (popover/ledger/anatomy.md § 8) */
   --height-gauge: 6px;         /* a gauge bar's track (popover/anatomy.md § 5, GaugeBar) */
   --height-bar: 12px;     /* the Limits strip's engine-memory bar (settings/anatomy.md § 5, MemoryBar) */
   --width-switch-sm: calc(21em / 11); /* Switch's track, 1.75x its step's icon height (kit/Switch.tsx), one per ladder step */
@@ -140,6 +140,7 @@
   /* ADR-0037: the colour roles, by reference. A new role is added to both
      theme blocks of tokens.css and then named here. */
   --color-bg: var(--bg);
+  --color-ground: var(--ground);
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
   --color-elevate: var(--elevate);

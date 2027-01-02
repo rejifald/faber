@@ -418,7 +418,7 @@ version.
 | `verified` | macOS only: the checks are done; the record carries `failed`. Waiting for `stop`. |
 | `stopping` | A stop was asked for, or the supervisor is stopping the VM itself. |
 | `stopped` | The VM and its launcher child have exited, and a clone is deleted. Carries `stop_reason`. The slot is free. |
-| `unmanaged` | A launcher child this supervisor cannot speak to, left from an older supervisor. It holds its slot until its process exits, and is never stopped (see the versioning rule). |
+| `unmanaged` | A launcher child this supervisor cannot speak to, started by another release's supervisor: an older one, or after a rollback a newer one. It holds its slot until its process exits, and is never stopped (see the versioning rule). |
 
 The order is the order above, except that `stopping` and `stopped` may follow any
 state, and `unmanaged` is entered only at adoption and left only for `stopped`.
@@ -603,6 +603,25 @@ So **a new supervisor must speak every `child_protocol` that a supported older
 launcher could have started.** A release that drops one says so in its notes;
 the VMs on it then finish as `unmanaged`, and their jobs are not lost. New VMs
 start on the new launcher at once (ADR-0026, amended 2026-10-17).
+
+**The rule also runs backwards, because a release can be rolled back**
+(ADR-0006). The restored, older supervisor then adopts what the newer one
+started (ADR-0026, amended 2026-12-28), and it cannot learn anything new:
+
+- A child on a `child_protocol` it does not support is `unmanaged`: no job on it
+  is lost, but nothing can stop it, and if it is the Linux VM, faber counts
+  Docker as down until it exits.
+- A marker with a field it does not know does not parse, because it reads markers
+  strictly. The slot is held, and the VM is **missing from `list`**.
+
+So **a release may start children on a new `child_protocol`, or write a new marker
+field, only once every release it can roll back to can read it.** A rollback
+returns to whichever release the host updated from, not always the one just
+before. In practice that takes two steps: one release learns to read the new form
+and still writes the old one, and a later one starts to write it. Nothing makes a
+host stop at the first on its way, so the second waits until no supported host
+runs a release older than the first. Child protocols 1 and 2 are read by every
+release since v0.4.0.
 
 Changing this document follows the same rule. A change to a closed set or a
 frame's shape is a new `protocol` version, and faber and the supervisor of one

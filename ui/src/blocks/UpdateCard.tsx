@@ -37,7 +37,7 @@ export function UpdateCard({ version, body, href, onDetails, onInstall, onSkip, 
           {error}
         </p>
       )}
-      <div className="flex items-center gap-sm">
+      <div className="flex flex-wrap items-center gap-sm">
         <Button size="sm" variant="primary" loading={pending === 'install'} disabled={pending === 'skip'} onClick={onInstall}>
           Install now
         </Button>

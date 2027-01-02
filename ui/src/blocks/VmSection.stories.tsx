@@ -4,7 +4,7 @@ import { StoryCard } from '../popover/StoryCard';
 import { vmSection } from '../popover/vms';
 import { VmSection } from './VmSection';
 
-// VmSection's @states, from the fixtures' budgets, in the 240 px left column.
+// VmSection's @states, from the fixtures' budgets, in the 280 px left column.
 
 const from = (snap: typeof fx.running) => vmSection(snap.state?.budget, fx.NOW);
 

@@ -46,7 +46,7 @@ export function Dialog({ open, onOpenChange, title, description, children, actio
                 {error}
               </p>
             )}
-            <div className="flex justify-end gap-sm">{actions}</div>
+            <div className="flex flex-wrap justify-end gap-sm">{actions}</div>
           </BaseDialog.Popup>
         </BaseDialog.Viewport>
       </BaseDialog.Portal>
