@@ -32,12 +32,12 @@
 #
 # Bump RUNNER_VERSION when GitHub deprecates the runner — it announces a minimum
 # and then refuses older ones. Releases: https://github.com/actions/runner/releases
-# faber warns per profile ahead of the cutoff; guide/operating.md, "When GitHub retires
-# the runner version", has the steps.
+# Where faber's token can read a job's annotations it warns per profile ahead of the
+# cutoff. guide/operating.md, "When GitHub retires the runner version", has the steps.
 ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}
 
-ARG RUNNER_VERSION=2.335.1
+ARG RUNNER_VERSION=2.339.1
 ARG NODE_VERSION=22.20.0
 ARG DOCKER_CLI_VERSION=27.5.1
 # Set by BuildKit and buildx to the platform being built. The legacy builder

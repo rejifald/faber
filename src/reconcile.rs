@@ -4558,6 +4558,8 @@ impl Orchestrator {
                 self.record_reserve(event).await;
             }
         }
+        self.observe_version_refusal(run.profile, run.ran.class().is_some(), report)
+            .await;
         // A job this host's runner finished is the one kind worth sampling for
         // GitHub's runner-deprecation annotation (#64). A run that never got going
         // ran no job, and a runner whose job is unknown names none to read, so
@@ -4572,6 +4574,24 @@ impl Orchestrator {
                 },
             );
         }
+    }
+
+    /// Raise a fault for `profile` when GitHub refuses its runners' version, and
+    /// close it once GitHub names a job that ran on one (`ran_a_job`).
+    ///
+    /// A run GitHub names no job for closes nothing: it may be one more refusal,
+    /// from an image that does not pass the runner's exit code on.
+    async fn observe_version_refusal(&self, profile: &str, ran_a_job: bool, report: &RunReport) {
+        let err = if ran_a_job {
+            None
+        } else if report.version_refused {
+            let cause = report.cause.as_deref().unwrap_or("runner version refused");
+            Some(format!("profile {profile}: {cause}"))
+        } else {
+            return;
+        };
+        self.observe_fault("host", &runner_version_scope(profile), err)
+            .await;
     }
 
     // --- runner retirement (#64) --------------------------------------------
@@ -8991,6 +9011,11 @@ async fn reconcile_profile_images(orch: &Arc<Orchestrator>) {
 /// The fault scope a missing profile image is recorded under, one per profile.
 fn profile_image_scope(profile: &str) -> String {
     format!("profile_image:{profile}")
+}
+
+/// The fault scope a refused runner version is recorded under, one per profile.
+fn runner_version_scope(profile: &str) -> String {
+    format!("runner_version:{profile}")
 }
 
 /// Pull a profile image that is absent, and settle what that proved: back, still
@@ -16665,6 +16690,73 @@ pub(crate) mod tests {
         assert_eq!(rec["runner"], "faber-7-1000");
         // ADR-0046 §9: absent when the runner had no services.
         assert!(rec.get("services").is_none(), "{rec}");
+    }
+
+    /// A retired runner used to exit 0 and read as thousands of successes while no
+    /// job ran. Now each such run is a failure, and the profile has one open fault
+    /// that says what to do, until GitHub names a job that ran.
+    #[tokio::test]
+    async fn a_refused_runner_version_is_a_failure_and_one_fault_until_a_job_runs() {
+        let (orch, tmp) = test_orch();
+        let refused = RunReport {
+            version_refused: true,
+            cause: Some("GitHub refused the runner".to_string()),
+            ..Default::default()
+        };
+        let clean = RunReport {
+            job_ok: true,
+            ..Default::default()
+        };
+        let class = crate::attribution::Class {
+            key: "o/r::1::build".to_string(),
+            label: "o/r · ci · build".to_string(),
+        };
+        let runs = [
+            (&refused, RanJob::assumed(7)),
+            (&refused, RanJob::assumed(8)),
+            // Exit 0, but no job is known to have run: it closes nothing.
+            (&clean, RanJob::assumed(9)),
+            (&clean, RanJob::confirmed(10, class)),
+        ];
+        for (report, ran) in runs {
+            orch.record_outcome(
+                Finished {
+                    repo: "o/r",
+                    ran,
+                    run_id: None,
+                    class: None,
+                    label: None,
+                    profile: "linux-docker",
+                    runner: "faber-7-1000",
+                    attempt: 1,
+                    wait_ms: 0,
+                    parked: &NOT_PARKED,
+                    duration_ms: 9_000,
+                    own: None,
+                },
+                report,
+            )
+            .await;
+        }
+
+        let lines = audit_lines(&tmp);
+        let of = |kind: &str| -> Vec<serde_json::Value> {
+            lines
+                .iter()
+                .filter(|l| l["kind"] == kind)
+                .cloned()
+                .collect()
+        };
+        let results: Vec<_> = of("outcome").iter().map(|l| l["result"].clone()).collect();
+        assert_eq!(results, ["failure", "failure", "success", "success"]);
+        let faults = of("fault");
+        let edges: Vec<_> = faults.iter().map(|l| l["action"].clone()).collect();
+        assert_eq!(edges, ["failed", "recovered"], "{faults:?}");
+        assert_eq!(faults[0]["result"], "runner_version:linux-docker");
+        assert_eq!(
+            faults[0]["cause"],
+            "profile linux-docker: GitHub refused the runner"
+        );
     }
 
     #[tokio::test]
