@@ -764,12 +764,14 @@ v0.5.0 carries security fixes, so update every Mac. Before it does, check these.
 them can change what a host or a workflow does.
 
 - **A service named `run` is refused** ([Tie a runner to its run](#tie-a-runner-to-its-run)).
-  Rename it first: an update that fails the new config check is not installed.
+  Rename it before the update. `faber check-config` refuses it, but the update installs anyway,
+  and a job that asks for `faber.run` then gets no runner.
 - **Docker runners wait for faber's verdict when a job starts,** and a refused job stops
   before its first step. A runner image of your own must
   [let the hook run](#what-the-image-must-do).
-- **A profile's `env` can't name `RUNNER_JITCONFIG` or `ACTIONS_RUNNER_HOOK_JOB_STARTED`.**
-  `faber check-config` refuses it, and a daemon that boots with one leaves it out.
+- **A profile's `env` can't name `RUNNER_JITCONFIG` or `ACTIONS_RUNNER_HOOK_JOB_STARTED`.** Remove it
+  first: an update that fails the new config check is not installed. `faber check-config` refuses it,
+  and a daemon that boots with one leaves it out.
 - **More changes take `sudo`:** the discovery `topic`, adding a repo to `[host] dind_repos`
   or removing the key, and shortening the job-start deadline.
 - **`faber auth set` has no `--expires`.** The token's expiry comes from GitHub only, so a
