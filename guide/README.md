@@ -14,6 +14,13 @@ faber's own code (decision records, design, the VM protocols) are in
 4. [`linux-host.md`](linux-host.md): faber on a Linux machine. What it runs today, what
    it does not, and how to set one up.
 
+## Writing workflows
+
+- [`workflows.md`](workflows.md): what a workflow can ask of faber, what a job must not
+  assume, and where to read how long a job waited and ran.
+- [`../agents/`](../agents/README.md): two experts for an AI coding agent. One moves a
+  repository's workflows onto faber, the other reviews workflows that already run there.
+
 ## Turning features on
 
 - [`mirrors.md`](mirrors.md): the download mirror, a local cache that answers Git LFS
