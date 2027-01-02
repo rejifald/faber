@@ -484,8 +484,9 @@ sudo faber setup --runner-image-tar "$HOME/faber-runner.tar"
 ## When GitHub retires the runner version
 
 The image bakes one `actions/runner` release (`RUNNER_VERSION` in its Dockerfile).
-GitHub retires old releases on a date it announces. From that date a runner on one
-registers but never connects, and every job on the profile stops.
+GitHub retires old releases on a date it announces. From that date it hands a runner on
+one no more jobs: the runner registers, exits within seconds, and every job on the
+profile waits.
 
 Weeks ahead, GitHub adds a note to each job such a runner runs, naming the version and
 the date it stops working. faber samples a finished job of each profile about once an
@@ -502,7 +503,18 @@ can't read (no **Checks: read**) is not counted. After a restart faber knows onl
 repos that have run a job since, so for a while one repo's note can be enough. A note
 whose date is already past is ignored.
 
-To act on it:
+**Don't rely on that warning alone.** Reading the note needs **Checks: read**, which a
+fine-grained token can't be granted, so on a private repo faber never sees it. The log then
+says "runner-retirement warnings is off for this repository". Rebuild the image when
+`actions/runner` publishes a release: GitHub's notes on a job's page name the date too.
+
+Once GitHub has refused a runner, faber says so without that permission. The run is a
+`failure` whose cause names the image, not a `success`, and the profile gets one
+`runner_version:<profile>` fault in `faber status` and on the dashboard, which closes when
+a job runs on the profile again. This needs an image whose entrypoint passes on the exit
+code of the runner's own `run.sh`, as the one in `docker/runner` does by `exec`.
+
+To act on either:
 
 1. **Rebuild** the image with a current release, under a new tag, and check it:
 
@@ -633,6 +645,9 @@ faber stops an adopted job, and records `stopped_after_start`, in three cases:
   started for a private repository while the Mac recorded. It is stopped if the Mac
   now enforces, or if your gate refuses the job.
 
+A job faber had already decided to stop before the restart is stopped at once, without
+being judged again.
+
 A job stopped this way is not a hook fault. Where faber had allowed it at its start it
 is not a bypass either: the repository isn't held and its cache is kept.
 
@@ -758,6 +773,33 @@ The menu-bar app and the CLI copy follow on their own terms
   `sudo faber upgrade-cli` copies the daemon's binary, checks the copy against its
   signed release, and asks before installing it. `sudo faber setup` runs it first.
 
+### Moving from v0.4.0 to v0.5.0
+
+v0.5.0 carries security fixes, so update every Mac. Before it does, check these. Any of
+them can change what a host or a workflow does.
+
+- **A service named `run` is refused** ([Tie a runner to its run](#tie-a-runner-to-its-run)).
+  Rename it before the update. `faber check-config` refuses it, but the update installs anyway,
+  and a job that asks for `faber.run` then gets no runner.
+- **Docker runners wait for faber's verdict when a job starts,** and a refused job stops
+  before its first step. A runner image of your own must
+  [let the hook run](#what-the-image-must-do).
+- **A profile's `env` can't name `RUNNER_JITCONFIG` or `ACTIONS_RUNNER_HOOK_JOB_STARTED`.** Remove it
+  first: an update that fails the new config check is not installed. `faber check-config` refuses it,
+  and a daemon that boots with one leaves it out.
+- **More changes take `sudo`:** the discovery `topic`, adding a repo to `[host] dind_repos`
+  or removing the key, and shortening the job-start deadline.
+- **`faber auth set` has no `--expires`.** The token's expiry comes from GitHub only, so a
+  script that passes the option fails.
+- **With `disk_admission_floor_gib` set, a macOS VM job can be stopped** when free space
+  is critically low, and faber does not retry it.
+- **`install.sh` installs a verified release** and builds nothing. `--ref` and `--dir`
+  stop it; [build from source](manual-update.md) instead.
+
+After the update, run `sudo faber upgrade-cli`, then `sudo faber setup`. Updates replace
+the binaries but not what only setup writes, such as the job that reloads the macOS VM
+supervisor when it has been unloaded.
+
 ### A Mac on a build older than v0.4.0
 
 v0.4.0 is the first release from this repository. An older build may refuse every
@@ -810,7 +852,7 @@ own log is `/Library/Logs/faber/stderr.log`.
 faber's durable record is `/Library/Logs/faber/audit.jsonl`: append-only, one JSON line
 per event. `kind` says what each line is: a gate `decision`, a finished run's `outcome`,
 a `drift` check, an auto-`retry`, a `fault`, a `grant` change, a trust-widening
-`control` change, and a few more. Every line that isn't a plain success carries a
+`control` change, a `kill` faber owes a job it is stopping, and a few more. Every line that isn't a plain success carries a
 `cause`: the error behind a failed start, where a reclaim landed, the cap a timeout hit,
 a failed job's exit status, the error behind a fault.
 

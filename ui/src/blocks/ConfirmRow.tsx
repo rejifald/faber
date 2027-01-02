@@ -24,7 +24,7 @@ export function ConfirmRow({ question, consequence, confirmLabel = 'Remove', onC
     <section role="alertdialog" aria-label={question} className="flex flex-col gap-xs rounded-md bg-red-soft px-lg py-md">
       <h3 className="text-body font-semibold text-fg-strong">{question}</h3>
       <p className="text-small text-muted">{consequence}</p>
-      <div className="flex justify-end gap-sm">
+      <div className="flex flex-wrap justify-end gap-sm">
         <Button variant="link" onClick={onCancel}>Cancel</Button>
         <Button variant="danger" onClick={onConfirm}>
           {confirmLabel}

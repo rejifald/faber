@@ -105,7 +105,7 @@ export interface MenuItemProps {
 /** A menu row on the `md` step; items line up their labels past the checkbox column. */
 const itemClass = (tone: 'default' | 'danger') =>
   cx(
-    'flex items-center font-semibold select-none cursor-default',
+    'flex items-center select-none cursor-default',
     ladder.md,
     tone === 'danger' ? 'text-red' : 'text-fg',
     'data-highlighted:bg-surface-2 data-disabled:opacity-50',

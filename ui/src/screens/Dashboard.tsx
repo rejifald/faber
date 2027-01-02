@@ -109,11 +109,24 @@ function navItems(state: DaemonState): DashboardNavItem[] {
 }
 
 /**
+ * Whether the view on screen offers a ready update itself: Maintenance in its Updates tile,
+ * Overview in the "Update staged" alarm until that is dismissed. The sidebar's update card stays
+ * off such a view, so a screen offers the update once
+ * (decisions/each-fact-appears-once-per-surface.md).
+ */
+export function viewOffersUpdate(view: ViewId, state: DaemonState, now: number): boolean {
+  if (view === 'maintenance') return true;
+  if (view !== 'overview') return false;
+  return activeAlarms(state, now).active.some((a) => a.actions?.some((x) => x.cmd === 'apply_update'));
+}
+
+/**
  * The dashboard: the sidebar (brand, host card, the views, an update card) and the view chosen in
- * it. A pure function of the polled state; the entry polls, routes and runs actions.
+ * it. A pure function of the polled state; the entry polls, routes and runs actions. The update
+ * card shows only on a view that does not offer the update itself.
  *
  * @useWhen the dashboard entry at `/`, `/activity`, `/jobs`, `/memory` and `/maintenance`. Settings is its own page.
- * @states connecting, overview, activity, jobs, memory, maintenance, stale, session ended, update pending, quiet
+ * @states connecting, overview, activity, jobs, memory, maintenance, stale, session ended, update pending, update offered by the view, quiet
  */
 export function Dashboard({ state, now, stale, sessionEnded, run, view, onNavigate, loadJobs, loadRun }: DashboardProps) {
   const [updatePending, setUpdatePending] = useState<'install' | 'skip'>();
@@ -168,7 +181,7 @@ export function Dashboard({ state, now, stale, sessionEnded, run, view, onNaviga
           version={update?.current ?? ''}
           host={<HostCard name={state.instance ?? 'this host'} tone={hostTone(state, now)} summary={hostSummary(state, now)} peers={peerRows(state.peers, now)} />}
           footer={
-            ready ? (
+            ready && !viewOffersUpdate(view, state, now) ? (
               <UpdateCard
                 version={ready.version}
                 body={ready.body}

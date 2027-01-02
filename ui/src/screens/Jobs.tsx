@@ -22,9 +22,10 @@ import {
   type JobsRepo,
   type JobsView,
   type WindowDays,
+  emptyRuns,
 } from '../dashboard/jobs';
 import { gateName } from '../dashboard/memory';
-import { PhaseBar, SegmentedControl, StatusBadge } from '../kit';
+import { Button, PhaseBar, SegmentedControl, StatusBadge } from '../kit';
 
 export interface JobsProps {
   /** The last state poll is old or failed: the header says "Stale". */
@@ -219,6 +220,8 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
   const [days, setDays] = useState<WindowDays>(initialDays);
   // The answer for the window it was read for: a window with none yet is loading.
   const [answer, setAnswer] = useState<{ days: number; read: Load } | null>(null);
+  // Bumped by Retry: a failed read is read again (decisions/every-screen-ships-four-states.md).
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -229,7 +232,7 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
     return () => {
       live = false;
     };
-  }, [load, days]);
+  }, [load, days, attempt]);
 
   const read: Load | { status: 'loading' } = answer?.days === days ? answer.read : { status: 'loading' };
   const view = read.status === 'ready' ? read.view : null;
@@ -265,7 +268,7 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
               caption="Repositories by admission wait and run time"
               columns={REPO_COLUMNS}
               rows={view.repos.map((r) => repoRowOf(r, view.profiling_runs))}
-              empty={`No run finished in the last ${view.window_days} days.`}
+              empty={emptyRuns(view.window_days)}
             />
           </div>
         </section>
@@ -284,15 +287,26 @@ export function Jobs({ stale = false, load = getJobs, initialDays = 7 }: JobsPro
               Reading the audit log…
             </p>
           ) : read.status === 'failed' ? (
-            <p role="alert" className="px-lg py-md text-small text-red">
-              Could not read the jobs: {read.error}
-            </p>
+            <div className="flex flex-wrap items-center gap-md px-lg py-md">
+              <p role="alert" className="text-small text-red">
+                Could not read the jobs: {read.error}
+              </p>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setAnswer(null);
+                  setAttempt((n) => n + 1);
+                }}
+              >
+                Retry
+              </Button>
+            </div>
           ) : (
             <DataTable
               caption="Job classes by where their time went"
               columns={COLUMNS}
               rows={read.view.classes.map((c) => rowOf(c, read.view.profiling_runs))}
-              empty={`No run finished in the last ${read.view.window_days} days.`}
+              empty={emptyRuns(read.view.window_days)}
             />
           )}
         </div>

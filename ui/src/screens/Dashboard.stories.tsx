@@ -5,6 +5,12 @@ import { Dashboard, type DashboardProps, type ViewId } from './Dashboard';
 
 // One story per state in Dashboard's @states. The sidebar routes between views in place.
 
+// A release staged for the idle window, as Maintenance's UpdateReady story has it.
+const updateReady = {
+  ...quiet,
+  update: { ...quiet.update, available: '0.4.2', candidate_reason: 'newest release', phase: { phase: 'waiting_idle' as const, version: '0.4.2' } },
+};
+
 function Live(props: Partial<DashboardProps> & { start?: ViewId }) {
   const [view, setView] = useState<ViewId>(props.start ?? 'overview');
   return (
@@ -40,6 +46,10 @@ export const Memory: Story = { render: () => <Live start="memory" /> };
 export const Maintenance: Story = { render: () => <Live start="maintenance" /> };
 export const Stale: Story = { render: () => <Live stale /> };
 export const SessionEnded: Story = { render: () => <Live sessionEnded="The daemon restarted (an update or a restart)" /> };
-/** The full fixture has an update ready; the quiet host has none, so its sidebar foot is empty. */
-export const UpdatePending: Story = { render: () => <Live /> };
+/** An update is ready: on a view that does not offer it, the sidebar's foot card does. */
+export const UpdatePending: Story = { render: () => <Live state={updateReady} start="activity" /> };
+/** The same update on Maintenance, whose Updates tile offers it: no foot card, so one Install now. */
+export const UpdateOfferedByTheView: Story = { render: () => <Live state={updateReady} start="maintenance" /> };
+/** And on Overview, whose "Update staged" alarm offers it: again no foot card. */
+export const UpdateOfferedByAnAlarm: Story = { render: () => <Live state={updateReady} start="overview" /> };
 export const Quiet: Story = { render: () => <Live state={quiet} /> };

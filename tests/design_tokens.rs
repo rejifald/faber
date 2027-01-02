@@ -464,8 +464,8 @@ fn contrast(a: Rgba, b: Rgba) -> f64 {
 const TEXT: f64 = 4.5;
 const LARGE_OR_MARK: f64 = 3.0;
 
-/// The page surfaces anything can sit on.
-const SURFACES: &[&str] = &["bg", "surface", "surface-2"];
+/// The page surfaces anything can sit on, and `ground`, which the popover card's rows rest on.
+const SURFACES: &[&str] = &["bg", "ground", "surface", "surface-2"];
 
 /// Translucent row tints (`--row-hover`, `--row-press`), checked composited over `--bg`: the
 /// popover card, where list rows sit. Every role in [`ON_SURFACES`] must hold its tier on them.
@@ -522,7 +522,22 @@ const ON_FILLS: &[(&str, &str, f64, &str)] = &[
         "accent-text",
         "accent-soft",
         TEXT,
-        "the panel's PR chip, pinned badge, and the selected dashboard nav row with its count",
+        "the panel's PR chip and pinned badge, and an accent status badge",
+    ),
+    // The neutral fill under a selected nav row and an on filter row
+    // (docs/design/decisions/the-accent-is-a-mark-never-a-surface.md).
+    (
+        "fg-strong",
+        "border",
+        TEXT,
+        "the label of a selected nav row or an on filter row",
+    ),
+    ("fg", "border", TEXT, "a count on a selected or on row"),
+    (
+        "accent-text",
+        "border",
+        LARGE_OR_MARK,
+        "the selected nav row's icon",
     ),
     ("green", "green-soft", TEXT, "running pill"),
     ("red", "red-soft", TEXT, "offline and refused badges"),

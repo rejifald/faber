@@ -16,7 +16,7 @@ const meta = {
   component: ScrollArea,
   args: { children: lines.slice(0, 3) },
   render: (args) => (
-    <div className="flex w-popover flex-col rounded-lg border border-border bg-bg py-xs font-sans text-body text-fg">
+    <div className="flex w-popover flex-col rounded-lg border border-border bg-ground py-xs font-sans text-body text-fg">
       <ScrollArea {...args} />
     </div>
   ),

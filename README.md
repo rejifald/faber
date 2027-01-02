@@ -352,7 +352,9 @@ of everyone else's.
 - **`faber status`** prints the last 24 hours in your terminal: what ran, what failed
   and why. It works even when faber is stopped.
 - faber warns you weeks ahead when GitHub is about to retire the runner version in your
-  image, so jobs don't suddenly stop.
+  image, if its token can read job annotations, which a fine-grained token can't do for
+  a private repo. Once GitHub refuses the runner, faber reports it as a fault
+  ([what to do](guide/operating.md#when-github-retires-the-runner-version)).
 
 ### Automatic updates · Opt-in
 

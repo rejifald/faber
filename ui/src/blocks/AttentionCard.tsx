@@ -123,7 +123,7 @@ export function AttentionCard({ tone, title, body, actions, pending, error, conf
           <p id={consequenceId} className="text-small text-muted">
             {confirm.consequence}
           </p>
-          <div className="flex items-center gap-sm">
+          <div className="flex flex-wrap items-center gap-sm">
             <Button ref={cancel} size="sm" variant="link" onClick={confirm.onCancel}>
               Cancel
             </Button>
