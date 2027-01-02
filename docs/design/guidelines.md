@@ -421,9 +421,16 @@ They are stated here so that this file is complete.
 
 Screens that still carry a shape a later decision left behind, each waiting on the owner's call.
 
-- **The Limits view's failed-save row** (`ui/src/blocks/LimitRow.tsx`): a whole row tinted red,
-  inside the popover, which [is one ground](decisions/the-popover-is-one-ground-ruled-by-hairlines.md)
-  since 2026-12-31. The view was outside that change.
+- **The Limits view's failed-save row and footer** (`ui/src/blocks/LimitRow.tsx`,
+  `ui/src/screens/LimitsView.tsx`): a whole row tinted red and a grey footer band, inside the
+  popover, which [is one ground](decisions/the-popover-is-one-ground-ruled-by-hairlines.md) since
+  2026-12-31. The view was outside that change.
+  [faber#278](https://github.com/rejifald/faber/issues/278).
+- **The dashboard's table rows, host card and profile rows** (`ui/src/kit/RowDisclosure.tsx`,
+  `ui/src/blocks/HostCard.tsx`, `ui/src/blocks/ProfileRow.tsx`): each draws its chevron another way
+  than [a row that opens](decisions/a-row-that-opens-carries-a-chevron.md) does. Whether they take
+  that shape, or the record names the popover only, is undecided.
+  [faber#277](https://github.com/rejifald/faber/issues/277).
 - **The dashboard and Settings** keep cards on the grey page, tinted table rows and banners
   (`DataTable`, `RowDisclosure`, `Notice`, `ConfirmRow`). Whether they take the popover's
   ground-and-hairline look is undecided; the popover's decision does not name them.

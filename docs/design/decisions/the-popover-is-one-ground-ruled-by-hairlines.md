@@ -70,24 +70,39 @@ the rendering: nine artboards of the real states, light and dark, beside today's
 
 - **Old shape:** a row or band inside the popover card with a fill of its own: a severity tint, an
   open-row fill, or the card on `bg`.
-- **Search:** `git grep -n -E "bg-row-hover|bg-row-press|data-panel-open:bg-|bg-(red|amber)-soft|\bbg-bg\b" -- ui/src ':!*.stories.tsx'`,
-  at `39c93f8` with this change's parent merged. Before the change it found the screen this
-  record came from: `ui/src/screens/Popover.tsx` (the card and beak on `bg`, the attention block's
+- **Search:** `git grep -n -E "bg-row-hover|bg-row-press|data-panel-open:bg-|bg-(red|amber)-soft|bg-surface-2|(bg|divide|fill)-bg" -- ui/src ':!*.stories.tsx'`,
+  at `6199e75`, this change. Run at `39c93f8`, before it, it finds the screen this record came
+  from: `ui/src/screens/Popover.tsx` (the card and beak on `bg`, the attention block's
   `divide-bg`), `ui/src/kit/Disclosure.tsx` (the open row's `bg-row-hover`) and
   `ui/src/blocks/AttentionRow.tsx` (the band's tint).
 - **Hits:** in the popover:
   - `ui/src/screens/Popover.tsx`, `ui/src/kit/Disclosure.tsx`, `ui/src/kit/RowButton.tsx`,
     `ui/src/kit/ScrollArea.tsx` (its edge fades), `ui/src/blocks/AttentionRow.tsx`: mechanical,
     fixed here.
-  - `ui/src/blocks/AttentionRow.tsx` (`FILL`): the mark's own fill, which the decision keeps.
-  - `ui/src/blocks/LimitRow.tsx:44`: needs a call. The Limits view tints a whole row red when a
-    save fails. The view is outside this change (ledger anatomy § 7); it is listed in the
+  - Fills the decision keeps: `ui/src/blocks/AttentionRow.tsx:23` (`FILL`, the mark's own);
+    `ui/src/screens/Popover.tsx:321` (the offline status block); `ui/src/screens/Popover.tsx:686`
+    and `:687`, `ui/src/blocks/GaugeBar.tsx:82` (loading stubs, where a line and a bar will
+    be); `ui/src/kit/Button.tsx:18` (the `tonal` action).
+  - Hover and highlight, which the decision keeps: `ui/src/kit/Button.tsx:19` (`ghost`),
+    `ui/src/kit/Disclosure.tsx:49`, `ui/src/kit/RowButton.tsx:45`, `ui/src/kit/Menu.tsx:111`
+    (the ⋯ menu's items), `ui/src/kit/Stepper.tsx:51` (the Limits view's stepper).
+  - `ui/src/blocks/LimitRow.tsx:44`: needs a call,
+    [faber#278](https://github.com/rejifald/faber/issues/278). The Limits view tints a whole row red
+    when a save fails. The view is outside this change (ledger anatomy § 7); it is listed in the
     guidelines' Needs a look.
-- **Outside the popover** (not in applies-to, listed so the next reader need not search):
-  `ui/src/blocks/DataTable.tsx:57` and `:111`, `ui/src/kit/RowDisclosure.tsx:7`,
-  `ui/src/blocks/Notice.tsx:19`, `ui/src/blocks/ConfirmRow.tsx:24`, `ui/src/blocks/RawEditor.tsx:58`:
-  the dashboard's and Settings' table rows, banners and editor lines. Whether those pages take
-  this look is a separate decision, noted under Needs a look.
+  - `ui/src/screens/LimitsView.tsx:229`: needs a call,
+    [faber#278](https://github.com/rejifald/faber/issues/278). The Limits view's footer is a grey
+    band, outside this change for the same reason and listed with the row.
+- **Outside the popover** (not in applies-to, listed so the next reader need not search), all in
+  the dashboard and Settings, or in kit parts and variants the popover does not draw:
+  `ui/src/blocks/BudgetRail.tsx:108`, `ClassDetail.tsx:123`, `CodeBlock.tsx:15`,
+  `ConfirmRow.tsx:24`, `DashboardNav.tsx:60`, `DataTable.tsx:57` and `:111`,
+  `ListField.tsx:102`, `MapField.tsx:62`, `Notice.tsx:19` and `:39`, `RawEditor.tsx:47` and
+  `:58`, `SettingsNav.tsx:48`, `TrustRow.tsx:33` and `:84`; `ui/src/kit/Button.tsx:16`
+  (`secondary`), `Dialog.tsx:34`, `RowDisclosure.tsx:7`, `SegmentedControl.tsx:48`,
+  `Select.tsx:60`, `StatusBadge.tsx:7`, `:8` and `:9`, `Tabs.tsx:43`;
+  `ui/src/screens/Dashboard.tsx:137`, `:147` and `:171`, `Settings.tsx:227`, `:228`, `:232` and
+  `:233`. Whether those pages take this look is a separate decision, noted under Needs a look.
 
 ## Sources
 

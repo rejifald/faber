@@ -26,8 +26,11 @@ the pointer was on them, and a tray popover is often read without a pointer near
 was also the one thing that marked "open", so the state was carried by a shade alone, 2% from
 the ground in dark.
 
-The dashboard's rows that open (host cards, table rows, profile rows) already ended in a
-chevron; the popover was the exception.
+The dashboard's host cards, table rows and profile rows already drew a chevron, each its own way: a
+table row leads with one, right while shut and turned down while open; a host card ends in one that
+stays pointing down and opens a floating popover; a profile row ends in a right one and goes to the
+profile. Whether they take the shape decided here is
+[faber#277](https://github.com/rejifald/faber/issues/277).
 
 ## Considered and not adopted
 
@@ -57,9 +60,19 @@ chevron; the popover was the exception.
 - **Hits:**
   - `ui/src/blocks/GateRow.tsx`, `ui/src/blocks/JobGroup.tsx`, `ui/src/blocks/VmRow.tsx`:
     mechanical, fixed here.
-  - `ui/src/blocks/FoldToggle.tsx`, `ui/src/blocks/DismissedList.tsx`,
-    `ui/src/blocks/HostCard.tsx`, `ui/src/blocks/ProfileRow.tsx`, `ui/src/kit/RowDisclosure.tsx`
-    (the dashboard's `DataTable`): already carried one.
+  - `ui/src/blocks/FoldToggle.tsx`, `ui/src/blocks/DismissedList.tsx`: already carried one.
+  - `ui/src/kit/RowDisclosure.tsx:53` (the dashboard's `DataTable`): needs a call,
+    [faber#277](https://github.com/rejifald/faber/issues/277). Its chevron leads the row, right
+    while shut and turned down while open, as confirmed in O10 of
+    [`../dashboard/anatomy.md`](../dashboard/anatomy.md).
+  - `ui/src/blocks/HostCard.tsx:53`: needs a call,
+    [faber#277](https://github.com/rejifald/faber/issues/277). It opens a floating popover, not in
+    place, and its chevron does not turn. Read because **applies-to** names it; the search does not
+    find it.
+  - `ui/src/blocks/ProfileRow.tsx:64`: needs a call,
+    [faber#277](https://github.com/rejifald/faber/issues/277). Its right chevron goes to another
+    page; the row does not open in place. Read because **applies-to** names it; the search does not
+    find it.
   - `ui/src/blocks/AttentionRow.tsx` and `ui/src/blocks/AttentionCard.tsx` ("Show details"): a
     link button inside a row, not a row that opens; its words change ("Show", "Hide"), so it takes
     no chevron.
