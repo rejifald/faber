@@ -382,7 +382,9 @@ func encodeResponse(_ frame: ResponseFrame) throws -> [UInt8] {
 
 /// The supervisor-to-child protocol this build's `run --serve-socket` speaks, and the one
 /// version the supervisor records in a marker it writes. A supervisor must keep speaking
-/// every version a supported older child could have been started with (the versioning rule).
+/// every version a supported older child could have been started with, and may start children
+/// on a new one, or write a new marker field, only once every release it can roll back to
+/// reads it (docs/vm-supervisor-protocol.md, "The versioning rule").
 let childProtocol = launcherProtocol
 /// Every child protocol version this supervisor can adopt a child at.
 ///

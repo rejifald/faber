@@ -21,12 +21,11 @@
 //! behaviour).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::admit::{Presence, ProbeFailure, SessionMode};
-use super::client::SupervisorClient;
+use super::client::{ClientError, SupervisorClient};
 use crate::limiter::Limiter;
 use crate::platform::record::SetupRecord;
 use crate::setup::accounts::SessionLookup;
@@ -48,7 +47,7 @@ impl Handshake for SupervisorClient {
         let Err(e) = self.handshake().await else {
             return Ok(());
         };
-        let unreachable = matches!(e, super::client::ClientError::Unreachable(_));
+        let unreachable = matches!(e, ClientError::Unreachable(_) | ClientError::NoAnswer(_));
         // Looked at after the failure: a socket that went in between is gone.
         let missing = match std::fs::symlink_metadata(self.socket_path()) {
             Ok(_) => Some(false),
@@ -121,24 +120,35 @@ pub fn gated_mode(record: &SetupRecord) -> Option<SessionMode> {
         .map(|a| SessionMode::from_record(a.reboot_mode.as_deref()))
 }
 
+/// Why faber sends nothing to the session account's supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AccountRefusal {
+    /// The directory answered: the recorded uid is not this host's `_faber_mac`.
+    #[error("{0}")]
+    NotOurs(String),
+    /// The directory did not answer, so nothing is known of the uid.
+    #[error("{0}")]
+    Unchecked(String),
+}
+
 /// Whether the record's uid `recorded` is this host's session account, given
 /// the uid the directory gives `_faber_mac` (`found`, `None` when it has no
 /// such account). Pure. faber connects to the session supervisor, and runs
 /// jobs there, only while this is `Ok`: a uid an account no longer holds may
 /// be someone else's.
-pub fn account_check(recorded: u32, found: Option<u32>) -> Result<(), String> {
+pub fn account_check(recorded: u32, found: Option<u32>) -> Result<(), AccountRefusal> {
     let account = crate::platform::layout::FABER_MAC_ACCOUNT;
     match found {
         Some(uid) if uid == recorded => Ok(()),
-        Some(uid) => Err(format!(
+        Some(uid) => Err(AccountRefusal::NotOurs(format!(
             "the setup record names {account} as uid {recorded}, and this host's {account} is \
              uid {uid}; re-run `sudo faber setup`"
-        )),
-        None => Err(format!(
+        ))),
+        None => Err(AccountRefusal::NotOurs(format!(
             "the setup record names {account} (uid {recorded}), and this host has no such \
              account: a setup run stopped before making it, or it was removed; re-run `sudo \
              faber setup`"
-        )),
+        ))),
     }
 }
 
@@ -152,7 +162,7 @@ pub const ACCOUNT_CHECK_GRACE: Duration = Duration::from_secs(300);
 /// previous definitive verdict for [`ACCOUNT_CHECK_GRACE`], then refuses.
 #[derive(Debug, Default)]
 pub struct AccountChecker {
-    last: Option<(Result<(), String>, Instant)>,
+    last: Option<(Result<(), AccountRefusal>, Instant)>,
 }
 
 impl AccountChecker {
@@ -162,7 +172,7 @@ impl AccountChecker {
         recorded: u32,
         lookup: SessionLookup,
         now: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), AccountRefusal> {
         let why = match lookup {
             SessionLookup::Found(uid) => return self.keep(account_check(recorded, Some(uid)), now),
             SessionLookup::NotFound => return self.keep(account_check(recorded, None), now),
@@ -172,28 +182,58 @@ impl AccountChecker {
             Some((verdict, at)) if now.saturating_duration_since(*at) < ACCOUNT_CHECK_GRACE => {
                 verdict.clone()
             }
-            _ => Err(format!(
+            _ => Err(AccountRefusal::Unchecked(format!(
                 "cannot check the session account {} ({why}), so faber starts no macOS VM job \
                  until it can",
                 crate::platform::layout::FABER_MAC_ACCOUNT
-            )),
+            ))),
         }
     }
 
-    fn keep(&mut self, verdict: Result<(), String>, now: Instant) -> Result<(), String> {
+    fn keep(
+        &mut self,
+        verdict: Result<(), AccountRefusal>,
+        now: Instant,
+    ) -> Result<(), AccountRefusal> {
         self.last = Some((verdict.clone(), now));
         verdict
     }
 }
 
-/// Whether the last check found the recorded account to be this host's
-/// `_faber_mac` ([`account_check`]). Off until the first check: the session
-/// client refuses every call until then ([`super::job::ProductionSupervisor`]).
-static ACCOUNT_OK: AtomicBool = AtomicBool::new(false);
+/// What the last check found of the recorded session account
+/// ([`account_check`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountTrust {
+    /// No check yet, or the directory did not answer: a later check may say.
+    Unknown,
+    /// The recorded uid is this host's `_faber_mac`.
+    Trusted,
+    /// It is not.
+    Refused,
+}
 
-/// [`ACCOUNT_OK`].
+impl From<&Result<(), AccountRefusal>> for AccountTrust {
+    fn from(verdict: &Result<(), AccountRefusal>) -> Self {
+        match verdict {
+            Ok(()) => AccountTrust::Trusted,
+            Err(AccountRefusal::NotOurs(_)) => AccountTrust::Refused,
+            Err(AccountRefusal::Unchecked(_)) => AccountTrust::Unknown,
+        }
+    }
+}
+
+/// The last check's verdict. `Unknown` until the first one: the session client
+/// refuses every call until then ([`super::job::ProductionSupervisor`]).
+static ACCOUNT: Mutex<AccountTrust> = Mutex::new(AccountTrust::Unknown);
+
+/// What the last check found of the session account.
+pub fn account_trust() -> AccountTrust {
+    *ACCOUNT.lock().unwrap()
+}
+
+/// Whether the session account may be sent anything: [`AccountTrust::Trusted`].
 pub fn account_trusted() -> bool {
-    ACCOUNT_OK.load(Ordering::SeqCst)
+    account_trust() == AccountTrust::Trusted
 }
 
 /// What the directory says of `_faber_mac` now, read without root, bounded,
@@ -226,13 +266,13 @@ pub async fn probe_checked<H: Handshake, P: SessionPresence>(
     target: &H,
     seen: &P,
     uid: u32,
-    account: Result<(), String>,
+    account: Result<(), AccountRefusal>,
     limiter: &Limiter,
 ) {
-    ACCOUNT_OK.store(account.is_ok(), Ordering::SeqCst);
+    *ACCOUNT.lock().unwrap() = AccountTrust::from(&account);
     match account {
         Ok(()) => probe_once(target, seen, uid, limiter).await,
-        Err(why) => limiter.observe_no_session_account(why),
+        Err(why) => limiter.observe_no_session_account(why.to_string()),
     }
 }
 
@@ -317,7 +357,9 @@ mod tests {
         let failed = || SessionLookup::Failed("dscl: did not finish within 10s; killed".into());
         let mut c = AccountChecker::default();
         // Nothing known yet: no answer refuses at once.
-        let first = c.judge(600, failed(), t0).unwrap_err();
+        let unchecked = c.judge(600, failed(), t0);
+        assert_eq!(AccountTrust::from(&unchecked), AccountTrust::Unknown);
+        let first = unchecked.unwrap_err().to_string();
         assert!(
             first.starts_with("cannot check the session account _faber_mac"),
             "{first}"
@@ -333,12 +375,13 @@ mod tests {
                 failed(),
                 t0 + ACCOUNT_CHECK_GRACE + Duration::from_secs(1),
             )
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(late.starts_with("cannot check"), "{late}");
         assert!(!late.contains("no such account"), "{late}");
         // A definitive "not found" is kept as such through a later failure.
         let gone = c.judge(600, SessionLookup::NotFound, t0).unwrap_err();
-        assert!(gone.contains("no such account"), "{gone}");
+        assert!(gone.to_string().contains("no such account"), "{gone}");
         assert_eq!(
             c.judge(600, failed(), t0 + Duration::from_secs(1)),
             Err(gone)
@@ -362,11 +405,15 @@ mod tests {
 
     #[test]
     fn the_recorded_uid_must_be_this_hosts_session_account() {
-        assert_eq!(account_check(600, Some(600)), Ok(()));
-        let moved = account_check(600, Some(601)).unwrap_err();
-        assert!(moved.contains("is uid 601"), "{moved}");
-        let gone = account_check(600, None).unwrap_err();
-        assert!(gone.contains("no such account"), "{gone}");
+        let ours = account_check(600, Some(600));
+        assert_eq!(AccountTrust::from(&ours), AccountTrust::Trusted);
+        for (found, says) in [(Some(601), "is uid 601"), (None, "no such account")] {
+            let refused = account_check(600, found);
+            // Definite, unlike a lookup that did not answer.
+            assert_eq!(AccountTrust::from(&refused), AccountTrust::Refused);
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     #[test]

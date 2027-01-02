@@ -28,6 +28,7 @@
 //! `FABER_VERSION` ([`ClientError::VersionSkew`]), though stop, list and adopt keep
 //! working across the skew, so a half-applied release can still be cleaned up.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime};
@@ -88,9 +89,15 @@ impl Default for Timeouts {
 /// Why a call failed. No variant carries or prints a byte from the peer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
-    /// No connection: the request was never sent.
+    /// No connection: the request was never sent. Nothing listens on the socket:
+    /// it is absent, or it refused.
     #[error("the VM supervisor is not reachable: {0}")]
     Unreachable(String),
+    /// No connection either, but that says nothing of whether a supervisor runs:
+    /// the handshake timed out or was cut off, or the socket could not be asked.
+    /// The request was never sent.
+    #[error("the VM supervisor is not reachable: {0}")]
+    NoAnswer(String),
     /// Something other than `_faber_vm` holds the socket. Nothing was sent.
     #[error("the VM supervisor socket is held by uid {uid}, not _faber_vm; nothing was sent")]
     WrongPeer { uid: u32 },
@@ -127,7 +134,7 @@ pub enum ClientError {
 impl From<ClientError> for SupervisorError {
     fn from(e: ClientError) -> Self {
         match e {
-            ClientError::Unreachable(_) => SupervisorError::Unreachable,
+            ClientError::Unreachable(_) | ClientError::NoAnswer(_) => SupervisorError::Unreachable,
             // Nothing was sent, but each of these means the host is misconfigured
             // or mid-release rather than merely down: say so where it is seen.
             ClientError::WrongPeer { .. }
@@ -286,9 +293,17 @@ impl SupervisorClient {
         let attempt = async {
             let stream = UnixStream::connect(&self.endpoint.path)
                 .await
-                .map_err(|e| ClientError::Unreachable(format!("connecting: {}", e.kind())))?;
+                .map_err(|e| {
+                    let why = format!("connecting: {}", e.kind());
+                    match e.kind() {
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                            ClientError::Unreachable(why)
+                        }
+                        _ => ClientError::NoAnswer(why),
+                    }
+                })?;
             let uid = crate::platform::peer_uid(&stream)
-                .map_err(|e| ClientError::Unreachable(format!("reading the peer: {}", e.kind())))?;
+                .map_err(|e| ClientError::NoAnswer(format!("reading the peer: {}", e.kind())))?;
             if uid != self.endpoint.peer_uid {
                 // Dropped unwritten.
                 return Err(ClientError::WrongPeer { uid });
@@ -305,7 +320,7 @@ impl SupervisorClient {
             });
             let reply = conn.exchange(hello).await.map_err(|e| match e {
                 ClientError::Protocol(p) => ClientError::Handshake(p),
-                ClientError::Lost => ClientError::Unreachable("closed during the handshake".into()),
+                ClientError::Lost => ClientError::NoAnswer("closed during the handshake".into()),
                 other => other,
             })?;
             conn.peer = match check_hello(&reply) {
@@ -317,7 +332,7 @@ impl SupervisorClient {
         };
         let conn = timeout(self.timeouts.connect, attempt)
             .await
-            .unwrap_or_else(|_| Err(ClientError::Unreachable("the handshake timed out".into())))?;
+            .unwrap_or_else(|_| Err(ClientError::NoAnswer("the handshake timed out".into())))?;
         if let Peer::Ready(v) = &conn.peer {
             *self.seen.lock().unwrap() = Some(v.clone());
         }
@@ -878,6 +893,45 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Nothing listening is definite; a supervisor too slow to finish the
+    /// handshake, or one that closes on it, may be there. The session probe reads
+    /// both as not serving, as before.
+    #[tokio::test]
+    async fn a_silent_supervisor_is_told_from_an_absent_one() {
+        use crate::vm::admit::ProbeFailure;
+        use crate::vm::session::Handshake;
+
+        let dir = SockDir::new();
+        let c = client(&dir, dir.euid(), "0.4.0");
+        let absent = c.handshake().await.unwrap_err();
+        assert!(matches!(absent, ClientError::Unreachable(_)), "{absent:?}");
+        // The socket file is there and nobody listens: refused.
+        drop(std::os::unix::net::UnixListener::bind(dir.sock()).unwrap());
+        let refused = c.handshake().await.unwrap_err();
+        assert!(
+            matches!(refused, ClientError::Unreachable(_)),
+            "{refused:?}"
+        );
+        let probe = c.reach().await.unwrap_err();
+        assert!(matches!(probe, ProbeFailure::NotServing(_)), "{probe:?}");
+        std::fs::remove_file(dir.sock()).unwrap();
+
+        // The first connection is closed unanswered, the later ones hang.
+        let _busy = serve(
+            &dir.sock(),
+            Arc::new(|n, _| match n {
+                0 => Act::Partial(Vec::new()),
+                _ => Act::Hang,
+            }),
+        );
+        for what in ["closed", "hung"] {
+            let err = c.handshake().await.unwrap_err();
+            assert!(matches!(err, ClientError::NoAnswer(_)), "{what}: {err:?}");
+        }
+        let probe = c.reach().await.unwrap_err();
+        assert!(matches!(probe, ProbeFailure::NotServing(_)), "{probe:?}");
     }
 
     #[tokio::test]

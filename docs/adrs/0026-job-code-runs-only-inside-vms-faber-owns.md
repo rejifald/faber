@@ -178,6 +178,49 @@ framework.
 
     New VMs start on the new launcher at once. Running ones finish on the old
     one.
+
+    *Amended 2026-12-28* ([#263](https://github.com/rejifald/faber/issues/263)).
+    Step 3 also runs at a boot that is not on probation. A rollback puts files
+    back and stops no process, so a supervisor that launchd started while the
+    update was on probation keeps running the update's launcher, and faber
+    refuses to start a VM through it. So such a boot checks each supervisor once,
+    `_faber_vm`'s and the session account's (ADR-0051):
+    - It answers with another version or another protocol, and the launcher on
+      disk reports exactly the daemon's build: faber asks it to exit, once, as in
+      step 3.
+    - The launcher on disk is another build, is missing or cannot run: faber
+      sends nothing, because launchd would start the same wrong binary, and shows
+      why.
+    - The versions agree, or no supervisor answers: faber does nothing.
+
+    A restart that fails is shown, is not tried again until the next boot, and
+    arms no rollback. A boot on probation still asks nothing until probation has
+    settled.
+
+    *Amended 2026-12-28* (follow-up to
+    [#265](https://github.com/rejifald/faber/pull/265)). Three points of the
+    check above:
+    - **It waits for a definite answer.** On a host busy booting, a supervisor
+      may not finish the handshake in time, and the session account may not have
+      been looked up yet. faber then repeats the check, only ever the `hello`,
+      every 30 s for up to 20 rounds, and logs a check it gave up on. A supervisor
+      that answers is definite, and so is a socket that is absent, refuses, belongs
+      to another account or breaks the protocol. The session's supervisor is sent
+      nothing at all until its account is found to be the recorded one. On a host
+      with no `macos-vm` profile nothing looks that account up, so it is not
+      checked. Nothing waits for the check, and each supervisor still gets at most
+      one `exit` per boot.
+    - **The launcher must pass step 2's whole check,** `--version` and `validate`,
+      not only the version. `validate --wall-only` builds a configuration over a
+      throwaway bundle and holds it to the wall. It boots nothing, creates no
+      network and takes no VM's lock, and step 2 already runs it beside the VMs an
+      update left running. A failure, or a check that cannot be made, sends no
+      `exit`, is shown, and arms no rollback.
+    - **Step 4 now also runs backwards.** After a rollback the supervisor that
+      adopts is older than the one that started the VMs. It adopts them only if it
+      can read their claim markers and speak their child protocol; the versioning
+      rule in `docs/vm-supervisor-protocol.md` therefore covers this direction
+      too. Either way no VM is stopped.
 - **Why Swift.** The framework's API is Swift and Objective-C first, and the
   helper must be a separate process under its own account in any case.
 - **It ships as a release asset,** built, attested and verified like every
