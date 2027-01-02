@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { waitFor } from 'storybook/test';
 import * as fx from '../popover/fixtures';
-import type { Invoke } from '../popover/types';
+import type { Budget, Invoke } from '../popover/types';
 import { CARD_MAX } from '../popover/wiring';
 import { Popover, PopoverFallback } from './Popover';
 
@@ -41,6 +41,15 @@ export const IdlePeerStale: Story = { args: { snap: fx.idlePeerStale } };
 
 /** Jobs running: the 620 px card, gauges left and the groups right; memory binds. */
 export const Running: Story = { args: { snap: fx.running } };
+
+/** The running snapshot with `over` in its budget: the two-column card, its gauges changed. */
+const runningWith = (over: Partial<Budget>) => ({ ...fx.running, state: { ...fx.running.state, budget: { ...fx.running.state?.budget, ...over } } });
+
+/** The longest binding caption, "Memory p75 binds", beside its figures in the gauge column. */
+export const MemoryP75Binds: Story = { args: { snap: runningWith({ reserve: { in_force: 'p75' } }) } };
+
+/** A CPU gate not in force: the longest figure, "3.0 / 8.0 cores, not gated", on one line. */
+export const CpuNotGated: Story = { args: { snap: runningWith({ cpu: { mode: 'off', budget_mcpu: 8000, reserved_mcpu: 3000 } }) } };
 
 /** Claims parked at memory: the memory bar binds in amber, the all-waiting group says why. */
 export const Waiting: Story = { args: { snap: fx.waiting } };

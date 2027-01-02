@@ -145,6 +145,16 @@ export async function getRun(runner: string): Promise<RunFootprint | null> {
 
 export const NOT_MEASURED = 'not measured';
 
+/**
+ * The Jobs tables' empty line: quiet in this window, and where to look next. At the longest window
+ * there is nowhere further back to look, so it says when rows arrive
+ * (decisions/an-empty-view-says-whether-it-is-off-new-or-quiet.md).
+ */
+export const emptyRuns = (windowDays: number) =>
+  windowDays < 90
+    ? `No run finished in the last ${windowDays} days. A longer window may show earlier ones.`
+    : 'No run finished in the last 90 days. Runs show here as they finish.';
+
 /** A length in the house duration form (`fmtUptime`: 12s, 3m, 1h 02m); null is "not measured". */
 export function fmtMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return NOT_MEASURED;

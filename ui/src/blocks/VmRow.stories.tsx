@@ -5,7 +5,7 @@ import { StoryCard } from '../popover/StoryCard';
 import { vmSection } from '../popover/vms';
 import { VmRow } from './VmRow';
 
-// VmRow's @states, from the model the screen builds (popover/vms.ts), in the 240 px left column.
+// VmRow's @states, from the model the screen builds (popover/vms.ts), in the 280 px left column.
 
 const up = (s: number) => Math.floor(NOW / 1000) - s;
 const row = (vm: Partial<VmEntry>, docker_inflight = 0, listed_age_s = 5) => {

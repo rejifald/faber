@@ -4,7 +4,7 @@ import { gateFacts, gaugeModels } from '../popover/gauges';
 import { StoryCard } from '../popover/StoryCard';
 import { GateRow } from './GateRow';
 
-// GateRow's @states, from the models the screen builds (popover/gauges.ts), in the 240 px gauge column.
+// GateRow's @states, from the models the screen builds (popover/gauges.ts), in the 280 px gauge column.
 
 const busy = budget({ docker_inflight: 3, reserved_mib: 5632, reserve: { in_force: 'max' } });
 const parked = budget({ docker_inflight: 2, reserved_mib: 5632, gates: { memory: { parked_now: 3 } } });

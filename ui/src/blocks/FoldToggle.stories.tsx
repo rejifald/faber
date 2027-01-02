@@ -7,8 +7,9 @@ import { PIP_WORD, type PipKind } from '../popover/groups';
 import { FoldToggle, type FoldToggleProps } from './FoldToggle';
 import { PipStrip } from './PipStrip';
 
-// FoldToggle's @states, on the card as the jobs column places them: full bleed, no inset. It is
-// controlled by the screen, so each story keeps its own open state, as the screen does.
+// FoldToggle's @states, full bleed on the card, no inset: the jobs column's line unless the story
+// says `attention`. It is controlled by the screen, so each story keeps its own open state, as the
+// screen does.
 
 const pip = (kind: PipKind, count: number) => ({
   key: kind,
@@ -44,6 +45,7 @@ export const CollapsedWithFailure: Story = { args: { count: 12, tally: [pip('fau
 /** The attention list's tally: one severity icon per kind, in the rows' own tones. */
 export const CollapsedSeverities: Story = {
   args: {
+    place: 'attention',
     count: 2,
     tally: [
       { key: 'warn', count: 1, label: 'warning', mark: <span className="flex text-amber"><Icon icon={TriangleAlert} size="sm" /></span> },
@@ -52,6 +54,8 @@ export const CollapsedSeverities: Story = {
   },
 };
 export const Open: Story = { args: { open: true } };
+/** The attention list's line, open: its chevron stays in the rows' mark column. */
+export const OpenAttention: Story = { args: { place: 'attention', open: true } };
 export const OpenWithPanelLink: Story = { args: { open: true, onPanel: () => {} } };
 export const Hover: Story = { parameters: { still: true, force: { hover: 'button' } } };
 export const Pressed: Story = { parameters: { still: true, force: { pressed: 'button' } } };

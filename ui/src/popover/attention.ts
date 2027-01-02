@@ -577,6 +577,28 @@ export const plainText = (parts: Part[]) =>
   parts.map((p) => (typeof p === 'string' ? p : 'strong' in p ? p.strong : 'mono' in p ? p.mono : ' | ')).join('');
 
 /**
+ * A row's words cut in two where it is drawn: the leading bold head as the title, without a
+ * trailing colon, and the rest as the line under it. The line loses the separator that joined it
+ * to the head and starts with a capital, unless it starts with an identifier or the product's name. `parts` stays as it
+ * is: it is what a dismissal remembers (`rowIdent`).
+ */
+export function titleAndLine(parts: Part[]): { title: Part[]; line: Part[] } {
+  let n = 0;
+  while (n < parts.length && typeof parts[n] === 'object' && 'strong' in (parts[n] as object)) n++;
+  const title = parts.slice(0, n).map((p, i) => (i === n - 1 ? { strong: (p as { strong: string }).strong.replace(/:$/, '') } : p));
+  let line = parts.slice(n);
+  const first = line[0];
+  if (typeof first === 'string') {
+    let rest = first.replace(/^(?: — |: | )/, '');
+    // Plain lower-case letters only: `owner/demo`, `p75` and `actions/runner` keep their case,
+    // and so does `faber`, the product's name.
+    if (rest !== first && /^[a-z][a-z’'-]*[,;:!?]?(?:\s|$)/.test(rest) && !/^faber(?![\w-])/.test(rest)) rest = capitalize(rest);
+    line = rest ? [rest, ...line.slice(1)] : line.slice(1);
+  }
+  return { title, line };
+}
+
+/**
  * What a dismissal of `row` remembers (ADR-0064 § 2): its declared identity, else its words with
  * every run of digits masked, so figures that move each run ("wants 6 cores") keep it hidden
  * and a different situation under the same key shows it again.
