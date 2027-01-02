@@ -763,6 +763,14 @@ impl Watch {
         }
     }
 
+    /// Take up a stop a process before this one decided on and did not see
+    /// land: the runner is killed until it is gone, and its job is not judged
+    /// again. This is [`Self::stopping`] across a restart, which the watch
+    /// itself does not outlive.
+    pub fn resume_stop(&mut self) {
+        self.kill = true;
+    }
+
     /// What faber's own record says of this runner's job: what the watch was
     /// begun with, until a judgement shows that record was for another job.
     pub fn passed(&self) -> Option<Passed> {

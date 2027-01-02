@@ -396,6 +396,27 @@ The exit code is not trusted to stop a job (*Context*). On a refusal:
 - faber records this stop, and a bypass stop, as a refusal ending, which ADR-0003's
   auto-retry never re-runs. Re-judging retries is part of the same work.
 
+**What a stop owes outlives the process that decided it.** The kill can fail, and faber
+can die before it lands, or between it and the hold and cache deletion a bypass adds
+(ADR-0030). So before the first attempt faber writes one `kill` line to its audit log,
+`owed`, naming what it owes: the kill, and for a bypass the hold and the purge. Each part
+is written off by a line of its own once it is done: `killed`, `held` (or `hold_cleared`,
+by the operator) and `purged`. At boot the next process takes up what was owed and never
+written off:
+
+- **A kill,** when it adopts the runner it is owed to, and without judging the job again:
+  that needs GitHub, and a cycle that is not paused. It is matched by the runner's name
+  and repository, and a name minted again since owes nothing. A kill decided under
+  `enforce` is not carried out on a host that has gone back to `record`; one decided under
+  `record` (§5) holds in both modes.
+- **A hold and a purge,** before anything is claimed and in either mode, as a hold already
+  saved is kept.
+
+Owed kills and purges are tried again at the end of every cycle, whatever ended it: a
+pause, a drain, a blocked credential or a failed search. A log from before these lines owes
+nothing by them, and there detection (§6) finds a bypass whose kill failed while its job
+is still running.
+
 The reason line is one of a fixed set (event, fork, actor, author, public
 repository, no verdict, unverified), because anyone who can read the repository
 can read the job log. It names no host, path or rule text. GitHub may keep no log of

@@ -645,6 +645,9 @@ faber stops an adopted job, and records `stopped_after_start`, in three cases:
   started for a private repository while the Mac recorded. It is stopped if the Mac
   now enforces, or if your gate refuses the job.
 
+A job faber had already decided to stop before the restart is stopped at once, without
+being judged again.
+
 A job stopped this way is not a hook fault. Where faber had allowed it at its start it
 is not a bypass either: the repository isn't held and its cache is kept.
 
@@ -849,7 +852,7 @@ own log is `/Library/Logs/faber/stderr.log`.
 faber's durable record is `/Library/Logs/faber/audit.jsonl`: append-only, one JSON line
 per event. `kind` says what each line is: a gate `decision`, a finished run's `outcome`,
 a `drift` check, an auto-`retry`, a `fault`, a `grant` change, a trust-widening
-`control` change, and a few more. Every line that isn't a plain success carries a
+`control` change, a `kill` faber owes a job it is stopping, and a few more. Every line that isn't a plain success carries a
 `cause`: the error behind a failed start, where a reclaim landed, the cap a timeout hit,
 a failed job's exit status, the error behind a fault.
 

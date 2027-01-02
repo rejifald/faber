@@ -32,8 +32,9 @@ pub fn now_ms() -> u64 {
 /// (a trust-widening settings change through the control API, allowed or refused —
 /// see [`Record::control`]), `"grant"` (a change to the VM wall's grants, made
 /// as root — see [`Record::grant`]), `"machine"` (the machine's pressure level
-/// changing, or a swap hold starting or ending — see [`Record::machine`]), or `"waste"` (a claim found likely wasted —
-/// see [`Record::waste`]). Fields not relevant to a kind are omitted.
+/// changing, or a swap hold starting or ending — see [`Record::machine`]), `"waste"` (a claim found likely wasted —
+/// see [`Record::waste`]), or `"kill"` (what faber owes a job it is stopping, and
+/// what it has done of that — see [`Record::kill`]). Fields not relevant to a kind are omitted.
 ///
 /// Every field is optional but `ts_ms` / `kind` / `repo` / `job_id`, so build one
 /// with [`Record::new`] and struct-update only what the kind actually carries —
@@ -338,6 +339,15 @@ pub struct Record {
     /// the runner, and no job ran on it that faber knows of. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_unknown: Option<bool>,
+    /// What faber owes, of `kill`, `hold` and `purge` (`kill` lines whose
+    /// `action` is `owed` only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<&'static str>,
+    /// The class of the gate bypass a `kill` line answers
+    /// ([`crate::gate::BypassClass::as_str`]). Absent where the job faber stops
+    /// is no bypass, and on every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<&'static str>,
     /// Where the run's time and resources went (`outcome` records only;
     /// ADR-0056). Flattened, so each of its fields is a field of the line.
     #[serde(flatten)]
@@ -419,6 +429,8 @@ impl Record {
             port: None,
             services: None,
             job_unknown: None,
+            owes: Vec::new(),
+            bypass: None,
             footprint: Default::default(),
         }
     }
@@ -666,6 +678,29 @@ impl Record {
             ..Self::new(JOB_START, repo, job_id)
         }
     }
+
+    /// Build a `kill` record: one entry in the ledger of what faber owes a job
+    /// it is stopping (ADR-0030, ADR-0059 §4). `action` is `owed`, written before
+    /// the first attempt and naming what is owed in `owes`, or what settles it:
+    /// `killed` (the runner is gone), `held` or `hold_cleared` (the repository's
+    /// hold is in force, or the operator has lifted it), or `purged` (its cache
+    /// volumes are dealt with).
+    ///
+    /// The process that owes a kill, a hold or a cache purge can die at any
+    /// moment before it is done, and nothing else remembers it. The next one
+    /// reads this ledger at boot and takes up whatever was owed and never
+    /// settled. A kill whose runner exited by itself is never written off, and
+    /// needs no line: no container answers to its name any more. A log from
+    /// before this kind owes nothing by it. `runner` names
+    /// the kill's runner, and is what a kill is settled by; a hold and a purge
+    /// are settled by `repo`.
+    pub fn kill(repo: &str, job_id: u64, runner: &str, action: &str) -> Self {
+        Self {
+            runner: (!runner.is_empty()).then(|| runner.to_string()),
+            action: Some(action.to_string()),
+            ..Self::new(KILL, repo, job_id)
+        }
+    }
 }
 
 impl Record {
@@ -762,6 +797,9 @@ pub const MINT: &str = "mint";
 
 /// The `kind` of a [`Record::job_start`] line.
 pub const JOB_START: &str = "job_start";
+
+/// The `kind` of a [`Record::kill`] line.
+pub const KILL: &str = "kill";
 
 /// One replayed `outcome` record carrying autolimiter learning data. Rebuilt into
 /// the per-class rolling windows on startup so caps survive a restart.
@@ -933,6 +971,14 @@ pub struct Entry {
     /// See [`Record::job_unknown`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_unknown: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// See [`Record::owes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<String>,
+    /// See [`Record::bypass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<String>,
 }
 
 impl Entry {
