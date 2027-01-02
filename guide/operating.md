@@ -484,8 +484,9 @@ sudo faber setup --runner-image-tar "$HOME/faber-runner.tar"
 ## When GitHub retires the runner version
 
 The image bakes one `actions/runner` release (`RUNNER_VERSION` in its Dockerfile).
-GitHub retires old releases on a date it announces. From that date a runner on one
-registers but never connects, and every job on the profile stops.
+GitHub retires old releases on a date it announces. From that date it hands a runner on
+one no more jobs: the runner registers, exits within seconds, and every job on the
+profile waits.
 
 Weeks ahead, GitHub adds a note to each job such a runner runs, naming the version and
 the date it stops working. faber samples a finished job of each profile about once an
@@ -502,7 +503,18 @@ can't read (no **Checks: read**) is not counted. After a restart faber knows onl
 repos that have run a job since, so for a while one repo's note can be enough. A note
 whose date is already past is ignored.
 
-To act on it:
+**Don't rely on that warning alone.** Reading the note needs **Checks: read**, which a
+fine-grained token can't be granted, so on a private repo faber never sees it. The log then
+says "runner-retirement warnings is off for this repository". Rebuild the image when
+`actions/runner` publishes a release: GitHub's notes on a job's page name the date too.
+
+Once GitHub has refused a runner, faber says so without that permission. The run is a
+`failure` whose cause names the image, not a `success`, and the profile gets one
+`runner_version:<profile>` fault in `faber status` and on the dashboard, which closes when
+a job runs on the profile again. This needs an image whose entrypoint passes on the exit
+code of the runner's own `run.sh`, as the one in `docker/runner` does by `exec`.
+
+To act on either:
 
 1. **Rebuild** the image with a current release, under a new tag, and check it:
 

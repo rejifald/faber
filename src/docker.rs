@@ -637,6 +637,10 @@ pub struct RunReport {
     /// Recorded as the outcome's `end: "lost"`, which is what the auto-retry sweep
     /// reads (ADR-0003, amendment 2026-10-18).
     pub lost: bool,
+    /// GitHub refused the runner because its `actions/runner` release is retired:
+    /// the runner exited with [`VERSION_REFUSED_EXIT`]. No job ran, and none will
+    /// on this image, whatever faber mints next.
+    pub version_refused: bool,
     /// The `--memory` ceilings the two containers actually ran under.
     ///
     /// Cohort sizing ([`crate::limiter::Limiter::sizing_for`]) can set these
@@ -2439,6 +2443,22 @@ fn launch_env<'a>(jit: &'a str, services: Vec<(&'a str, &'a str)>) -> Vec<(&'a s
     env
 }
 
+/// Whether this exit is the runner saying that GitHub refused its version
+/// ([`VERSION_REFUSED_ENV`]). An OOM kill explains itself and is not one.
+fn refused_version(status: std::process::ExitStatus, oom_runner: bool, oom_dind: bool) -> bool {
+    status.code() == Some(VERSION_REFUSED_EXIT) && !oom_runner && !oom_dind
+}
+
+/// What a refused version means and what ends it, for the outcome and the fault.
+fn version_refused_cause(image: Option<&str>) -> String {
+    let image = image.map(|i| format!(" in {i}")).unwrap_or_default();
+    format!(
+        "GitHub refused the runner: the actions/runner release{image} is retired and gets no \
+         jobs. Rebuild the profile's image with a current RUNNER_VERSION, point the profile at \
+         the new tag, then drain and restart faber"
+    )
+}
+
 /// Sample the sandbox, wait for the runner to end, and turn however it ended
 /// into a [`RunReport`].
 ///
@@ -2559,6 +2579,7 @@ async fn watch_to_completion(
         false
     };
 
+    let mut version_refused = false;
     let (job_ok, timed_out, reclaimed, cause) = match end {
         // Ran to completion (or docker failed to even launch it — bubble that up).
         // A non-zero exit is a normal outcome (a failed job), not a faber error.
@@ -2569,6 +2590,7 @@ async fn watch_to_completion(
                     names.runner
                 )))
             })?;
+            version_refused = refused_version(status, oom_runner, oom_dind);
             if !status.success() {
                 warn!(
                     "docker runner {} exited with {status} (oom_runner={oom_runner} \
@@ -2614,6 +2636,9 @@ async fn watch_to_completion(
                     "dind container OOM-killed at its {} MiB cap ({status})",
                     limits.dind.memory_mib
                 )),
+                (false, false, false) if version_refused => {
+                    Some(version_refused_cause(image.as_deref()))
+                }
                 (false, false, false) => Some(format!("runner container exited {status}")),
             };
             (status.success(), false, false, cause)
@@ -2668,6 +2693,7 @@ async fn watch_to_completion(
         // caller flags that as `infra_error`), so the happy path is never one.
         infra_error: false,
         lost: false,
+        version_refused,
         applied_runner_mib: limits.runner.memory_mib,
         applied_dind_mib: limits.dind.memory_mib,
         runner_cpu: usage.runner_cpu.finish(),
@@ -4364,13 +4390,18 @@ async fn teardown(
 
 /// ADR-0047 §7: a job that failed while the mirror failed one of its requests
 /// (or was down, or restarted, under it) gets `cause: mirror` on its outcome
-/// record. Only a plain failure: a success, a reclaim, a timeout or an infra
-/// error already says what happened, and the mirror is not why.
+/// record. Only a plain failure: a success, a reclaim, a timeout, an infra error or
+/// a refused runner version already says what happened, and the mirror is not why.
 fn note_mirror_incident(report: &mut RunReport, runner: &str, incident: Option<String>) {
     let Some(why) = incident else {
         return;
     };
-    if report.job_ok || report.reclaimed || report.timed_out || report.infra_error {
+    if report.job_ok
+        || report.reclaimed
+        || report.timed_out
+        || report.infra_error
+        || report.version_refused
+    {
         return;
     }
     warn!("docker runner {runner}: failed after the mirror failed it ({why})");
@@ -5352,6 +5383,18 @@ fn dind_run_args(
 /// ([`crate::config::FABER_OWNED_ENV`]).
 pub(crate) const RUNNER_JITCONFIG_ENV: &str = "RUNNER_JITCONFIG";
 
+/// Asks the runner to say that GitHub refused its version.
+///
+/// From the day GitHub retires an `actions/runner` release, a runner on it
+/// registers, connects, and is refused at its first poll for a job. By default its
+/// `run.sh` then exits 0, exactly as after a delivered job, so every such run read
+/// as a success while no job ran. With this set to `1`, `actions/runner`'s own
+/// switch for it, the runner and `run.sh` exit [`VERSION_REFUSED_EXIT`] instead.
+const VERSION_REFUSED_ENV: &str = "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE";
+
+/// `actions/runner`'s `ReturnCode.RunnerVersionDeprecated`.
+const VERSION_REFUSED_EXIT: i32 = 7;
+
 /// Whether a failed runner launch is retried once without the git mirror
 /// (ADR-0035 §2: if anything about the mount fails, the job runs without it).
 ///
@@ -5439,6 +5482,9 @@ fn runner_run_args(
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }
+    // After `cfg.env`, so a profile cannot turn the signal off by accident.
+    args.push("-e".into());
+    args.push(format!("{VERSION_REFUSED_ENV}=1"));
     // The cache mount goes LAST of the flags, after `cfg.env`: Docker resolves a
     // repeated `-e KEY=` to the last occurrence, so faber's own value wins over a
     // profile that sets `FABER_CACHE_DIR` by hand. The variable must describe what
@@ -8304,6 +8350,55 @@ pub(crate) mod tests {
         // #156: a runner starts only from a local image. Without this a deleted
         // local-only `owner/x` tag was fetched from Docker Hub's `owner`.
         assert!(a.contains(&"--pull=never".to_string()));
+    }
+
+    /// The runner reports a refused version only when asked to, and a profile that
+    /// sets the variable itself does not switch that off: Docker takes the last
+    /// `-e` of a name.
+    #[test]
+    fn every_runner_is_asked_to_report_a_refused_version() {
+        let mut cfg = cfg();
+        cfg.env
+            .insert(VERSION_REFUSED_ENV.to_string(), "0".to_string());
+        let a = runner_run_args(
+            "faber-runner-1",
+            "faber-net-1",
+            Mounts::default(),
+            &cfg,
+            &ResourceLimits::default(),
+            &[],
+        );
+        let last = a
+            .iter()
+            .rfind(|s| s.starts_with(VERSION_REFUSED_ENV))
+            .map(String::as_str);
+        assert_eq!(
+            last,
+            Some("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE=1")
+        );
+    }
+
+    #[test]
+    fn only_the_runners_own_exit_code_reads_as_a_refused_version() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        assert!(refused_version(exited(7), false, false));
+        for code in [0, 1, 2, 137, 143] {
+            assert!(!refused_version(exited(code), false, false), "{code}");
+        }
+        // Killed by signal 7 is not an exit with 7.
+        assert!(!refused_version(
+            std::process::ExitStatus::from_raw(7),
+            false,
+            false
+        ));
+        // The kill is the better explanation.
+        assert!(!refused_version(exited(7), true, false));
+        assert!(!refused_version(exited(7), false, true));
+
+        let cause = version_refused_cause(Some("faber-runner:local"));
+        assert!(cause.contains("faber-runner:local"), "{cause}");
+        assert!(cause.contains("RUNNER_VERSION"), "{cause}");
     }
 
     /// The other half of the JIT-off-argv change: the value really does reach
