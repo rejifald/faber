@@ -470,6 +470,10 @@ The [guide index](guide/README.md) lists every page and script for people runnin
   run and the settings that change that, the runner image and what to do when GitHub
   retires its runner, network access for jobs, configuring and updating a Mac, and
   reading the logs when something goes wrong.
+- [guide/workflows.md](guide/workflows.md): for whoever writes the workflows. What a
+  job can ask of faber, what it must not assume, and where its time is recorded.
+  [agents/](agents/README.md) has two experts for an AI coding agent that work from it:
+  one adopts faber in a repository, the other reviews its workflows.
 - [guide/mirrors.md](guide/mirrors.md): the download mirror, a local cache that answers
   Git LFS and npm downloads, and how to turn it on.
 - [guide/git-mirror.md](guide/git-mirror.md): the git mirror, a copy of each repo's
